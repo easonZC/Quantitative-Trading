@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+task="${*:-}"
+if [[ -z "$task" ]]; then
+  echo "Usage: $0 \"<task description>\""
+  exit 1
+fi
+
+need_cmd() { command -v "$1" >/dev/null 2>&1 || { echo "Missing dependency: $1"; exit 2; }; }
+need_cmd git
+need_cmd pytest
+need_cmd codex
+need_cmd date
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+# 如果工作区不干净，直接退出，避免把脏状态带进无人值守
+if [[ -n "$(git status --porcelain=v1)" ]]; then
+  echo "Working tree not clean. Please commit/stash first."
+  git status --porcelain=v1
+  exit 3
+fi
+
+run_id="$(date +%Y%m%d-%H%M%S)"
+branch="codex/${run_id}"
+git switch -c "$branch"
+
+mkdir -p "runs/${run_id}"
+printf "%s\n" "$task" > "runs/${run_id}/task.txt"
+
+# Context pack
+tools/make_context_pack.sh "runs/${run_id}/context_pack.txt"
+
+# Codex 执行（danger mode 建议走 codex config，而不是在脚本里赌某个 flag）
+set +e
+codex exec --search "$(cat "runs/${run_id}/context_pack.txt")
+
+### TASK
+${task}
+" 2>&1 | tee "runs/${run_id}/codex.log"
+rc_codex=${PIPESTATUS[0]}
+set -e
+if [[ $rc_codex -ne 0 ]]; then
+  echo "codex exec failed (rc=${rc_codex})"
+  exit $rc_codex
+fi
+
+# 验收
+set +e
+pytest -q 2>&1 | tee "runs/${run_id}/pytest.log"
+rc_pytest=${PIPESTATUS[0]}
+set -e
+cp -f "runs/${run_id}/pytest.log" runs/_last_pytest.log || true
+
+if [[ $rc_pytest -ne 0 ]]; then
+  echo "pytest failed (rc=${rc_pytest})"
+  exit $rc_pytest
+fi
+
+# 有改动才提交
+if ! git diff --quiet; then
+  git add -A
+
+  # 固定短 message，避免 task 太长/含奇怪字符
+  git commit -m "codex: ${run_id}" -m "$task" || true
+
+  git push -u origin "$branch"
+  echo "Pushed branch: $branch"
+else
+  echo "No changes to commit."
+fi
