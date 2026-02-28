@@ -35,7 +35,7 @@ tools/make_context_pack.sh "runs/${run_id}/context_pack.txt"
 
 # Codex 执行（danger mode 建议走 codex config，而不是在脚本里赌某个 flag）
 set +e
-codex exec --search "$(cat "runs/${run_id}/context_pack.txt")
+codex exec --search "$(cat "runs/${run_id}/context_pack.txt")"
 
 ### TASK
 ${task}

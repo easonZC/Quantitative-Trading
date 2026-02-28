@@ -24,5 +24,5 @@
 - Pointer: 刚刚启动 Phase 1，无报错历史。
 
 ## Stop conditions
-- Max iterations: 100
-- Stop if: repeated same failure 3x OR no improvement 5x OR costs exceed budget
+- Max iterations: 500
+- Stop if: repeated same failure 5x OR no improvement 5x OR costs exceed budget

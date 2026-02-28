@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ITER_MAX=${ITER_MAX:-100}
+ITER_MAX=${ITER_MAX:-500}
 SLEEP_SEC=${SLEEP_SEC:-15}
+FAIL_THRESHOLD=3  # 连续失败 3 次就开启熔断
+fail_count=0
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || { echo "Missing dependency: $1"; exit 2; }; }
 need_cmd rg
@@ -17,34 +19,39 @@ for ((i=1; i<=ITER_MAX; i++)); do
   echo "=== Iteration $i/$ITER_MAX ==="
   test -f STOP && { echo "STOP file found. Exiting."; exit 0; }
 
+  # 1. 环境自检 (Git 保持干净是王道)
   if [[ -n "$(git status --porcelain=v1)" ]]; then
-    echo "Working tree not clean. Exiting to avoid undefined behavior."
-    git status --porcelain=v1
+    echo "Working tree not clean. Exiting."
     exit 3
   fi
 
-  # 可选：你也可以把 pull 关掉，完全以本机为准
-  git pull --rebase || true
-
-  TASK_LINE=$(rg -n "^- Task:" AGENT_STATE.md | head -n 1 | sed 's/^.*- Task: *//') || true
-  if [[ -z "${TASK_LINE:-}" ]]; then
-    echo "No '- Task:' found in AGENT_STATE.md. Stop."
+  # 2. 任务提取 (这是 Agent 的灵魂)
+  TASK_LINE=$(rg -n "^- Task:" AGENT_STATE.md | head -n 1 | sed 's/^.*- Task: *//')
+  if [[ -z "${TASK_LINE}" ]]; then
+    echo "No active task in AGENT_STATE.md. Peacefully stop."
     exit 0
   fi
 
-  echo "Task: $TASK_LINE"
+  # 3. 执行核心 (调用 autopush)
   set +e
   ./scripts/codex_autopush.sh "$TASK_LINE" 2>&1 | tee "runs/loop_iter_${i}.log"
   rc=$?
   set -e
 
+  # 4. 统计与自愈逻辑
   if [[ $rc -eq 0 ]]; then
-    echo "Iteration $i succeeded."
+    fail_count=0 # 成功一次，计数清零
+    echo "Success! Moving to next loop."
   else
-    echo "Iteration $i failed (rc=$rc). Will continue after sleep."
+    ((fail_count++))
+    echo "Iteration $i failed (Total fails in row: $fail_count)"
+    
+    if [[ $fail_count -ge $FAIL_THRESHOLD ]]; then
+      echo "CRITICAL: Consecutive failure threshold reached ($FAIL_THRESHOLD). Melting down."
+      touch STOP # 自动拉响警报，创建 STOP 文件，防止死循环
+      exit 4
+    fi
   fi
 
   sleep "$SLEEP_SEC"
 done
-
-echo "Reached ITER_MAX=$ITER_MAX. Stop."

@@ -142,7 +142,7 @@ class DeepSetsMixer(nn.Module):
         out = out * m                                  # keep invalid tokens zero
         return out
 ```
-**注**：`masked mean` 比 `masked sum` 更稳定，因为它不受 `active set` 大小变化的影响。如果希望成分股数量的变化能影响模型（如作为一种风险信号），可以考虑使用 `sum`，但建议配合 `LayerNorm` 等进行尺度归一化。
+**注**：`masked mean` 比 `masked sum` 更稳定，因为它不受 `active set` 大小变化的影响。如果希望成分股数量的变化能影响模型（如作为一种风险信号），可以考虑使用 `sum`，但需要配合 `LayerNorm` 等进行尺度归一化。
 
 ### 2.2 Global-Token Cross-Attention
 
@@ -183,7 +183,84 @@ class GlobalTokenMixer(nn.Module):
         return out, g
 ```
 
-## 3. 最终 Action 层的硬屏蔽 (双保险)
+## 3. 宏观与门控残差晚期融合 (Gated Residual Late-Fusion)
+在之前的版本中，宏观数据被建议通过 Mid-Fusion（即在输入截面 Mixer 之前）拼接给每只股票。但这在工程实践中存在一个极大的风险：**宏观状态（如 VIX）在同一天对所有股票是完全一样的。将其喂入专注于“横向相对比较”的 Cross-Asset Mixer 中不仅无法提供截面差异信息，反而极易导致所有资产在注意力机制下被打分过度趋同，从而彻底稀释掉个股间微弱的 Alpha 动量差。** 
+
+因此，必须让 Mixer 的职责回归单纯的“横向比较”，而不被共同冲击污染。我们采用 **Gated Residual Late-Fusion (门控残差晚期融合)** 策略，并结合三路 LayerNorm 来保证尺度的绝对统一。
+
+### 3.1 状态四分块与信息流转
+在传递给网络之前，物理状态 (State) 应当被清晰地划分为 4 块：
+- `x_adj: [B, N, L, F]`：各个股 L 窗口特征（已被 Rolling Z-Score 标准化）。
+- `macro: [B, D_macro]`：全局宏观特征（如 VIX、利差）。
+- `tradeable_mask: [B, N]`：由成分股/停牌/历史不足综合决定的掩码。
+- `w_prev: [B, N+1]`：**必须来自 `w_hard`（账本真实物理残存）**，属于不可被抹杀的状态。它将在最后的 Policy Head 决斗口送入。
+
+### 3.2 门控三位一体融合 (The Holy Trinity of Features)
+1. **Temporal Encoder (提取纯净自身动量)**：
+   `h_stock_orig = Encoder(x_adj)` -> `[B, N, D_stock]`。这是个股最原汁原味的动量摘要，不可在中间环节被覆写。
+2. **Cross-Asset Mixer (提纯横向同侪比较)**：
+   只用股票侧特征做交互：
+   `h_mixed = Mixer(LN_stock(h_stock_orig), mask=tradeable_mask)` -> `[B, N, D_mixed]`。
+3. **Context-Aware Gated Residual (宏观感知门控残差)**：
+   设计一个极简的 MLP 门控 $g \in (0, 1)$。由 **(自身原生状态 + 宏观状态)** 联合判断：在当前宏观机制（Regime）下，个股是该坚持自我，还是该听从截面大盘群体的动量指引？
+   - 为什么不让 g 看 Mixer? 因为 Mixer 已经包含平滑噪音了，由清白的上帝视角（Macro）和原生状态（Stock_orig）决定信任度更稳健。
+   - `c_b = macro` 广播为 `[B, N, D_macro]`。
+   - `u = concat([h_stock_orig, c_b], dim=-1)`
+   - `g = sigmoid(MLP(u))` -> `[B, N, 1]` （隐藏层 32 足矣防干涉过拟合）。
+   - 将 Mixer 输出做小维投影并作为残差挂在原动量上：`b_prime = h_stock_orig + g * Linear_b(h_mixed)`。
+4. **Late-Fusion 终极拼接**：
+   三路防狂暴独立截断：
+   `h_final = concat([LN(h_stock_orig), LN(b_prime), LN(c_b)], dim=-1)`。
+
+### 3.3 代码示例
+```python
+# 假设 h_stock_orig: [B, N, D_stock]  (已从 TCN/Mamba 出来)
+# 假设 macro_feat: [B, M] 并已由小 MLP 投影为 h_macro [B, D_macro]
+
+# 0. 预定义独立通道的 LayerNorm (控制数值尺度防狂暴)
+self.ln_stock = nn.LayerNorm(D_stock)
+self.ln_mixed = nn.LayerNorm(D_stock) # 假定 b_prime 已被等距投影至 D_stock
+self.ln_macro = nn.LayerNorm(D_macro)
+
+# 1. 门控网络配置 (Context-Aware Gate)
+self.gate_mlp = nn.Sequential(
+    nn.Linear(D_stock + D_macro, 32),
+    nn.ReLU(),
+    nn.Linear(32, 1),
+    nn.Sigmoid()
+)
+# 若维度不同则需追加一个投影层对齐
+self.mix_proj = nn.Linear(D_mixed, D_stock) if D_mixed != D_stock else nn.Identity()
+
+# === 前向传播 ===
+
+# 2. 宏观对齐与广播
+h_macro_exp = h_macro.unsqueeze(1).expand(-1, N, -1)  # -> [B, N, D_macro]
+
+# 3. 截面交互 (职能纯化：仅做横向同侪比较)
+h_in = self.ln_stock(h_stock_orig)
+h_mixed = self.cross_asset_mixer(h_in, mask_t)  # -> [B, N, D_mixed]
+b_proj = self.mix_proj(h_mixed)                 # -> [B, N, D_stock]
+
+# 4. Context-Aware 门控残差计算
+# 取决于"自身原生状态"与"宏观上帝视角"，决定是否信任群体比较结果
+u = torch.cat([h_stock_orig, h_macro_exp], dim=-1) # -> [B, N, D_stock + D_macro]
+g = self.gate_mlp(u)                               # -> [B, N, 1]
+
+b_prime = h_stock_orig + g * b_proj                # -> [B, N, D_stock]
+
+# 5. Late-Fusion 三路全息拼接
+h_final = torch.cat([
+    self.ln_stock(h_stock_orig),       # A: 原始纯净动量特征 (Identity)
+    self.ln_mixed(b_prime),            # B': 门控过滤后的同侪信息增量
+    self.ln_macro(h_macro_exp)         # C: 全局宏观机制状态
+], dim=-1)  # -> [B, N, D_stock + D_stock + D_macro]
+
+# 6. Policy Head 决斗口 (拼入 Ledger 物理摩擦遗留)
+# action_logits = self.policy_head( torch.cat([h_final, w_prev_expanded], dim=-1) )
+```
+
+## 4. 最终 Action 层的硬屏蔽 (双保险)
 
 无论 `Mixer` 内部的 `mask_t` 应用得多完美，**绝对强制**在最终生成权重的 Env 端 (Environment Execution Mapping) 环节，对股票腿执行硬屏蔽。
 
@@ -198,13 +275,13 @@ logits_assets = logits_assets.masked_fill(~tradeable_mask.bool(), -1e9)
 # 后续执行统一挂接：entmax15 / sparsemax -> (仅对股票腿) hard TopK -> min_notional 控制
 ```
 
-## 4. 架构组合建议
+## 5. 架构组合建议
 
 对于我们当前的 `N_max = 192` S&P 100 宇宙，由于 $N$ 并不大，可以直接进行全量的 `CrossAssetSelfAttn`。但如果未来扩展到更大宇宙或为了提速，建议的替代组合是：
 - **主干**：使用 `DeepSets` 或 `Global-token` 作为主要的 `Mixer`，保证极高的计算效率和防崩溃稳定性。
 - **可选增强**：如果需要更强的 `pairwise` 关系建模，可以考虑在 `active set` 的一个子集上（例如市值 Top-50 或特定行业的资产）选配 `Top-M Attention` 模块，而不是对所有槽位硬跑全距 Attention。
 
-## 5. 截面层超参调优指引 (Hyperparameter Tuning Guidelines)
+## 6. 截面层超参调优指引 (Hyperparameter Tuning Guidelines)
 
 **【极度重要】**：在 Phase 3 的模型上限压榨阶段，Agent **绝不能只调 Temporal Backbone 的超参！** 截面交互层（Mixer）的参数对最终收益和防过拟合的贡献往往同样甚至更加巨大。
 

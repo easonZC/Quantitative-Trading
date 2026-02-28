@@ -20,10 +20,10 @@ test -f runs/_last_train.log  && { echo "- runs/_last_train.log (tail)";  tail -
 
 echo -e "\n### 3) constitution excerpts (minimal)" >> "$OUT"
 # 只抓关键词行，避免把整个 MD 塞进上下文
-rg -n "Phase 3|Phase 4|AGENT_STATE|Commit Capsule|run_manifest|fee_schedule_id|Scheme A|mask_t" ARCHITECTURE.md 2>/dev/null | head -n 120 >> "$OUT" || true
-rg -n "自动迭代指南|Optuna|logit_scale|entmax|sparsemax|Mixer|Backbone|Mapping" docs/MODEL_ZOO.md 2>/dev/null | head -n 120 >> "$OUT" || true
+rg -n "Phase 3|Phase 4|AGENT_STATE|Commit Capsule|run_manifest|fee_schedule_id|Scheme A|tradeable_mask|x_adj" ARCHITECTURE.md 2>/dev/null | head -n 120 >> "$OUT" || true
+rg -n "自动迭代指南|Optuna|logit_scale|entmax|sparsemax|Mixer|Backbone|Mapping|Gated-Residual" docs/MODEL_ZOO.md 2>/dev/null | head -n 120 >> "$OUT" || true
 rg -n "Pseudo|PSEUDO|15:55|15:59|exec_sequence|entmax|hard TopK|band|min_notional" docs/LEAN_GUIDE.md 2>/dev/null | head -n 120 >> "$OUT" || true
-rg -n "mask_t\s*=|availability_mask|data_valid_mask|min_history_mask|DeepSets|SelfAttn" docs/CROSS_ASSET_MIXER.md 2>/dev/null | head -n 120 >> "$OUT" || true
+rg -n "mask_t\s*=|availability_mask|data_valid_mask|min_history_mask|DeepSets|SelfAttn|Late-Fusion|Skip Connection" docs/CROSS_ASSET_MIXER.md 2>/dev/null | head -n 120 >> "$OUT" || true
 
 echo -e "\n### 4) required actions" >> "$OUT"
 cat <<'REQ' >> "$OUT"
