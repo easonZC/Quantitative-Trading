@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ITER_MAX=${ITER_MAX:-500}
-SLEEP_SEC=${SLEEP_SEC:-15}
-FAIL_THRESHOLD=3  # 连续失败 3 次就开启熔断
+SLEEP_SEC=${SLEEP_SEC:-60}
+FAIL_THRESHOLD=5  # 连续失败 5 次就开启熔断
 fail_count=0
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || { echo "Missing dependency: $1"; exit 2; }; }
