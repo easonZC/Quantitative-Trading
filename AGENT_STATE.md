@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: 0 (Scaffolding) & Phase 1.1 (Env & Normalization)
+- Phase: Phase 1.1 completed; entering Phase 1.2 (Env & Normalization)
 
 ## Objective (1 sentence)
-- 校验项目基础目录结构，生成并安装核心依赖 (requirements.txt)，并开始基于离线数据预计算 PIT 成分掩码。
+- 完成 PIT 掩码骨架后，下一步实现 TS-only rolling 标准化（含 macro）并补齐防泄漏测试。
 
 ## Next task (single-task)
-- Task: (在写代码前，请你静默、完整地查阅 ARCHITECTURE.md 中的“第 10 节 工程物理目录结构”与“第 14 节 Phase 0/Phase 1 里程碑”，确保对系统全貌有全局观) 你的任务是：1. 确认或补齐 `src/`, `conf/`, `tests/`, `runs/` 目录结构；2. 在根目录创建并写入项目所需的 `requirements.txt`；3. 在 `src/envs/masks.py` 中编写 Phase 1.1 的历史成分解析与掩码生成逻辑（只构建骨架和数据加载入口即可），并提供对应的 `tests/test_masks.py` 测试。
+- Task: 实现 `src/envs/normalizer.py` 的 rolling TS-only 标准化（股票与 macro 同口径），并编写 `tests/test_normalizer.py` 覆盖无泄漏与边界窗口行为。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -17,11 +17,28 @@
 
 ## Commands (must pass)
 - pytest tests/test_masks.py -q
+- pytest -q
 
 ## Last failure
-- Date/Run: N/A
-- Error: N/A
-- Pointer: 刚刚启动 Phase 1，无报错历史。
+- Date/Run: 2026-02-28 / local
+- Error: N/A (green)
+- Pointer: `requirements.txt`、`src/envs/masks.py`、`tests/test_masks.py` 已完成并通过测试。
+
+## What changed
+- Confirmed/scaffolded core tree: `src/`, `conf/`, `tests/`, `runs/` (+ expected subdirs).
+- Added project dependencies in `requirements.txt` (gymnasium, SB3/tianshou, torch, hydra, pandas, entmax, etc.).
+- Implemented Phase 1.1 mask skeleton in `src/envs/masks.py`:
+  - constituent history loading entry (csv/parquet),
+  - availability mask,
+  - data-valid mask,
+  - min-history mask,
+  - final tradeable mask combination,
+  - `PITMaskBuilder` orchestration skeleton.
+- Added unit tests in `tests/test_masks.py` for loader/availability, data-valid+history, and bundle combination.
+
+## Reproduce
+- `pytest tests/test_masks.py -q`
+- `pytest -q`
 
 ## Stop conditions
 - Max iterations: 500

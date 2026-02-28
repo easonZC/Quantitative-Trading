@@ -16,10 +16,10 @@ need_cmd date
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-# 如果工作区不干净，直接退出，避免把脏状态带进无人值守
-if [[ -n "$(git status --porcelain=v1)" ]]; then
+# 如果工作区不干净，直接退出，避免把脏状态带进无人值守 (过滤掉 runs/ 和 jupyter checkpoints)
+if [[ -n "$(git status --porcelain=v1 | grep -v 'runs/' | grep -v '.ipynb_checkpoints')" ]]; then
   echo "Working tree not clean. Please commit/stash first."
-  git status --porcelain=v1
+  git status --porcelain=v1 | grep -v 'runs/' | grep -v '.ipynb_checkpoints'
   exit 3
 fi
 
@@ -33,13 +33,13 @@ printf "%s\n" "$task" > "runs/${run_id}/task.txt"
 # Context pack
 tools/make_context_pack.sh "runs/${run_id}/context_pack.txt"
 
-# Codex 执行（danger mode 建议走 codex config，而不是在脚本里赌某个 flag）
+# Codex 执行 (将 Context 和 Task 拼接成一个大 Prompt 传给 Agent)
 set +e
-codex exec --search "$(cat "runs/${run_id}/context_pack.txt")"
+codex exec "CONTEXT:
+$(cat "runs/${run_id}/context_pack.txt")
 
 ### TASK
-${task}
-" 2>&1 | tee "runs/${run_id}/codex.log"
+${task}" 2>&1 | tee "runs/${run_id}/codex.log"
 rc_codex=${PIPESTATUS[0]}
 set -e
 if [[ $rc_codex -ne 0 ]]; then
