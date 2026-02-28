@@ -19,9 +19,10 @@ for ((i=1; i<=ITER_MAX; i++)); do
   echo "=== Iteration $i/$ITER_MAX ==="
   test -f STOP && { echo "STOP file found. Exiting."; exit 0; }
 
-  # 1. 环境自检 (Git 保持干净是王道)
-  if [[ -n "$(git status --porcelain=v1)" ]]; then
+  # 1. 环境自检 (Git 保持干净是王道，过滤掉 runs/ 和 jupyter checkpoints)
+  if [[ -n "$(git status --porcelain=v1 | grep -v 'runs/' | grep -v '.ipynb_checkpoints')" ]]; then
     echo "Working tree not clean. Exiting."
+    git status --porcelain=v1 | grep -v 'runs/' | grep -v '.ipynb_checkpoints'
     exit 3
   fi
 

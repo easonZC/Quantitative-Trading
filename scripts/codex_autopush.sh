@@ -16,10 +16,10 @@ need_cmd date
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-# 如果工作区不干净，直接退出，避免把脏状态带进无人值守 (过滤掉生成的 runs/ 目录)
-if [[ -n "$(git status --porcelain=v1 | grep -v 'runs/')" ]]; then
+# 如果工作区不干净，直接退出，避免把脏状态带进无人值守 (过滤掉 runs/ 和 jupyter checkpoints)
+if [[ -n "$(git status --porcelain=v1 | grep -v 'runs/' | grep -v '.ipynb_checkpoints')" ]]; then
   echo "Working tree not clean. Please commit/stash first."
-  git status --porcelain=v1 | grep -v 'runs/'
+  git status --porcelain=v1 | grep -v 'runs/' | grep -v '.ipynb_checkpoints'
   exit 3
 fi
 
