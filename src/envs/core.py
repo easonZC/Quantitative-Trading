@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+try:
+    import gymnasium as gym
+    from gymnasium import spaces
+except ModuleNotFoundError:
+    class _FallbackEnv:
+        metadata: dict[str, list[str]] = {}
+
+        def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None) -> None:
+            self.np_random = np.random.default_rng(seed)
+            return None
+
+    class _FallbackBox:
+        def __init__(self, low: float, high: float, shape: tuple[int, ...], dtype: Any) -> None:
+            self.low = low
+            self.high = high
+            self.shape = tuple(shape)
+            self.dtype = np.dtype(dtype)
+
+    class _FallbackMultiBinary:
+        def __init__(self, n: int) -> None:
+            self.n = int(n)
+            self.shape = (self.n,)
+            self.dtype = np.dtype(np.int8)
+
+    class _FallbackDict:
+        def __init__(self, mapping: dict[str, Any]) -> None:
+            self.spaces = dict(mapping)
+
+    class _FallbackSpaces:
+        Box = _FallbackBox
+        MultiBinary = _FallbackMultiBinary
+        Dict = _FallbackDict
+
+    class _FallbackGym:
+        Env = _FallbackEnv
+
+    gym = _FallbackGym()
+    spaces = _FallbackSpaces()
+
+
+def _sigmoid(value: float) -> float:
+    return 1.0 / (1.0 + float(np.exp(-value)))
+
+
+@dataclass(frozen=True)
+class EnvConfig:
+    logit_scale: float = 5.0
+    cash_scale: float = 3.0
+    topk: int | None = None
+
+
+class CoreTradingEnv(gym.Env):
+    """
+    Phase 1.3 Gymnasium env skeleton.
+
+    Action semantics follow Scheme A:
+      - action is logits preference vector [cash + N assets]
+      - env applies tradeable mask at action endpoint
+      - env maps logits to long-only simplex weights
+    """
+
+    metadata = {"render_modes": []}
+
+    def __init__(
+        self,
+        x_adj: np.ndarray,
+        tradeable_mask: np.ndarray,
+        *,
+        macro: np.ndarray | None = None,
+        asset_returns: np.ndarray | None = None,
+        config: EnvConfig | None = None,
+    ) -> None:
+        self.x_adj = np.asarray(x_adj, dtype=np.float32)
+        if self.x_adj.ndim != 4:
+            raise ValueError("x_adj must be 4D: [T, N, L, F].")
+
+        self.tradeable_mask = np.asarray(tradeable_mask, dtype=bool)
+        if self.tradeable_mask.ndim != 2:
+            raise ValueError("tradeable_mask must be 2D: [T, N].")
+        if self.tradeable_mask.shape != self.x_adj.shape[:2]:
+            raise ValueError("tradeable_mask shape must match x_adj[:2] == [T, N].")
+
+        self.time_steps, self.n_assets, self.lookback, self.n_features = self.x_adj.shape
+        if self.time_steps < 2:
+            raise ValueError("x_adj must contain at least 2 timesteps for step/reset loop.")
+
+        if macro is None:
+            self.macro = np.zeros((self.time_steps, 1), dtype=np.float32)
+        else:
+            self.macro = np.asarray(macro, dtype=np.float32)
+            if self.macro.ndim != 2 or self.macro.shape[0] != self.time_steps:
+                raise ValueError("macro must be 2D with shape [T, D_macro].")
+        self.n_macro = self.macro.shape[1]
+
+        if asset_returns is None:
+            self.asset_returns = np.zeros((self.time_steps, self.n_assets), dtype=np.float32)
+        else:
+            self.asset_returns = np.asarray(asset_returns, dtype=np.float32)
+            if self.asset_returns.shape != (self.time_steps, self.n_assets):
+                raise ValueError("asset_returns must have shape [T, N].")
+
+        self.config = config or EnvConfig()
+        if self.config.topk is not None and (self.config.topk <= 0 or self.config.topk > self.n_assets):
+            raise ValueError("config.topk must be in [1, N] when provided.")
+
+        self.action_space = spaces.Box(
+            low=-1.0, high=1.0, shape=(self.n_assets + 1,), dtype=np.float32
+        )
+        self.observation_space = spaces.Dict(
+            {
+                "x_adj": spaces.Box(
+                    low=-np.inf,
+                    high=np.inf,
+                    shape=(self.n_assets, self.lookback, self.n_features),
+                    dtype=np.float32,
+                ),
+                "tradeable_mask": spaces.MultiBinary(self.n_assets),
+                "macro": spaces.Box(
+                    low=-np.inf, high=np.inf, shape=(self.n_macro,), dtype=np.float32
+                ),
+                "w_prev": spaces.Box(
+                    low=0.0, high=1.0, shape=(self.n_assets + 1,), dtype=np.float32
+                ),
+                "delta_exec": spaces.Box(
+                    low=-1.0, high=1.0, shape=(self.n_assets + 1,), dtype=np.float32
+                ),
+            }
+        )
+
+        self._t = 0
+        self._w_prev = np.zeros(self.n_assets + 1, dtype=np.float32)
+        self._delta_exec = np.zeros(self.n_assets + 1, dtype=np.float32)
+
+    def reset(
+        self, *, seed: int | None = None, options: dict[str, Any] | None = None
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        super().reset(seed=seed)
+        self._t = 0
+        self._w_prev = np.zeros(self.n_assets + 1, dtype=np.float32)
+        self._w_prev[0] = 1.0
+        self._delta_exec = np.zeros(self.n_assets + 1, dtype=np.float32)
+        return self._build_obs(self._t), {"t": self._t}
+
+    def step(
+        self, action: np.ndarray
+    ) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, Any]]:
+        if self._t >= self.time_steps - 1:
+            raise RuntimeError("Episode is done. Call reset() before next step().")
+
+        action_arr = np.asarray(action, dtype=np.float32)
+        expected_shape = (self.n_assets + 1,)
+        if action_arr.shape != expected_shape:
+            raise ValueError(f"action must have shape {expected_shape}.")
+        action_arr = np.clip(action_arr, -1.0, 1.0)
+
+        current_t = self._t
+        mask_t = self.tradeable_mask[current_t]
+
+        w_target = self._map_action_to_target_weights(action_arr, mask_t)
+        w_exec = self._apply_execution_constraints(w_target)
+        reward = self._compute_reward(w_exec, current_t)
+
+        self._delta_exec = (w_exec - w_target).astype(np.float32)
+        self._w_prev = w_exec.astype(np.float32)
+        self._t = current_t + 1
+
+        terminated = self._t >= self.time_steps - 1
+        truncated = False
+        obs = self._build_obs(self._t)
+        info = {
+            "t": self._t,
+            "w_target": w_target.copy(),
+            "w_exec": w_exec.copy(),
+            "tradeable_mask": mask_t.copy(),
+        }
+        return obs, reward, terminated, truncated, info
+
+    def _build_obs(self, t: int) -> dict[str, np.ndarray]:
+        return {
+            "x_adj": self.x_adj[t].astype(np.float32, copy=True),
+            "tradeable_mask": self.tradeable_mask[t].astype(np.int8, copy=True),
+            "macro": self.macro[t].astype(np.float32, copy=True),
+            "w_prev": self._w_prev.astype(np.float32, copy=True),
+            "delta_exec": self._delta_exec.astype(np.float32, copy=True),
+        }
+
+    def _map_action_to_target_weights(
+        self, action: np.ndarray, tradeable_mask_t: np.ndarray
+    ) -> np.ndarray:
+        logits = action * float(self.config.logit_scale)
+        cash_logit = float(logits[0])
+        logits_stock = logits[1:].copy()
+
+        masked_logits_stock = np.where(tradeable_mask_t, logits_stock, -1e9)
+        w_stock_soft = self._masked_softmax(masked_logits_stock, tradeable_mask_t)
+        w_stock_target = self._apply_hard_topk(w_stock_soft)
+
+        w_cash = _sigmoid(cash_logit * float(self.config.cash_scale))
+        weights = np.zeros(self.n_assets + 1, dtype=np.float32)
+        weights[0] = w_cash
+        weights[1:] = (1.0 - w_cash) * w_stock_target
+        return weights
+
+    @staticmethod
+    def _masked_softmax(logits: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        output = np.zeros_like(logits, dtype=np.float32)
+        if not np.any(mask):
+            return output
+
+        valid_logits = logits[mask]
+        shifted = valid_logits - np.max(valid_logits)
+        exp_values = np.exp(shifted)
+        denom = float(np.sum(exp_values))
+        if denom <= 0.0:
+            output[mask] = 1.0 / float(np.sum(mask))
+            return output
+
+        output[mask] = exp_values / denom
+        return output
+
+    def _apply_hard_topk(self, stock_weights: np.ndarray) -> np.ndarray:
+        topk = self.config.topk
+        if topk is None or topk >= self.n_assets:
+            return stock_weights.astype(np.float32, copy=False)
+
+        positive_count = int(np.count_nonzero(stock_weights > 0.0))
+        if positive_count == 0:
+            return np.zeros_like(stock_weights, dtype=np.float32)
+
+        k = min(topk, positive_count)
+        topk_idx = np.argpartition(stock_weights, -k)[-k:]
+        keep = np.zeros_like(stock_weights, dtype=bool)
+        keep[topk_idx] = True
+        pruned = np.where(keep, stock_weights, 0.0).astype(np.float32, copy=False)
+        total = float(np.sum(pruned))
+        if total > 0.0:
+            pruned /= total
+        return pruned
+
+    def _apply_execution_constraints(self, w_target: np.ndarray) -> np.ndarray:
+        """
+        Placeholder for execution-side constraints:
+        min weight / rebalance band / min_notional / partial fill, etc.
+        """
+
+        return w_target.astype(np.float32, copy=True)
+
+    def _compute_reward(self, w_exec: np.ndarray, t: int) -> float:
+        stock_return_t = self.asset_returns[t]
+        return float(np.dot(w_exec[1:], stock_return_t))

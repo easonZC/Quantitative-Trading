@@ -1,0 +1,98 @@
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+
+from src.envs.core import CoreTradingEnv, EnvConfig
+
+
+def _build_env() -> CoreTradingEnv:
+    x_adj = np.arange(3 * 3 * 2 * 2, dtype=np.float32).reshape(3, 3, 2, 2)
+    tradeable_mask = np.array(
+        [
+            [True, False, True],
+            [True, True, False],
+            [False, True, True],
+        ],
+        dtype=bool,
+    )
+    macro = np.array(
+        [
+            [0.1, 0.2],
+            [0.3, 0.4],
+            [0.5, 0.6],
+        ],
+        dtype=np.float32,
+    )
+    asset_returns = np.array(
+        [
+            [0.01, -0.03, 0.02],
+            [0.00, 0.01, -0.02],
+            [0.03, -0.01, 0.01],
+        ],
+        dtype=np.float32,
+    )
+    return CoreTradingEnv(
+        x_adj,
+        tradeable_mask,
+        macro=macro,
+        asset_returns=asset_returns,
+        config=EnvConfig(logit_scale=5.0, cash_scale=3.0, topk=2),
+    )
+
+
+def test_reset_builds_observation_shapes():
+    env = _build_env()
+    obs, info = env.reset(seed=7)
+
+    assert info["t"] == 0
+    assert set(obs.keys()) == {"x_adj", "tradeable_mask", "macro", "w_prev", "delta_exec"}
+    assert obs["x_adj"].shape == (3, 2, 2)
+    assert obs["tradeable_mask"].shape == (3,)
+    assert obs["macro"].shape == (2,)
+    assert obs["w_prev"].shape == (4,)
+    assert obs["delta_exec"].shape == (4,)
+    np.testing.assert_allclose(obs["w_prev"], np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    np.testing.assert_array_equal(obs["tradeable_mask"], np.array([1, 0, 1], dtype=np.int8))
+
+
+def test_step_applies_tradeable_mask_before_weight_mapping():
+    env = _build_env()
+    env.reset()
+
+    action = np.array([0.0, -0.9, 1.0, -0.9], dtype=np.float32)
+    obs, reward, terminated, truncated, info = env.step(action)
+
+    assert isinstance(reward, float)
+    assert not terminated
+    assert not truncated
+    assert info["t"] == 1
+    assert info["w_target"].shape == (4,)
+    assert info["w_exec"].shape == (4,)
+    assert info["w_target"][2] == 0.0
+    np.testing.assert_allclose(info["w_exec"], info["w_target"])
+    np.testing.assert_allclose(obs["delta_exec"], np.zeros(4, dtype=np.float32))
+    assert np.isclose(np.sum(info["w_target"]), 1.0, atol=1e-6)
+    assert np.all(info["w_target"][1:] >= 0.0)
+
+
+def test_step_reset_minimal_loop_and_terminal_behavior():
+    env = _build_env()
+    env.reset()
+
+    action = np.zeros(4, dtype=np.float32)
+    _, _, terminated_1, truncated_1, info_1 = env.step(action)
+    assert not terminated_1
+    assert not truncated_1
+    assert info_1["t"] == 1
+
+    _, _, terminated_2, truncated_2, info_2 = env.step(action)
+    assert terminated_2
+    assert not truncated_2
+    assert info_2["t"] == 2
+
+    with pytest.raises(RuntimeError, match="Episode is done"):
+        env.step(action)

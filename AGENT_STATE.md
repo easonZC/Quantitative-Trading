@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: Phase 1.2 completed; entering Phase 1.3 (Core Gymnasium Env)
+- Phase: Phase 1.3 completed; entering Phase 1.4 (Execution Mapping Refinement)
 
 ## Objective (1 sentence)
-- 在完成掩码与标准化后，下一步搭建 Env 主循环骨架并接入执行约束占位逻辑。
+- 在 Env 骨架落地后，下一步把 logits->稀疏权重映射从占位 softmax 升级到 entmax/sparsemax 并补齐执行端测试。
 
 ## Next task (single-task)
-- Task: 实现 `src/envs/core.py` 的 Gymnasium Env 骨架（obs 组装、`tradeable_mask` 接入、`step/reset` 最小闭环），并补齐基础形状与掩码应用测试。
+- Task: 在 `src/envs/core.py` 中实现 `entmax/sparsemax + hard topk` 的执行映射（保持 tradeable_mask 先行），并补充 cash/stock simplex 与 TopK 约束测试。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -26,7 +26,7 @@
 ## Last failure
 - Date/Run: 2026-03-01 / local
 - Error: N/A (green)
-- Pointer: `src/envs/normalizer.py`、`tests/test_normalizer.py` 新增并通过；全量 `pytest -q` 通过。
+- Pointer: `src/envs/core.py`、`tests/test_core_env.py` 新增并通过；全量 `pytest -q` 通过。
 
 ## What changed
 - Confirmed/scaffolded core tree: `src/`, `conf/`, `tests/`, `runs/` (+ expected subdirs).
@@ -46,10 +46,19 @@
   - no-future-leakage check,
   - rolling window boundary behavior check,
   - stock vs macro normalization consistency check.
+- Implemented Phase 1.3 Gymnasium env skeleton in `src/envs/core.py`:
+  - observation assembly for `x_adj/tradeable_mask/macro/w_prev/delta_exec`,
+  - action endpoint applies `tradeable_mask` before stock-leg mapping,
+  - minimal `reset/step` closed loop with placeholder execution constraints and reward stub.
+- Added `tests/test_core_env.py`:
+  - reset observation shape/key checks,
+  - action-mask enforcement check (`mask=0` asset weight remains zero),
+  - minimal terminal loop behavior and post-terminal step guard.
 
 ## Reproduce
 - `pytest tests/test_masks.py -q`
 - `pytest tests/test_normalizer.py -q`
+- `pytest tests/test_core_env.py -q`
 - `pytest -q`
 
 ## Stop conditions
