@@ -244,6 +244,22 @@ class CoreTradingEnv(gym.Env):
             "execution_cost_fee_ratio": execution_diagnostics["cost_fee_ratio"],
             "execution_cost_slippage_ratio": execution_diagnostics["cost_slippage_ratio"],
             "execution_cost_impact_ratio": execution_diagnostics["cost_impact_ratio"],
+            "execution_cost_per_notional": execution_diagnostics["cost_total_per_notional"],
+            "execution_cost_fee_per_notional": execution_diagnostics["cost_fee_per_notional"],
+            "execution_cost_slippage_per_notional": execution_diagnostics[
+                "cost_slippage_per_notional"
+            ],
+            "execution_cost_impact_per_notional": execution_diagnostics[
+                "cost_impact_per_notional"
+            ],
+            "execution_cost_per_turnover": execution_diagnostics["cost_total_per_turnover"],
+            "execution_cost_fee_per_turnover": execution_diagnostics["cost_fee_per_turnover"],
+            "execution_cost_slippage_per_turnover": execution_diagnostics[
+                "cost_slippage_per_turnover"
+            ],
+            "execution_cost_impact_per_turnover": execution_diagnostics[
+                "cost_impact_per_turnover"
+            ],
             "execution_cost_breakdown": execution_diagnostics["cost_breakdown"].copy(),
             "execution_diagnostics": execution_diagnostics,
         }
@@ -555,6 +571,11 @@ class CoreTradingEnv(gym.Env):
         portfolio_value = float(self.config.portfolio_value)
         executed_notional = float(np.sum(delta_exec_abs)) * portfolio_value
         target_notional = float(np.sum(delta_target_abs)) * portfolio_value
+        turnover_target = 0.5 * float(np.sum(delta_target_abs))
+        turnover_exec = 0.5 * float(np.sum(delta_exec_abs))
+        turnover_gap = 0.5 * float(np.sum(np.abs(w_target_arr - w_exec_arr)))
+        stock_turnover_target = 0.5 * float(np.sum(delta_target_abs[1:]))
+        stock_turnover_exec = 0.5 * float(np.sum(delta_exec_abs[1:]))
 
         fee_bps = float(self.config.fee_bps)
         slippage_bps = float(self.config.slippage_bps)
@@ -567,13 +588,33 @@ class CoreTradingEnv(gym.Env):
         slippage_cost_ratio = slippage_cost / portfolio_value if portfolio_value > 0.0 else 0.0
         impact_cost_ratio = impact_cost / portfolio_value if portfolio_value > 0.0 else 0.0
         total_cost_ratio = total_cost / portfolio_value if portfolio_value > 0.0 else 0.0
+        fee_cost_per_notional = fee_cost / executed_notional if executed_notional > order_eps else 0.0
+        slippage_cost_per_notional = (
+            slippage_cost / executed_notional if executed_notional > order_eps else 0.0
+        )
+        impact_cost_per_notional = (
+            impact_cost / executed_notional if executed_notional > order_eps else 0.0
+        )
+        total_cost_per_notional = (
+            total_cost / executed_notional if executed_notional > order_eps else 0.0
+        )
+        fee_cost_per_turnover = fee_cost / turnover_exec if turnover_exec > order_eps else 0.0
+        slippage_cost_per_turnover = (
+            slippage_cost / turnover_exec if turnover_exec > order_eps else 0.0
+        )
+        impact_cost_per_turnover = (
+            impact_cost / turnover_exec if turnover_exec > order_eps else 0.0
+        )
+        total_cost_per_turnover = (
+            total_cost / turnover_exec if turnover_exec > order_eps else 0.0
+        )
 
         return {
-            "turnover_target": 0.5 * float(np.sum(delta_target_abs)),
-            "turnover_exec": 0.5 * float(np.sum(delta_exec_abs)),
-            "turnover_gap": 0.5 * float(np.sum(np.abs(w_target_arr - w_exec_arr))),
-            "stock_turnover_target": 0.5 * float(np.sum(delta_target_abs[1:])),
-            "stock_turnover_exec": 0.5 * float(np.sum(delta_exec_abs[1:])),
+            "turnover_target": turnover_target,
+            "turnover_exec": turnover_exec,
+            "turnover_gap": turnover_gap,
+            "stock_turnover_target": stock_turnover_target,
+            "stock_turnover_exec": stock_turnover_exec,
             "active_order_count": int(np.count_nonzero(active_order_mask)),
             "executed_order_count": int(np.count_nonzero(executed_order_mask)),
             "constraint_hit_ratio": float(constraint_report["hit_ratios"]["total"]),
@@ -590,6 +631,14 @@ class CoreTradingEnv(gym.Env):
             "cost_impact_ratio": impact_cost_ratio,
             "cost_total": total_cost,
             "cost_total_ratio": total_cost_ratio,
+            "cost_fee_per_notional": fee_cost_per_notional,
+            "cost_slippage_per_notional": slippage_cost_per_notional,
+            "cost_impact_per_notional": impact_cost_per_notional,
+            "cost_total_per_notional": total_cost_per_notional,
+            "cost_fee_per_turnover": fee_cost_per_turnover,
+            "cost_slippage_per_turnover": slippage_cost_per_turnover,
+            "cost_impact_per_turnover": impact_cost_per_turnover,
+            "cost_total_per_turnover": total_cost_per_turnover,
             "cost_breakdown": {
                 "fee": fee_cost,
                 "slippage": slippage_cost,
@@ -598,6 +647,14 @@ class CoreTradingEnv(gym.Env):
                 "slippage_ratio": slippage_cost_ratio,
                 "impact_ratio": impact_cost_ratio,
                 "total": total_cost,
+                "fee_per_notional": fee_cost_per_notional,
+                "slippage_per_notional": slippage_cost_per_notional,
+                "impact_per_notional": impact_cost_per_notional,
+                "total_per_notional": total_cost_per_notional,
+                "fee_per_turnover": fee_cost_per_turnover,
+                "slippage_per_turnover": slippage_cost_per_turnover,
+                "impact_per_turnover": impact_cost_per_turnover,
+                "total_per_turnover": total_cost_per_turnover,
                 "fee_bps": fee_bps,
                 "slippage_bps": slippage_bps,
                 "impact_bps": impact_bps,

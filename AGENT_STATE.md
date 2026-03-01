@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: Phase 1.9 completed; entering Phase 1.10 (Execution Cost Diagnostics Polish)
+- Phase: Phase 1.10 completed; entering Phase 1.11 (Execution Cost Diagnostics bps Polish)
 
 ## Objective (1 sentence)
 - 在执行约束骨架可用后，继续细化执行端可配置项并保持 `env.step` 闭环可测、可追踪。
 
 ## Next task (single-task)
-- Task: 在 `src/envs/core.py` 中补充执行成本占位诊断的归一化辅助字段（如 per-notional/per-turnover）并补充 `step-info` 对应单测。
+- Task: 在 `src/envs/core.py` 中补充执行成本 bps 归一化辅助字段（如 per-notional-bps/per-turnover-bps）并补充 `step-info` 对应单测。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -26,7 +26,7 @@
 ## Last failure
 - Date/Run: 2026-03-01 / local
 - Error: N/A (green)
-- Pointer: `src/envs/core.py` 已补齐执行成本分解占位字段并回传至 `step info`，`tests/test_core_env.py` 新增对应分解字段断言并通过。
+- Pointer: `src/envs/core.py` 已补齐执行成本归一化辅助字段（per-notional/per-turnover）并回传至 `step info`，`tests/test_core_env.py` 新增对应断言并通过。
 
 ## What changed
 - Confirmed/scaffolded core tree: `src/`, `conf/`, `tests/`, `runs/` (+ expected subdirs).
@@ -101,6 +101,13 @@
 - Extended `tests/test_core_env.py`:
   - expanded no-active-order stability assertions to cover all new cost decomposition placeholders,
   - added step-info decomposition assertions for deterministic non-zero cost path.
+- Implemented Phase 1.10 execution cost diagnostics polish in `src/envs/core.py`:
+  - added cost normalization helper fields (`cost_*_per_notional`, `cost_*_per_turnover`) with zero-denominator safe fallback,
+  - expanded nested `cost_breakdown` with per-notional/per-turnover placeholders for fee/slippage/impact/total,
+  - exposed top-level step-info aliases (`execution_cost_*_per_notional`, `execution_cost_*_per_turnover`) for lightweight monitoring.
+- Extended `tests/test_core_env.py`:
+  - expanded zero-active-order stability assertions to include all per-notional/per-turnover placeholders,
+  - added deterministic non-zero path assertions for diagnostics + step-info normalization fields.
 
 ## Reproduce
 - `pytest tests/test_masks.py -q`

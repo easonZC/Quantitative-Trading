@@ -321,12 +321,30 @@ def test_step_info_diagnostics_stable_when_no_active_orders():
     assert np.isclose(info["execution_diagnostics"]["cost_impact_ratio"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_diagnostics"]["cost_total"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_diagnostics"]["cost_total_ratio"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_fee_per_notional"], 0.0, atol=1e-8)
+    assert np.isclose(
+        info["execution_diagnostics"]["cost_slippage_per_notional"], 0.0, atol=1e-8
+    )
+    assert np.isclose(info["execution_diagnostics"]["cost_impact_per_notional"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_total_per_notional"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_fee_per_turnover"], 0.0, atol=1e-8)
+    assert np.isclose(
+        info["execution_diagnostics"]["cost_slippage_per_turnover"], 0.0, atol=1e-8
+    )
+    assert np.isclose(info["execution_diagnostics"]["cost_impact_per_turnover"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_total_per_turnover"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_diagnostics"]["cost_breakdown"]["total"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_diagnostics"]["cost_breakdown"]["fee_ratio"], 0.0, atol=1e-8)
     assert np.isclose(
         info["execution_diagnostics"]["cost_breakdown"]["slippage_ratio"], 0.0, atol=1e-8
     )
     assert np.isclose(info["execution_diagnostics"]["cost_breakdown"]["impact_ratio"], 0.0, atol=1e-8)
+    assert np.isclose(
+        info["execution_diagnostics"]["cost_breakdown"]["total_per_notional"], 0.0, atol=1e-8
+    )
+    assert np.isclose(
+        info["execution_diagnostics"]["cost_breakdown"]["total_per_turnover"], 0.0, atol=1e-8
+    )
     assert np.isclose(info["execution_cost"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_cost_ratio"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_cost_fee"], 0.0, atol=1e-8)
@@ -335,6 +353,14 @@ def test_step_info_diagnostics_stable_when_no_active_orders():
     assert np.isclose(info["execution_cost_fee_ratio"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_cost_slippage_ratio"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_cost_impact_ratio"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_per_notional"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_fee_per_notional"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_slippage_per_notional"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_impact_per_notional"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_per_turnover"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_fee_per_turnover"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_slippage_per_turnover"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_impact_per_turnover"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_cost_breakdown"]["total"], 0.0, atol=1e-8)
     assert np.isclose(
         info["execution_diagnostics"]["constraint_active_order_hit_ratio"], 0.0, atol=1e-8
@@ -363,9 +389,19 @@ def test_step_info_reports_execution_cost_breakdown_placeholders():
     assert np.isclose(diagnostics["cost_impact_ratio"], 0.0002, atol=1e-8)
     assert np.isclose(diagnostics["cost_total"], 1.7, atol=1e-8)
     assert np.isclose(diagnostics["cost_total_ratio"], 0.0017, atol=1e-8)
+    assert np.isclose(diagnostics["cost_fee_per_notional"], 0.001, atol=1e-8)
+    assert np.isclose(diagnostics["cost_slippage_per_notional"], 0.0005, atol=1e-8)
+    assert np.isclose(diagnostics["cost_impact_per_notional"], 0.0002, atol=1e-8)
+    assert np.isclose(diagnostics["cost_total_per_notional"], 0.0017, atol=1e-8)
+    assert np.isclose(diagnostics["cost_fee_per_turnover"], 2.0, atol=1e-8)
+    assert np.isclose(diagnostics["cost_slippage_per_turnover"], 1.0, atol=1e-8)
+    assert np.isclose(diagnostics["cost_impact_per_turnover"], 0.4, atol=1e-8)
+    assert np.isclose(diagnostics["cost_total_per_turnover"], 3.4, atol=1e-8)
     assert np.isclose(diagnostics["cost_breakdown"]["fee_ratio"], 0.001, atol=1e-8)
     assert np.isclose(diagnostics["cost_breakdown"]["slippage_ratio"], 0.0005, atol=1e-8)
     assert np.isclose(diagnostics["cost_breakdown"]["impact_ratio"], 0.0002, atol=1e-8)
+    assert np.isclose(diagnostics["cost_breakdown"]["total_per_notional"], 0.0017, atol=1e-8)
+    assert np.isclose(diagnostics["cost_breakdown"]["total_per_turnover"], 3.4, atol=1e-8)
     assert np.isclose(diagnostics["cost_breakdown"]["total_bps"], 17.0, atol=1e-8)
     assert np.isclose(info["execution_cost"], 1.7, atol=1e-8)
     assert np.isclose(info["execution_cost_ratio"], 0.0017, atol=1e-8)
@@ -375,4 +411,12 @@ def test_step_info_reports_execution_cost_breakdown_placeholders():
     assert np.isclose(info["execution_cost_fee_ratio"], 0.001, atol=1e-8)
     assert np.isclose(info["execution_cost_slippage_ratio"], 0.0005, atol=1e-8)
     assert np.isclose(info["execution_cost_impact_ratio"], 0.0002, atol=1e-8)
+    assert np.isclose(info["execution_cost_per_notional"], 0.0017, atol=1e-8)
+    assert np.isclose(info["execution_cost_fee_per_notional"], 0.001, atol=1e-8)
+    assert np.isclose(info["execution_cost_slippage_per_notional"], 0.0005, atol=1e-8)
+    assert np.isclose(info["execution_cost_impact_per_notional"], 0.0002, atol=1e-8)
+    assert np.isclose(info["execution_cost_per_turnover"], 3.4, atol=1e-8)
+    assert np.isclose(info["execution_cost_fee_per_turnover"], 2.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_slippage_per_turnover"], 1.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_impact_per_turnover"], 0.4, atol=1e-8)
     assert np.isclose(info["execution_cost_breakdown"]["total"], 1.7, atol=1e-8)
