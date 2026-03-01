@@ -57,6 +57,10 @@ class EnvConfig:
     entmax_alpha: float = 1.5
     entmax_n_iter: int = 50
     topk: int | None = None
+    band_weight: float = 0.0
+    min_notional: float = 0.0
+    min_weight: float = 0.0
+    portfolio_value: float = 1.0
 
 
 class CoreTradingEnv(gym.Env):
@@ -118,6 +122,14 @@ class CoreTradingEnv(gym.Env):
             raise ValueError("config.entmax_alpha must be > 1.0.")
         if self.config.entmax_n_iter <= 0:
             raise ValueError("config.entmax_n_iter must be >= 1.")
+        if self.config.band_weight < 0.0:
+            raise ValueError("config.band_weight must be >= 0.0.")
+        if self.config.min_notional < 0.0:
+            raise ValueError("config.min_notional must be >= 0.0.")
+        if self.config.min_weight < 0.0 or self.config.min_weight >= 1.0:
+            raise ValueError("config.min_weight must be in [0.0, 1.0).")
+        if self.config.portfolio_value <= 0.0:
+            raise ValueError("config.portfolio_value must be > 0.0.")
 
         self.action_space = spaces.Box(
             low=-1.0, high=1.0, shape=(self.n_assets + 1,), dtype=np.float32
@@ -173,7 +185,7 @@ class CoreTradingEnv(gym.Env):
         mask_t = self.tradeable_mask[current_t]
 
         w_target = self._map_action_to_target_weights(action_arr, mask_t)
-        w_exec = self._apply_execution_constraints(w_target)
+        w_exec = self._apply_execution_constraints(w_target, mask_t)
         reward = self._compute_reward(w_exec, current_t)
 
         self._delta_exec = (w_exec - w_target).astype(np.float32)
@@ -320,13 +332,53 @@ class CoreTradingEnv(gym.Env):
             return output
         return probs / total
 
-    def _apply_execution_constraints(self, w_target: np.ndarray) -> np.ndarray:
+    def _apply_execution_constraints(
+        self, w_target: np.ndarray, tradeable_mask_t: np.ndarray
+    ) -> np.ndarray:
         """
-        Placeholder for execution-side constraints:
-        min weight / rebalance band / min_notional / partial fill, etc.
-        """
+        Configurable execution-constraint skeleton.
 
-        return w_target.astype(np.float32, copy=True)
+        Current entry points:
+          - band_weight: hold rebalance when |w_target - w_prev| is below threshold.
+          - min_notional: hold rebalance when implied order notional is too small.
+          - min_weight: prune tiny stock legs after constraint projection.
+
+        This keeps a deterministic local closed loop; richer microstructure mechanics
+        (partial fills, queue priority, multi-try execution windows) remain Phase 4 work.
+        """
+        w_target_arr = np.asarray(w_target, dtype=np.float64)
+        w_prev = np.asarray(self._w_prev, dtype=np.float64)
+        w_exec = w_target_arr.copy()
+
+        delta = w_target_arr - w_prev
+        no_trade = np.zeros_like(delta, dtype=bool)
+
+        if self.config.band_weight > 0.0:
+            no_trade |= np.abs(delta) < float(self.config.band_weight)
+
+        if self.config.min_notional > 0.0:
+            min_weight_delta = float(self.config.min_notional) / float(self.config.portfolio_value)
+            no_trade |= np.abs(delta) < min_weight_delta
+
+        if np.any(no_trade):
+            w_exec = np.where(no_trade, w_prev, w_exec)
+
+        if self.config.min_weight > 0.0:
+            stock_weights = w_exec[1:]
+            tiny_positions = (stock_weights > 0.0) & (stock_weights < float(self.config.min_weight))
+            w_exec[1:] = np.where(tiny_positions, 0.0, stock_weights)
+
+        w_exec[1:] = np.where(tradeable_mask_t, w_exec[1:], 0.0)
+        w_exec = np.clip(w_exec, 0.0, None)
+
+        total = float(np.sum(w_exec))
+        if total <= 0.0:
+            w_exec = np.zeros(self.n_assets + 1, dtype=np.float64)
+            w_exec[0] = 1.0
+        else:
+            w_exec /= total
+
+        return w_exec.astype(np.float32, copy=False)
 
     def _compute_reward(self, w_exec: np.ndarray, t: int) -> float:
         stock_return_t = self.asset_returns[t]

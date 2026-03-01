@@ -9,7 +9,15 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from src.envs.core import CoreTradingEnv, EnvConfig
 
 
-def _build_env(*, entmax_mode: str = "entmax15", topk: int | None = 2) -> CoreTradingEnv:
+def _build_env(
+    *,
+    entmax_mode: str = "entmax15",
+    topk: int | None = 2,
+    band_weight: float = 0.0,
+    min_notional: float = 0.0,
+    min_weight: float = 0.0,
+    portfolio_value: float = 1.0,
+) -> CoreTradingEnv:
     x_adj = np.arange(3 * 3 * 2 * 2, dtype=np.float32).reshape(3, 3, 2, 2)
     tradeable_mask = np.array(
         [
@@ -40,7 +48,16 @@ def _build_env(*, entmax_mode: str = "entmax15", topk: int | None = 2) -> CoreTr
         tradeable_mask,
         macro=macro,
         asset_returns=asset_returns,
-        config=EnvConfig(logit_scale=5.0, cash_scale=3.0, entmax_mode=entmax_mode, topk=topk),
+        config=EnvConfig(
+            logit_scale=5.0,
+            cash_scale=3.0,
+            entmax_mode=entmax_mode,
+            topk=topk,
+            band_weight=band_weight,
+            min_notional=min_notional,
+            min_weight=min_weight,
+            portfolio_value=portfolio_value,
+        ),
     )
 
 
@@ -128,3 +145,25 @@ def test_action_mapping_applies_hard_topk_constraint():
     assert np.count_nonzero(stock_weights > 1e-8) <= 1
     assert stock_weights[1] == 0.0
     assert np.isclose(np.sum(info["w_target"]), 1.0, atol=1e-6)
+
+
+def test_execution_constraints_band_weight_holds_small_rebalance():
+    env = _build_env(band_weight=0.06)
+    env.reset()
+
+    env._w_prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
+    w_target = np.array([0.25, 0.35, 0.0, 0.40], dtype=np.float32)
+
+    w_exec = env._apply_execution_constraints(w_target, env.tradeable_mask[0])
+    np.testing.assert_allclose(w_exec, env._w_prev, atol=1e-6)
+
+
+def test_execution_constraints_min_notional_holds_small_orders():
+    env = _build_env(min_notional=30.0, portfolio_value=1000.0)
+    env.reset()
+
+    env._w_prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
+    w_target = np.array([0.22, 0.38, 0.0, 0.40], dtype=np.float32)
+
+    w_exec = env._apply_execution_constraints(w_target, env.tradeable_mask[0])
+    np.testing.assert_allclose(w_exec, env._w_prev, atol=1e-6)

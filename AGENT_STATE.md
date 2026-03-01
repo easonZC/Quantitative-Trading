@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: Phase 1.4 completed; entering Phase 1.5 (Execution Constraints Skeleton)
+- Phase: Phase 1.5 completed; entering Phase 1.6 (Execution Constraints Refinement)
 
 ## Objective (1 sentence)
-- 在稀疏执行映射落地后，下一步补齐执行约束骨架（band/min_notional/min_weight）并维持可测闭环。
+- 在执行约束骨架可用后，继续细化执行端可配置项并保持 `env.step` 闭环可测、可追踪。
 
 ## Next task (single-task)
-- Task: 在 `src/envs/core.py` 中把 `_apply_execution_constraints` 从占位升级为可配置骨架（至少含 band/min_notional 入口），并补充对应单测。
+- Task: 在 `src/envs/core.py` 中继续细化执行约束（优先补 `band_notional`/约束命中信息回传），并补充对应单测。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -26,7 +26,7 @@
 ## Last failure
 - Date/Run: 2026-03-01 / local
 - Error: N/A (green)
-- Pointer: `src/envs/core.py` 执行映射已升级为 `entmax/sparsemax + hard topk`，`tests/test_core_env.py` 新增 simplex/topk 约束测试并通过。
+- Pointer: `src/envs/core.py` 已补齐 `band_weight/min_notional/min_weight` 执行约束入口，`tests/test_core_env.py` 新增约束命中测试并通过。
 
 ## What changed
 - Confirmed/scaffolded core tree: `src/`, `conf/`, `tests/`, `runs/` (+ expected subdirs).
@@ -62,6 +62,14 @@
 - Extended `tests/test_core_env.py`:
   - parametric simplex checks for both `entmax15` and `sparsemax`,
   - hard TopK constraint check (`topk=1`) with masked asset stay-zero assertion.
+- Implemented Phase 1.5 execution constraints skeleton in `src/envs/core.py`:
+  - added config entries: `band_weight/min_notional/min_weight/portfolio_value`,
+  - upgraded `_apply_execution_constraints` from placeholder to deterministic projection skeleton,
+  - constraint path now supports small-delta hold (`band_weight`) and small-notional hold (`min_notional`) plus tiny-leg pruning (`min_weight`),
+  - preserves long-only simplex and re-applies action-end tradeable-mask safeguard after constraints.
+- Extended `tests/test_core_env.py`:
+  - added `band_weight` no-trade threshold unit test,
+  - added `min_notional` no-trade threshold unit test.
 
 ## Reproduce
 - `pytest tests/test_masks.py -q`
