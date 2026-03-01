@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: Phase 1.3 completed; entering Phase 1.4 (Execution Mapping Refinement)
+- Phase: Phase 1.4 completed; entering Phase 1.5 (Execution Constraints Skeleton)
 
 ## Objective (1 sentence)
-- 在 Env 骨架落地后，下一步把 logits->稀疏权重映射从占位 softmax 升级到 entmax/sparsemax 并补齐执行端测试。
+- 在稀疏执行映射落地后，下一步补齐执行约束骨架（band/min_notional/min_weight）并维持可测闭环。
 
 ## Next task (single-task)
-- Task: 在 `src/envs/core.py` 中实现 `entmax/sparsemax + hard topk` 的执行映射（保持 tradeable_mask 先行），并补充 cash/stock simplex 与 TopK 约束测试。
+- Task: 在 `src/envs/core.py` 中把 `_apply_execution_constraints` 从占位升级为可配置骨架（至少含 band/min_notional 入口），并补充对应单测。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -26,7 +26,7 @@
 ## Last failure
 - Date/Run: 2026-03-01 / local
 - Error: N/A (green)
-- Pointer: `src/envs/core.py`、`tests/test_core_env.py` 新增并通过；全量 `pytest -q` 通过。
+- Pointer: `src/envs/core.py` 执行映射已升级为 `entmax/sparsemax + hard topk`，`tests/test_core_env.py` 新增 simplex/topk 约束测试并通过。
 
 ## What changed
 - Confirmed/scaffolded core tree: `src/`, `conf/`, `tests/`, `runs/` (+ expected subdirs).
@@ -54,6 +54,14 @@
   - reset observation shape/key checks,
   - action-mask enforcement check (`mask=0` asset weight remains zero),
   - minimal terminal loop behavior and post-terminal step guard.
+- Implemented Phase 1.4 execution mapping refinement in `src/envs/core.py`:
+  - added `entmax_mode` (`entmax15/sparsemax/entmax_bisect`) config validation,
+  - replaced placeholder softmax with masked entmax/sparsemax stock simplex mapping,
+  - retained strict action-end `tradeable_mask` first (`masked logits = -1e9`) and then hard TopK pruning,
+  - kept cash leg with sigmoid gate and enforced final cash+stock simplex safety normalization.
+- Extended `tests/test_core_env.py`:
+  - parametric simplex checks for both `entmax15` and `sparsemax`,
+  - hard TopK constraint check (`topk=1`) with masked asset stay-zero assertion.
 
 ## Reproduce
 - `pytest tests/test_masks.py -q`

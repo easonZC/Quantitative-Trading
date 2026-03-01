@@ -9,7 +9,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from src.envs.core import CoreTradingEnv, EnvConfig
 
 
-def _build_env() -> CoreTradingEnv:
+def _build_env(*, entmax_mode: str = "entmax15", topk: int | None = 2) -> CoreTradingEnv:
     x_adj = np.arange(3 * 3 * 2 * 2, dtype=np.float32).reshape(3, 3, 2, 2)
     tradeable_mask = np.array(
         [
@@ -40,7 +40,7 @@ def _build_env() -> CoreTradingEnv:
         tradeable_mask,
         macro=macro,
         asset_returns=asset_returns,
-        config=EnvConfig(logit_scale=5.0, cash_scale=3.0, topk=2),
+        config=EnvConfig(logit_scale=5.0, cash_scale=3.0, entmax_mode=entmax_mode, topk=topk),
     )
 
 
@@ -96,3 +96,35 @@ def test_step_reset_minimal_loop_and_terminal_behavior():
 
     with pytest.raises(RuntimeError, match="Episode is done"):
         env.step(action)
+
+
+@pytest.mark.parametrize("entmax_mode", ["entmax15", "sparsemax"])
+def test_action_mapping_respects_cash_stock_simplex(entmax_mode: str):
+    env = _build_env(entmax_mode=entmax_mode, topk=2)
+    env.reset()
+
+    action = np.array([0.2, 0.5, -0.4, 0.1], dtype=np.float32)
+    _, _, _, _, info = env.step(action)
+
+    weights = info["w_target"]
+    stock_weights = weights[1:]
+    mask = info["tradeable_mask"]
+
+    assert np.isclose(np.sum(weights), 1.0, atol=1e-6)
+    assert 0.0 <= weights[0] <= 1.0
+    assert np.all(stock_weights >= 0.0)
+    np.testing.assert_allclose(stock_weights[~mask], 0.0, atol=1e-8)
+    assert np.isclose(np.sum(stock_weights), 1.0 - weights[0], atol=1e-6)
+
+
+def test_action_mapping_applies_hard_topk_constraint():
+    env = _build_env(entmax_mode="sparsemax", topk=1)
+    env.reset()
+
+    action = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    _, _, _, _, info = env.step(action)
+
+    stock_weights = info["w_target"][1:]
+    assert np.count_nonzero(stock_weights > 1e-8) <= 1
+    assert stock_weights[1] == 0.0
+    assert np.isclose(np.sum(info["w_target"]), 1.0, atol=1e-6)

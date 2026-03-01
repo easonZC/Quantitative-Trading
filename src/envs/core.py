@@ -53,6 +53,9 @@ def _sigmoid(value: float) -> float:
 class EnvConfig:
     logit_scale: float = 5.0
     cash_scale: float = 3.0
+    entmax_mode: str = "entmax15"
+    entmax_alpha: float = 1.5
+    entmax_n_iter: int = 50
     topk: int | None = None
 
 
@@ -109,6 +112,12 @@ class CoreTradingEnv(gym.Env):
         self.config = config or EnvConfig()
         if self.config.topk is not None and (self.config.topk <= 0 or self.config.topk > self.n_assets):
             raise ValueError("config.topk must be in [1, N] when provided.")
+        if self.config.entmax_mode not in {"entmax15", "sparsemax", "entmax_bisect"}:
+            raise ValueError("config.entmax_mode must be one of: entmax15, sparsemax, entmax_bisect.")
+        if self.config.entmax_alpha <= 1.0:
+            raise ValueError("config.entmax_alpha must be > 1.0.")
+        if self.config.entmax_n_iter <= 0:
+            raise ValueError("config.entmax_n_iter must be >= 1.")
 
         self.action_space = spaces.Box(
             low=-1.0, high=1.0, shape=(self.n_assets + 1,), dtype=np.float32
@@ -195,34 +204,54 @@ class CoreTradingEnv(gym.Env):
         self, action: np.ndarray, tradeable_mask_t: np.ndarray
     ) -> np.ndarray:
         logits = action * float(self.config.logit_scale)
-        cash_logit = float(logits[0])
+        cash_logit = float(logits[0]) * float(self.config.cash_scale)
         logits_stock = logits[1:].copy()
 
         masked_logits_stock = np.where(tradeable_mask_t, logits_stock, -1e9)
-        w_stock_soft = self._masked_softmax(masked_logits_stock, tradeable_mask_t)
+        w_stock_soft = self._map_stock_logits_to_simplex(masked_logits_stock, tradeable_mask_t)
         w_stock_target = self._apply_hard_topk(w_stock_soft)
 
-        w_cash = _sigmoid(cash_logit * float(self.config.cash_scale))
+        if not np.any(tradeable_mask_t):
+            weights = np.zeros(self.n_assets + 1, dtype=np.float32)
+            weights[0] = 1.0
+            return weights
+
+        w_cash = _sigmoid(cash_logit)
         weights = np.zeros(self.n_assets + 1, dtype=np.float32)
         weights[0] = w_cash
         weights[1:] = (1.0 - w_cash) * w_stock_target
+        total = float(np.sum(weights))
+        if total > 0.0:
+            weights /= total
+        else:
+            weights[0] = 1.0
         return weights
 
-    @staticmethod
-    def _masked_softmax(logits: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    def _map_stock_logits_to_simplex(self, logits: np.ndarray, mask: np.ndarray) -> np.ndarray:
         output = np.zeros_like(logits, dtype=np.float32)
         if not np.any(mask):
             return output
 
-        valid_logits = logits[mask]
-        shifted = valid_logits - np.max(valid_logits)
-        exp_values = np.exp(shifted)
-        denom = float(np.sum(exp_values))
+        if self.config.entmax_mode == "sparsemax":
+            mapped = self._sparsemax(logits.astype(np.float64, copy=False))
+        elif self.config.entmax_mode == "entmax15":
+            mapped = self._entmax_bisect(
+                logits.astype(np.float64, copy=False), alpha=1.5, n_iter=self.config.entmax_n_iter
+            )
+        else:
+            mapped = self._entmax_bisect(
+                logits.astype(np.float64, copy=False),
+                alpha=float(self.config.entmax_alpha),
+                n_iter=self.config.entmax_n_iter,
+            )
+
+        mapped = np.where(mask, mapped, 0.0)
+        denom = float(np.sum(mapped))
         if denom <= 0.0:
             output[mask] = 1.0 / float(np.sum(mask))
             return output
 
-        output[mask] = exp_values / denom
+        output[mask] = (mapped[mask] / denom).astype(np.float32, copy=False)
         return output
 
     def _apply_hard_topk(self, stock_weights: np.ndarray) -> np.ndarray:
@@ -243,6 +272,53 @@ class CoreTradingEnv(gym.Env):
         if total > 0.0:
             pruned /= total
         return pruned
+
+    @staticmethod
+    def _sparsemax(logits: np.ndarray) -> np.ndarray:
+        logits = np.asarray(logits, dtype=np.float64)
+        sorted_logits = np.sort(logits)[::-1]
+        k = np.arange(1, logits.size + 1, dtype=np.float64)
+        partial_sum = np.cumsum(sorted_logits) - 1.0
+        support = sorted_logits - (partial_sum / k) > 0.0
+        if not np.any(support):
+            return np.zeros_like(logits, dtype=np.float64)
+        k_z = int(np.count_nonzero(support))
+        tau = partial_sum[k_z - 1] / float(k_z)
+        return np.maximum(logits - tau, 0.0)
+
+    @staticmethod
+    def _entmax_bisect(logits: np.ndarray, alpha: float, n_iter: int = 50) -> np.ndarray:
+        """
+        Numpy bisection implementation of alpha-entmax over a single vector.
+        """
+
+        if alpha <= 1.0:
+            raise ValueError("alpha must be > 1.0 for entmax.")
+        if np.isclose(alpha, 2.0):
+            return CoreTradingEnv._sparsemax(logits)
+
+        z = np.asarray(logits, dtype=np.float64)
+        z = z - np.max(z)
+        power = 1.0 / (alpha - 1.0)
+        scaled = (alpha - 1.0) * z
+
+        tau_lo = float(np.min(scaled) - 1.0)
+        tau_hi = float(np.max(scaled))
+        for _ in range(n_iter):
+            tau_mid = 0.5 * (tau_lo + tau_hi)
+            probs = np.maximum(scaled - tau_mid, 0.0) ** power
+            if float(np.sum(probs)) > 1.0:
+                tau_lo = tau_mid
+            else:
+                tau_hi = tau_mid
+
+        probs = np.maximum(scaled - tau_hi, 0.0) ** power
+        total = float(np.sum(probs))
+        if total <= 0.0:
+            output = np.zeros_like(z, dtype=np.float64)
+            output[int(np.argmax(z))] = 1.0
+            return output
+        return probs / total
 
     def _apply_execution_constraints(self, w_target: np.ndarray) -> np.ndarray:
         """
