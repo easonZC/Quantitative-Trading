@@ -1,0 +1,21 @@
+{
+  "run_id": "20260301-114554",
+  "timestamp_utc": "2026-03-01T11:45:54Z",
+  "phase": "Phase 1.2",
+  "task": "Implement rolling TS-only normalizer for stocks and macro with leak-proof tests",
+  "git_sha": "e4cdb4e29dfd024e26fcbb9482908889497f88ad",
+  "seed": 42,
+  "data_version": "local-data-snapshot",
+  "config": {
+    "normalizer_window": 60,
+    "normalizer_eps": 1e-08,
+    "tests": [
+      "pytest tests/test_normalizer.py -q",
+      "pytest -q"
+    ]
+  },
+  "config_hash": "phase1.2-normalizer-manual",
+  "model_signature": "phase1-env-normalizer",
+  "fee_schedule_id": "Moomoo_US_2025_08",
+  "status": "passed"
+}
