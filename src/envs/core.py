@@ -238,6 +238,13 @@ class CoreTradingEnv(gym.Env):
             "constraint_hit_ratio": execution_diagnostics["constraint_hit_ratio"],
             "execution_cost": execution_diagnostics["cost_total"],
             "execution_cost_ratio": execution_diagnostics["cost_total_ratio"],
+            "execution_cost_fee": execution_diagnostics["cost_fee"],
+            "execution_cost_slippage": execution_diagnostics["cost_slippage"],
+            "execution_cost_impact": execution_diagnostics["cost_impact"],
+            "execution_cost_fee_ratio": execution_diagnostics["cost_fee_ratio"],
+            "execution_cost_slippage_ratio": execution_diagnostics["cost_slippage_ratio"],
+            "execution_cost_impact_ratio": execution_diagnostics["cost_impact_ratio"],
+            "execution_cost_breakdown": execution_diagnostics["cost_breakdown"].copy(),
             "execution_diagnostics": execution_diagnostics,
         }
         return obs, reward, terminated, truncated, info
@@ -556,6 +563,9 @@ class CoreTradingEnv(gym.Env):
         slippage_cost = executed_notional * slippage_bps * 1e-4
         impact_cost = executed_notional * impact_bps * 1e-4
         total_cost = fee_cost + slippage_cost + impact_cost
+        fee_cost_ratio = fee_cost / portfolio_value if portfolio_value > 0.0 else 0.0
+        slippage_cost_ratio = slippage_cost / portfolio_value if portfolio_value > 0.0 else 0.0
+        impact_cost_ratio = impact_cost / portfolio_value if portfolio_value > 0.0 else 0.0
         total_cost_ratio = total_cost / portfolio_value if portfolio_value > 0.0 else 0.0
 
         return {
@@ -575,12 +585,18 @@ class CoreTradingEnv(gym.Env):
             "cost_fee": fee_cost,
             "cost_slippage": slippage_cost,
             "cost_impact": impact_cost,
+            "cost_fee_ratio": fee_cost_ratio,
+            "cost_slippage_ratio": slippage_cost_ratio,
+            "cost_impact_ratio": impact_cost_ratio,
             "cost_total": total_cost,
             "cost_total_ratio": total_cost_ratio,
             "cost_breakdown": {
                 "fee": fee_cost,
                 "slippage": slippage_cost,
                 "impact": impact_cost,
+                "fee_ratio": fee_cost_ratio,
+                "slippage_ratio": slippage_cost_ratio,
+                "impact_ratio": impact_cost_ratio,
                 "total": total_cost,
                 "fee_bps": fee_bps,
                 "slippage_bps": slippage_bps,

@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: Phase 1.8 completed; entering Phase 1.9 (Execution Cost Diagnostics Prep)
+- Phase: Phase 1.9 completed; entering Phase 1.10 (Execution Cost Diagnostics Polish)
 
 ## Objective (1 sentence)
 - 在执行约束骨架可用后，继续细化执行端可配置项并保持 `env.step` 闭环可测、可追踪。
 
 ## Next task (single-task)
-- Task: 在 `src/envs/core.py` 中补充执行成本占位诊断（交易成本分解字段）并补充 `step-info` 对应单测。
+- Task: 在 `src/envs/core.py` 中补充执行成本占位诊断的归一化辅助字段（如 per-notional/per-turnover）并补充 `step-info` 对应单测。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -26,7 +26,7 @@
 ## Last failure
 - Date/Run: 2026-03-01 / local
 - Error: N/A (green)
-- Pointer: `src/envs/core.py` 已补齐执行诊断字段（turnover/命中占比）并回传至 `step info`，`tests/test_core_env.py` 新增 `step-info` 稳定性测试并通过。
+- Pointer: `src/envs/core.py` 已补齐执行成本分解占位字段并回传至 `step info`，`tests/test_core_env.py` 新增对应分解字段断言并通过。
 
 ## What changed
 - Confirmed/scaffolded core tree: `src/`, `conf/`, `tests/`, `runs/` (+ expected subdirs).
@@ -94,6 +94,13 @@
 - Extended `tests/test_core_env.py`:
   - expanded step-info assertions to cover turnover and constraint hit-ratio diagnostics,
   - added zero-active-order stability test to ensure ratio fields remain deterministic (`0.0`) without divide-by-zero behavior.
+- Implemented Phase 1.9 execution cost diagnostics extension in `src/envs/core.py`:
+  - added cost decomposition ratio fields (`cost_fee_ratio/cost_slippage_ratio/cost_impact_ratio`) into `execution_diagnostics`,
+  - expanded nested `cost_breakdown` with ratio placeholders for fee/slippage/impact,
+  - exposed top-level step-info aliases for decomposed costs (`execution_cost_fee/slippage/impact` and ratio variants) plus `execution_cost_breakdown`.
+- Extended `tests/test_core_env.py`:
+  - expanded no-active-order stability assertions to cover all new cost decomposition placeholders,
+  - added step-info decomposition assertions for deterministic non-zero cost path.
 
 ## Reproduce
 - `pytest tests/test_masks.py -q`
