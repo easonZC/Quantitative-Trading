@@ -58,6 +58,7 @@ class EnvConfig:
     entmax_n_iter: int = 50
     topk: int | None = None
     band_weight: float = 0.0
+    band_notional: float = 0.0
     min_notional: float = 0.0
     min_weight: float = 0.0
     portfolio_value: float = 1.0
@@ -124,6 +125,8 @@ class CoreTradingEnv(gym.Env):
             raise ValueError("config.entmax_n_iter must be >= 1.")
         if self.config.band_weight < 0.0:
             raise ValueError("config.band_weight must be >= 0.0.")
+        if self.config.band_notional < 0.0:
+            raise ValueError("config.band_notional must be >= 0.0.")
         if self.config.min_notional < 0.0:
             raise ValueError("config.min_notional must be >= 0.0.")
         if self.config.min_weight < 0.0 or self.config.min_weight >= 1.0:
@@ -185,7 +188,9 @@ class CoreTradingEnv(gym.Env):
         mask_t = self.tradeable_mask[current_t]
 
         w_target = self._map_action_to_target_weights(action_arr, mask_t)
-        w_exec = self._apply_execution_constraints(w_target, mask_t)
+        w_exec, constraint_report = self._apply_execution_constraints(
+            w_target, mask_t, return_report=True
+        )
         reward = self._compute_reward(w_exec, current_t)
 
         self._delta_exec = (w_exec - w_target).astype(np.float32)
@@ -200,6 +205,8 @@ class CoreTradingEnv(gym.Env):
             "w_target": w_target.copy(),
             "w_exec": w_exec.copy(),
             "tradeable_mask": mask_t.copy(),
+            "constraint_hit_mask": constraint_report["hit_mask"].copy(),
+            "constraint_report": constraint_report,
         }
         return obs, reward, terminated, truncated, info
 
@@ -333,13 +340,18 @@ class CoreTradingEnv(gym.Env):
         return probs / total
 
     def _apply_execution_constraints(
-        self, w_target: np.ndarray, tradeable_mask_t: np.ndarray
-    ) -> np.ndarray:
+        self,
+        w_target: np.ndarray,
+        tradeable_mask_t: np.ndarray,
+        *,
+        return_report: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
         """
         Configurable execution-constraint skeleton.
 
         Current entry points:
           - band_weight: hold rebalance when |w_target - w_prev| is below threshold.
+          - band_notional: hold rebalance when implied order notional is below threshold.
           - min_notional: hold rebalance when implied order notional is too small.
           - min_weight: prune tiny stock legs after constraint projection.
 
@@ -350,25 +362,54 @@ class CoreTradingEnv(gym.Env):
         w_prev = np.asarray(self._w_prev, dtype=np.float64)
         w_exec = w_target_arr.copy()
 
-        delta = w_target_arr - w_prev
-        no_trade = np.zeros_like(delta, dtype=bool)
+        delta_target = w_target_arr - w_prev
+        delta_target_abs = np.abs(delta_target)
+        has_order_target = delta_target_abs > 0.0
+
+        band_weight_hit = np.zeros_like(delta_target, dtype=bool)
+        band_notional_hit = np.zeros_like(delta_target, dtype=bool)
+        min_notional_hit = np.zeros_like(delta_target, dtype=bool)
+        min_weight_hit = np.zeros_like(delta_target, dtype=bool)
+        mask_enforced_hit = np.zeros_like(delta_target, dtype=bool)
+
+        no_trade = np.zeros_like(delta_target, dtype=bool)
 
         if self.config.band_weight > 0.0:
-            no_trade |= np.abs(delta) < float(self.config.band_weight)
+            band_weight_hit = has_order_target & (
+                delta_target_abs < float(self.config.band_weight)
+            )
+            no_trade |= band_weight_hit
 
-        if self.config.min_notional > 0.0:
-            min_weight_delta = float(self.config.min_notional) / float(self.config.portfolio_value)
-            no_trade |= np.abs(delta) < min_weight_delta
+        if self.config.band_notional > 0.0:
+            delta_notional = delta_target_abs * float(self.config.portfolio_value)
+            band_notional_hit = has_order_target & (
+                delta_notional < float(self.config.band_notional)
+            )
+            no_trade |= band_notional_hit
 
-        if np.any(no_trade):
+        if np.any(no_trade & has_order_target):
             w_exec = np.where(no_trade, w_prev, w_exec)
 
         if self.config.min_weight > 0.0:
             stock_weights = w_exec[1:]
             tiny_positions = (stock_weights > 0.0) & (stock_weights < float(self.config.min_weight))
+            min_weight_hit[1:] = tiny_positions
             w_exec[1:] = np.where(tiny_positions, 0.0, stock_weights)
 
+        if self.config.min_notional > 0.0:
+            delta_exec = w_exec - w_prev
+            delta_exec_abs = np.abs(delta_exec)
+            has_order_exec = delta_exec_abs > 0.0
+            delta_exec_notional = delta_exec_abs * float(self.config.portfolio_value)
+            min_notional_hit = has_order_exec & (
+                delta_exec_notional < float(self.config.min_notional)
+            )
+            if np.any(min_notional_hit):
+                w_exec = np.where(min_notional_hit, w_prev, w_exec)
+
+        stock_before_mask = w_exec[1:].copy()
         w_exec[1:] = np.where(tradeable_mask_t, w_exec[1:], 0.0)
+        mask_enforced_hit[1:] = (~tradeable_mask_t) & (np.abs(stock_before_mask) > 0.0)
         w_exec = np.clip(w_exec, 0.0, None)
 
         total = float(np.sum(w_exec))
@@ -378,7 +419,34 @@ class CoreTradingEnv(gym.Env):
         else:
             w_exec /= total
 
-        return w_exec.astype(np.float32, copy=False)
+        w_exec_out = w_exec.astype(np.float32, copy=False)
+        hit_mask = (
+            band_weight_hit
+            | band_notional_hit
+            | min_notional_hit
+            | min_weight_hit
+            | mask_enforced_hit
+        )
+        report: dict[str, Any] = {
+            "hit_mask": hit_mask.astype(bool, copy=False),
+            "band_weight_hit_mask": band_weight_hit.astype(bool, copy=False),
+            "band_notional_hit_mask": band_notional_hit.astype(bool, copy=False),
+            "min_notional_hit_mask": min_notional_hit.astype(bool, copy=False),
+            "min_weight_hit_mask": min_weight_hit.astype(bool, copy=False),
+            "mask_enforced_hit_mask": mask_enforced_hit.astype(bool, copy=False),
+            "hit_counts": {
+                "band_weight": int(np.count_nonzero(band_weight_hit)),
+                "band_notional": int(np.count_nonzero(band_notional_hit)),
+                "min_notional": int(np.count_nonzero(min_notional_hit)),
+                "min_weight": int(np.count_nonzero(min_weight_hit)),
+                "mask_enforced": int(np.count_nonzero(mask_enforced_hit)),
+                "total": int(np.count_nonzero(hit_mask)),
+            },
+        }
+
+        if return_report:
+            return w_exec_out, report
+        return w_exec_out
 
     def _compute_reward(self, w_exec: np.ndarray, t: int) -> float:
         stock_return_t = self.asset_returns[t]

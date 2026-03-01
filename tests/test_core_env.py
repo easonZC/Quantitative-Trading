@@ -14,6 +14,7 @@ def _build_env(
     entmax_mode: str = "entmax15",
     topk: int | None = 2,
     band_weight: float = 0.0,
+    band_notional: float = 0.0,
     min_notional: float = 0.0,
     min_weight: float = 0.0,
     portfolio_value: float = 1.0,
@@ -54,6 +55,7 @@ def _build_env(
             entmax_mode=entmax_mode,
             topk=topk,
             band_weight=band_weight,
+            band_notional=band_notional,
             min_notional=min_notional,
             min_weight=min_weight,
             portfolio_value=portfolio_value,
@@ -167,3 +169,40 @@ def test_execution_constraints_min_notional_holds_small_orders():
 
     w_exec = env._apply_execution_constraints(w_target, env.tradeable_mask[0])
     np.testing.assert_allclose(w_exec, env._w_prev, atol=1e-6)
+
+
+def test_execution_constraints_band_notional_holds_small_rebalance():
+    env = _build_env(band_notional=25.0, portfolio_value=1000.0)
+    env.reset()
+
+    env._w_prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
+    w_target = np.array([0.22, 0.38, 0.0, 0.40], dtype=np.float32)
+
+    w_exec, report = env._apply_execution_constraints(
+        w_target, env.tradeable_mask[0], return_report=True
+    )
+    np.testing.assert_allclose(w_exec, env._w_prev, atol=1e-6)
+    np.testing.assert_array_equal(
+        report["band_notional_hit_mask"], np.array([True, True, False, False], dtype=bool)
+    )
+    assert report["hit_counts"]["band_notional"] == 2
+
+
+def test_step_returns_constraint_hit_report():
+    env = _build_env(band_notional=25.0, portfolio_value=1000.0)
+    env.reset()
+
+    prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
+    forced_target = np.array([0.22, 0.38, 0.0, 0.40], dtype=np.float32)
+    env._w_prev = prev.copy()
+    env._map_action_to_target_weights = lambda _action, _mask: forced_target.copy()  # type: ignore[method-assign]
+
+    _, _, _, _, info = env.step(np.zeros(4, dtype=np.float32))
+
+    np.testing.assert_allclose(info["w_target"], forced_target, atol=1e-6)
+    np.testing.assert_allclose(info["w_exec"], prev, atol=1e-6)
+    np.testing.assert_array_equal(
+        info["constraint_hit_mask"], np.array([True, True, False, False], dtype=bool)
+    )
+    assert info["constraint_report"]["hit_counts"]["band_notional"] == 2
+    assert info["constraint_report"]["hit_counts"]["total"] == 2

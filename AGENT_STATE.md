@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: Phase 1.5 completed; entering Phase 1.6 (Execution Constraints Refinement)
+- Phase: Phase 1.6 completed; entering Phase 1.7 (Execution Constraints Hardening)
 
 ## Objective (1 sentence)
 - 在执行约束骨架可用后，继续细化执行端可配置项并保持 `env.step` 闭环可测、可追踪。
 
 ## Next task (single-task)
-- Task: 在 `src/envs/core.py` 中继续细化执行约束（优先补 `band_notional`/约束命中信息回传），并补充对应单测。
+- Task: 在 `src/envs/core.py` 中继续细化执行约束（优先补 `min_trade_notional` 分层与约束命中统计稳定性），并补充对应单测。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -26,7 +26,7 @@
 ## Last failure
 - Date/Run: 2026-03-01 / local
 - Error: N/A (green)
-- Pointer: `src/envs/core.py` 已补齐 `band_weight/min_notional/min_weight` 执行约束入口，`tests/test_core_env.py` 新增约束命中测试并通过。
+- Pointer: `src/envs/core.py` 已补齐 `band_notional` 与约束命中回传，`tests/test_core_env.py` 新增 `band_notional`/step-info 命中测试并通过。
 
 ## What changed
 - Confirmed/scaffolded core tree: `src/`, `conf/`, `tests/`, `runs/` (+ expected subdirs).
@@ -70,6 +70,14 @@
 - Extended `tests/test_core_env.py`:
   - added `band_weight` no-trade threshold unit test,
   - added `min_notional` no-trade threshold unit test.
+- Implemented Phase 1.6 execution constraints refinement in `src/envs/core.py`:
+  - added config entry: `band_notional` with validation,
+  - extended `_apply_execution_constraints` to support notional-band hold (`band_notional`) and optional structured report output (`return_report=True`),
+  - report now returns per-constraint hit masks/counts (`band_weight/band_notional/min_notional/min_weight/mask_enforced`) and aggregated `hit_mask`,
+  - `env.step` now returns `constraint_hit_mask` and `constraint_report` in `info` for closed-loop traceability.
+- Extended `tests/test_core_env.py`:
+  - added `band_notional` no-trade threshold unit test with hit-mask assertion,
+  - added `step`-path constraint report回传测试（覆盖 `constraint_hit_mask` 与 `hit_counts`）。
 
 ## Reproduce
 - `pytest tests/test_masks.py -q`
