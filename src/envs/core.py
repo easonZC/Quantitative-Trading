@@ -59,6 +59,7 @@ class EnvConfig:
     topk: int | None = None
     band_weight: float = 0.0
     band_notional: float = 0.0
+    min_trade_notional: float = 0.0
     min_notional: float = 0.0
     min_weight: float = 0.0
     portfolio_value: float = 1.0
@@ -127,8 +128,18 @@ class CoreTradingEnv(gym.Env):
             raise ValueError("config.band_weight must be >= 0.0.")
         if self.config.band_notional < 0.0:
             raise ValueError("config.band_notional must be >= 0.0.")
+        if self.config.min_trade_notional < 0.0:
+            raise ValueError("config.min_trade_notional must be >= 0.0.")
         if self.config.min_notional < 0.0:
             raise ValueError("config.min_notional must be >= 0.0.")
+        if (
+            self.config.min_trade_notional > 0.0
+            and self.config.min_notional > 0.0
+            and not np.isclose(self.config.min_trade_notional, self.config.min_notional)
+        ):
+            raise ValueError(
+                "config.min_trade_notional and config.min_notional must match when both are set."
+            )
         if self.config.min_weight < 0.0 or self.config.min_weight >= 1.0:
             raise ValueError("config.min_weight must be in [0.0, 1.0).")
         if self.config.portfolio_value <= 0.0:
@@ -352,7 +363,8 @@ class CoreTradingEnv(gym.Env):
         Current entry points:
           - band_weight: hold rebalance when |w_target - w_prev| is below threshold.
           - band_notional: hold rebalance when implied order notional is below threshold.
-          - min_notional: hold rebalance when implied order notional is too small.
+          - min_trade_notional: hold rebalance when implied order notional is too small.
+            (backward alias: min_notional)
           - min_weight: prune tiny stock legs after constraint projection.
 
         This keeps a deterministic local closed loop; richer microstructure mechanics
@@ -361,55 +373,66 @@ class CoreTradingEnv(gym.Env):
         w_target_arr = np.asarray(w_target, dtype=np.float64)
         w_prev = np.asarray(self._w_prev, dtype=np.float64)
         w_exec = w_target_arr.copy()
+        order_eps = 1e-12
+        portfolio_value = float(self.config.portfolio_value)
+        min_trade_notional = self._resolve_min_trade_notional()
 
         delta_target = w_target_arr - w_prev
         delta_target_abs = np.abs(delta_target)
-        has_order_target = delta_target_abs > 0.0
+        has_order_target = delta_target_abs > order_eps
 
         band_weight_hit = np.zeros_like(delta_target, dtype=bool)
         band_notional_hit = np.zeros_like(delta_target, dtype=bool)
-        min_notional_hit = np.zeros_like(delta_target, dtype=bool)
+        min_trade_notional_hit = np.zeros_like(delta_target, dtype=bool)
         min_weight_hit = np.zeros_like(delta_target, dtype=bool)
         mask_enforced_hit = np.zeros_like(delta_target, dtype=bool)
 
-        no_trade = np.zeros_like(delta_target, dtype=bool)
+        eligible_notional_band = has_order_target.copy()
 
         if self.config.band_weight > 0.0:
-            band_weight_hit = has_order_target & (
+            band_weight_hit = eligible_notional_band & (
                 delta_target_abs < float(self.config.band_weight)
             )
-            no_trade |= band_weight_hit
+            eligible_notional_band &= ~band_weight_hit
 
         if self.config.band_notional > 0.0:
-            delta_notional = delta_target_abs * float(self.config.portfolio_value)
-            band_notional_hit = has_order_target & (
+            delta_notional = delta_target_abs * portfolio_value
+            band_notional_hit = eligible_notional_band & (
                 delta_notional < float(self.config.band_notional)
             )
-            no_trade |= band_notional_hit
+            eligible_notional_band &= ~band_notional_hit
 
-        if np.any(no_trade & has_order_target):
+        no_trade = band_weight_hit | band_notional_hit
+        if np.any(no_trade):
             w_exec = np.where(no_trade, w_prev, w_exec)
 
         if self.config.min_weight > 0.0:
             stock_weights = w_exec[1:]
-            tiny_positions = (stock_weights > 0.0) & (stock_weights < float(self.config.min_weight))
-            min_weight_hit[1:] = tiny_positions
-            w_exec[1:] = np.where(tiny_positions, 0.0, stock_weights)
+            tiny_positions = (stock_weights > order_eps) & (
+                stock_weights < float(self.config.min_weight)
+            )
+            if np.any(tiny_positions):
+                min_weight_hit[1:] = tiny_positions
+                w_exec[1:] = np.where(tiny_positions, 0.0, stock_weights)
 
-        if self.config.min_notional > 0.0:
+        if min_trade_notional > 0.0:
             delta_exec = w_exec - w_prev
             delta_exec_abs = np.abs(delta_exec)
-            has_order_exec = delta_exec_abs > 0.0
-            delta_exec_notional = delta_exec_abs * float(self.config.portfolio_value)
-            min_notional_hit = has_order_exec & (
-                delta_exec_notional < float(self.config.min_notional)
+            has_order_exec = delta_exec_abs > order_eps
+            delta_exec_notional = delta_exec_abs * portfolio_value
+            min_trade_notional_hit = has_order_exec & (
+                delta_exec_notional < min_trade_notional
             )
-            if np.any(min_notional_hit):
-                w_exec = np.where(min_notional_hit, w_prev, w_exec)
+            if np.any(min_trade_notional_hit):
+                w_exec = np.where(min_trade_notional_hit, w_prev, w_exec)
+
+        if np.any(min_weight_hit):
+            surviving_delta = np.abs(w_exec - w_prev) > order_eps
+            min_weight_hit &= surviving_delta
 
         stock_before_mask = w_exec[1:].copy()
         w_exec[1:] = np.where(tradeable_mask_t, w_exec[1:], 0.0)
-        mask_enforced_hit[1:] = (~tradeable_mask_t) & (np.abs(stock_before_mask) > 0.0)
+        mask_enforced_hit[1:] = (~tradeable_mask_t) & (np.abs(stock_before_mask) > order_eps)
         w_exec = np.clip(w_exec, 0.0, None)
 
         total = float(np.sum(w_exec))
@@ -423,7 +446,7 @@ class CoreTradingEnv(gym.Env):
         hit_mask = (
             band_weight_hit
             | band_notional_hit
-            | min_notional_hit
+            | min_trade_notional_hit
             | min_weight_hit
             | mask_enforced_hit
         )
@@ -431,13 +454,16 @@ class CoreTradingEnv(gym.Env):
             "hit_mask": hit_mask.astype(bool, copy=False),
             "band_weight_hit_mask": band_weight_hit.astype(bool, copy=False),
             "band_notional_hit_mask": band_notional_hit.astype(bool, copy=False),
-            "min_notional_hit_mask": min_notional_hit.astype(bool, copy=False),
+            "min_trade_notional_hit_mask": min_trade_notional_hit.astype(bool, copy=False),
+            "min_notional_hit_mask": min_trade_notional_hit.astype(bool, copy=False),
             "min_weight_hit_mask": min_weight_hit.astype(bool, copy=False),
             "mask_enforced_hit_mask": mask_enforced_hit.astype(bool, copy=False),
+            "effective_min_trade_notional": float(min_trade_notional),
             "hit_counts": {
                 "band_weight": int(np.count_nonzero(band_weight_hit)),
                 "band_notional": int(np.count_nonzero(band_notional_hit)),
-                "min_notional": int(np.count_nonzero(min_notional_hit)),
+                "min_trade_notional": int(np.count_nonzero(min_trade_notional_hit)),
+                "min_notional": int(np.count_nonzero(min_trade_notional_hit)),
                 "min_weight": int(np.count_nonzero(min_weight_hit)),
                 "mask_enforced": int(np.count_nonzero(mask_enforced_hit)),
                 "total": int(np.count_nonzero(hit_mask)),
@@ -447,6 +473,11 @@ class CoreTradingEnv(gym.Env):
         if return_report:
             return w_exec_out, report
         return w_exec_out
+
+    def _resolve_min_trade_notional(self) -> float:
+        if self.config.min_trade_notional > 0.0:
+            return float(self.config.min_trade_notional)
+        return float(self.config.min_notional)
 
     def _compute_reward(self, w_exec: np.ndarray, t: int) -> float:
         stock_return_t = self.asset_returns[t]

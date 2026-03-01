@@ -15,6 +15,7 @@ def _build_env(
     topk: int | None = 2,
     band_weight: float = 0.0,
     band_notional: float = 0.0,
+    min_trade_notional: float = 0.0,
     min_notional: float = 0.0,
     min_weight: float = 0.0,
     portfolio_value: float = 1.0,
@@ -56,6 +57,7 @@ def _build_env(
             topk=topk,
             band_weight=band_weight,
             band_notional=band_notional,
+            min_trade_notional=min_trade_notional,
             min_notional=min_notional,
             min_weight=min_weight,
             portfolio_value=portfolio_value,
@@ -160,8 +162,8 @@ def test_execution_constraints_band_weight_holds_small_rebalance():
     np.testing.assert_allclose(w_exec, env._w_prev, atol=1e-6)
 
 
-def test_execution_constraints_min_notional_holds_small_orders():
-    env = _build_env(min_notional=30.0, portfolio_value=1000.0)
+def test_execution_constraints_min_trade_notional_holds_small_orders():
+    env = _build_env(min_trade_notional=30.0, portfolio_value=1000.0)
     env.reset()
 
     env._w_prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
@@ -169,6 +171,29 @@ def test_execution_constraints_min_notional_holds_small_orders():
 
     w_exec = env._apply_execution_constraints(w_target, env.tradeable_mask[0])
     np.testing.assert_allclose(w_exec, env._w_prev, atol=1e-6)
+
+
+def test_execution_constraints_min_notional_alias_holds_small_orders():
+    env = _build_env(min_notional=30.0, portfolio_value=1000.0)
+    env.reset()
+
+    env._w_prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
+    w_target = np.array([0.22, 0.38, 0.0, 0.40], dtype=np.float32)
+
+    w_exec, report = env._apply_execution_constraints(
+        w_target, env.tradeable_mask[0], return_report=True
+    )
+    np.testing.assert_allclose(w_exec, env._w_prev, atol=1e-6)
+    np.testing.assert_array_equal(
+        report["min_trade_notional_hit_mask"],
+        np.array([True, True, False, False], dtype=bool),
+    )
+    np.testing.assert_array_equal(
+        report["min_notional_hit_mask"],
+        report["min_trade_notional_hit_mask"],
+    )
+    assert report["hit_counts"]["min_trade_notional"] == 2
+    assert report["hit_counts"]["min_notional"] == 2
 
 
 def test_execution_constraints_band_notional_holds_small_rebalance():
@@ -186,6 +211,50 @@ def test_execution_constraints_band_notional_holds_small_rebalance():
         report["band_notional_hit_mask"], np.array([True, True, False, False], dtype=bool)
     )
     assert report["hit_counts"]["band_notional"] == 2
+
+
+def test_execution_constraints_min_trade_notional_layering_over_band_notional():
+    env = _build_env(band_notional=25.0, min_trade_notional=35.0, portfolio_value=1000.0)
+    env.reset()
+
+    env._w_prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
+    w_target = np.array([0.23, 0.37, 0.0, 0.40], dtype=np.float32)
+
+    w_exec, report = env._apply_execution_constraints(
+        w_target, env.tradeable_mask[0], return_report=True
+    )
+    np.testing.assert_allclose(w_exec, env._w_prev, atol=1e-6)
+    np.testing.assert_array_equal(
+        report["band_notional_hit_mask"], np.array([False, False, False, False], dtype=bool)
+    )
+    np.testing.assert_array_equal(
+        report["min_trade_notional_hit_mask"], np.array([True, True, False, False], dtype=bool)
+    )
+    assert report["hit_counts"]["band_notional"] == 0
+    assert report["hit_counts"]["min_trade_notional"] == 2
+    assert report["hit_counts"]["total"] == 2
+
+
+def test_execution_constraints_hit_stats_are_stable_across_repeated_calls():
+    env = _build_env(band_notional=25.0, min_trade_notional=35.0, portfolio_value=1000.0)
+    env.reset()
+
+    env._w_prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
+    w_target = np.array([0.23, 0.37, 0.0, 0.40], dtype=np.float32)
+
+    w_exec_1, report_1 = env._apply_execution_constraints(
+        w_target, env.tradeable_mask[0], return_report=True
+    )
+    w_exec_2, report_2 = env._apply_execution_constraints(
+        w_target, env.tradeable_mask[0], return_report=True
+    )
+
+    np.testing.assert_allclose(w_exec_1, w_exec_2, atol=1e-6)
+    np.testing.assert_array_equal(report_1["hit_mask"], report_2["hit_mask"])
+    np.testing.assert_array_equal(
+        report_1["min_trade_notional_hit_mask"], report_2["min_trade_notional_hit_mask"]
+    )
+    assert report_1["hit_counts"] == report_2["hit_counts"]
 
 
 def test_step_returns_constraint_hit_report():

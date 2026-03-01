@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: Phase 1.6 completed; entering Phase 1.7 (Execution Constraints Hardening)
+- Phase: Phase 1.7 completed; entering Phase 1.8 (Execution Diagnostics Extension)
 
 ## Objective (1 sentence)
 - 在执行约束骨架可用后，继续细化执行端可配置项并保持 `env.step` 闭环可测、可追踪。
 
 ## Next task (single-task)
-- Task: 在 `src/envs/core.py` 中继续细化执行约束（优先补 `min_trade_notional` 分层与约束命中统计稳定性），并补充对应单测。
+- Task: 在 `src/envs/core.py` 中补充执行诊断指标（优先补 turnover/约束命中占比等稳定字段）并补充 `step-info` 单测。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -26,7 +26,7 @@
 ## Last failure
 - Date/Run: 2026-03-01 / local
 - Error: N/A (green)
-- Pointer: `src/envs/core.py` 已补齐 `band_notional` 与约束命中回传，`tests/test_core_env.py` 新增 `band_notional`/step-info 命中测试并通过。
+- Pointer: `src/envs/core.py` 已补齐 `min_trade_notional` 分层与命中统计稳定性，`tests/test_core_env.py` 新增分层/别名/稳定性测试并通过。
 
 ## What changed
 - Confirmed/scaffolded core tree: `src/`, `conf/`, `tests/`, `runs/` (+ expected subdirs).
@@ -78,6 +78,15 @@
 - Extended `tests/test_core_env.py`:
   - added `band_notional` no-trade threshold unit test with hit-mask assertion,
   - added `step`-path constraint report回传测试（覆盖 `constraint_hit_mask` 与 `hit_counts`）。
+- Implemented Phase 1.7 execution constraints hardening in `src/envs/core.py`:
+  - added config entry: `min_trade_notional` and kept `min_notional` as backward alias with consistency validation,
+  - layered notional constraints as `band_notional -> min_trade_notional` to keep threshold behavior deterministic,
+  - stabilized hit reporting with epsilon-based order detection and explicit report fields (`min_trade_notional_hit_mask`, alias `min_notional_hit_mask`, `effective_min_trade_notional`).
+- Extended `tests/test_core_env.py`:
+  - added `min_trade_notional` threshold unit test,
+  - added backward alias compatibility test for `min_notional`,
+  - added `band_notional` vs `min_trade_notional` layering test,
+  - added repeated-call hit-stat stability test.
 
 ## Reproduce
 - `pytest tests/test_masks.py -q`
