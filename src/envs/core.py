@@ -197,10 +197,17 @@ class CoreTradingEnv(gym.Env):
 
         current_t = self._t
         mask_t = self.tradeable_mask[current_t]
+        w_prev_before_step = self._w_prev.astype(np.float64, copy=True)
 
         w_target = self._map_action_to_target_weights(action_arr, mask_t)
         w_exec, constraint_report = self._apply_execution_constraints(
             w_target, mask_t, return_report=True
+        )
+        execution_diagnostics = self._build_execution_diagnostics(
+            w_prev_before_step,
+            w_target,
+            w_exec,
+            constraint_report,
         )
         reward = self._compute_reward(w_exec, current_t)
 
@@ -218,6 +225,9 @@ class CoreTradingEnv(gym.Env):
             "tradeable_mask": mask_t.copy(),
             "constraint_hit_mask": constraint_report["hit_mask"].copy(),
             "constraint_report": constraint_report,
+            "turnover": execution_diagnostics["turnover_exec"],
+            "constraint_hit_ratio": execution_diagnostics["constraint_hit_ratio"],
+            "execution_diagnostics": execution_diagnostics,
         }
         return obs, reward, terminated, truncated, info
 
@@ -450,6 +460,38 @@ class CoreTradingEnv(gym.Env):
             | min_weight_hit
             | mask_enforced_hit
         )
+        hit_counts = {
+            "band_weight": int(np.count_nonzero(band_weight_hit)),
+            "band_notional": int(np.count_nonzero(band_notional_hit)),
+            "min_trade_notional": int(np.count_nonzero(min_trade_notional_hit)),
+            "min_notional": int(np.count_nonzero(min_trade_notional_hit)),
+            "min_weight": int(np.count_nonzero(min_weight_hit)),
+            "mask_enforced": int(np.count_nonzero(mask_enforced_hit)),
+            "total": int(np.count_nonzero(hit_mask)),
+        }
+        active_order_hit_counts = {
+            "band_weight": int(np.count_nonzero(band_weight_hit & has_order_target)),
+            "band_notional": int(np.count_nonzero(band_notional_hit & has_order_target)),
+            "min_trade_notional": int(
+                np.count_nonzero(min_trade_notional_hit & has_order_target)
+            ),
+            "min_notional": int(np.count_nonzero(min_trade_notional_hit & has_order_target)),
+            "min_weight": int(np.count_nonzero(min_weight_hit & has_order_target)),
+            "mask_enforced": int(np.count_nonzero(mask_enforced_hit & has_order_target)),
+            "total": int(np.count_nonzero(hit_mask & has_order_target)),
+        }
+        n_legs = int(hit_mask.size)
+        n_active_orders = int(np.count_nonzero(has_order_target))
+
+        hit_ratios = {
+            key: (float(count) / float(n_legs) if n_legs > 0 else 0.0)
+            for key, count in hit_counts.items()
+        }
+        active_order_hit_ratios = {
+            key: (float(count) / float(n_active_orders) if n_active_orders > 0 else 0.0)
+            for key, count in active_order_hit_counts.items()
+        }
+
         report: dict[str, Any] = {
             "hit_mask": hit_mask.astype(bool, copy=False),
             "band_weight_hit_mask": band_weight_hit.astype(bool, copy=False),
@@ -459,15 +501,12 @@ class CoreTradingEnv(gym.Env):
             "min_weight_hit_mask": min_weight_hit.astype(bool, copy=False),
             "mask_enforced_hit_mask": mask_enforced_hit.astype(bool, copy=False),
             "effective_min_trade_notional": float(min_trade_notional),
-            "hit_counts": {
-                "band_weight": int(np.count_nonzero(band_weight_hit)),
-                "band_notional": int(np.count_nonzero(band_notional_hit)),
-                "min_trade_notional": int(np.count_nonzero(min_trade_notional_hit)),
-                "min_notional": int(np.count_nonzero(min_trade_notional_hit)),
-                "min_weight": int(np.count_nonzero(min_weight_hit)),
-                "mask_enforced": int(np.count_nonzero(mask_enforced_hit)),
-                "total": int(np.count_nonzero(hit_mask)),
-            },
+            "n_legs": n_legs,
+            "n_active_orders": n_active_orders,
+            "hit_counts": hit_counts,
+            "hit_ratios": hit_ratios,
+            "active_order_hit_counts": active_order_hit_counts,
+            "active_order_hit_ratios": active_order_hit_ratios,
         }
 
         if return_report:
@@ -478,6 +517,37 @@ class CoreTradingEnv(gym.Env):
         if self.config.min_trade_notional > 0.0:
             return float(self.config.min_trade_notional)
         return float(self.config.min_notional)
+
+    def _build_execution_diagnostics(
+        self,
+        w_prev: np.ndarray,
+        w_target: np.ndarray,
+        w_exec: np.ndarray,
+        constraint_report: dict[str, Any],
+    ) -> dict[str, Any]:
+        w_prev_arr = np.asarray(w_prev, dtype=np.float64)
+        w_target_arr = np.asarray(w_target, dtype=np.float64)
+        w_exec_arr = np.asarray(w_exec, dtype=np.float64)
+        order_eps = 1e-12
+
+        delta_target_abs = np.abs(w_target_arr - w_prev_arr)
+        delta_exec_abs = np.abs(w_exec_arr - w_prev_arr)
+        active_order_mask = delta_target_abs > order_eps
+        executed_order_mask = delta_exec_abs > order_eps
+
+        return {
+            "turnover_target": 0.5 * float(np.sum(delta_target_abs)),
+            "turnover_exec": 0.5 * float(np.sum(delta_exec_abs)),
+            "turnover_gap": 0.5 * float(np.sum(np.abs(w_target_arr - w_exec_arr))),
+            "stock_turnover_target": 0.5 * float(np.sum(delta_target_abs[1:])),
+            "stock_turnover_exec": 0.5 * float(np.sum(delta_exec_abs[1:])),
+            "active_order_count": int(np.count_nonzero(active_order_mask)),
+            "executed_order_count": int(np.count_nonzero(executed_order_mask)),
+            "constraint_hit_ratio": float(constraint_report["hit_ratios"]["total"]),
+            "constraint_active_order_hit_ratio": float(
+                constraint_report["active_order_hit_ratios"]["total"]
+            ),
+        }
 
     def _compute_reward(self, w_exec: np.ndarray, t: int) -> float:
         stock_return_t = self.asset_returns[t]

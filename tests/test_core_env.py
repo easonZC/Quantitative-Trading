@@ -275,3 +275,37 @@ def test_step_returns_constraint_hit_report():
     )
     assert info["constraint_report"]["hit_counts"]["band_notional"] == 2
     assert info["constraint_report"]["hit_counts"]["total"] == 2
+    assert info["constraint_report"]["hit_ratios"]["total"] == 0.5
+    assert info["constraint_report"]["active_order_hit_ratios"]["total"] == 1.0
+    assert info["constraint_report"]["n_active_orders"] == 2
+
+    assert np.isclose(info["turnover"], 0.0, atol=1e-8)
+    assert np.isclose(info["constraint_hit_ratio"], 0.5, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["turnover_target"], 0.02, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["turnover_exec"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["turnover_gap"], 0.02, atol=1e-8)
+    assert np.isclose(
+        info["execution_diagnostics"]["constraint_active_order_hit_ratio"], 1.0, atol=1e-8
+    )
+
+
+def test_step_info_diagnostics_stable_when_no_active_orders():
+    env = _build_env()
+    env.reset()
+
+    prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
+    env._w_prev = prev.copy()
+    env._map_action_to_target_weights = lambda _action, _mask: prev.copy()  # type: ignore[method-assign]
+
+    _, _, _, _, info = env.step(np.zeros(4, dtype=np.float32))
+
+    assert info["constraint_report"]["n_active_orders"] == 0
+    assert info["constraint_report"]["hit_counts"]["total"] == 0
+    assert info["constraint_report"]["hit_ratios"]["total"] == 0.0
+    assert info["constraint_report"]["active_order_hit_ratios"]["total"] == 0.0
+    assert np.isclose(info["execution_diagnostics"]["turnover_target"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["turnover_exec"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["constraint_hit_ratio"], 0.0, atol=1e-8)
+    assert np.isclose(
+        info["execution_diagnostics"]["constraint_active_order_hit_ratio"], 0.0, atol=1e-8
+    )

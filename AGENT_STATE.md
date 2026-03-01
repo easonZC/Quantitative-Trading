@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: Phase 1.7 completed; entering Phase 1.8 (Execution Diagnostics Extension)
+- Phase: Phase 1.8 completed; entering Phase 1.9 (Execution Cost Diagnostics Prep)
 
 ## Objective (1 sentence)
 - 在执行约束骨架可用后，继续细化执行端可配置项并保持 `env.step` 闭环可测、可追踪。
 
 ## Next task (single-task)
-- Task: 在 `src/envs/core.py` 中补充执行诊断指标（优先补 turnover/约束命中占比等稳定字段）并补充 `step-info` 单测。
+- Task: 在 `src/envs/core.py` 中补充执行成本占位诊断（交易成本分解字段）并补充 `step-info` 对应单测。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -26,7 +26,7 @@
 ## Last failure
 - Date/Run: 2026-03-01 / local
 - Error: N/A (green)
-- Pointer: `src/envs/core.py` 已补齐 `min_trade_notional` 分层与命中统计稳定性，`tests/test_core_env.py` 新增分层/别名/稳定性测试并通过。
+- Pointer: `src/envs/core.py` 已补齐执行诊断字段（turnover/命中占比）并回传至 `step info`，`tests/test_core_env.py` 新增 `step-info` 稳定性测试并通过。
 
 ## What changed
 - Confirmed/scaffolded core tree: `src/`, `conf/`, `tests/`, `runs/` (+ expected subdirs).
@@ -87,6 +87,13 @@
   - added backward alias compatibility test for `min_notional`,
   - added `band_notional` vs `min_trade_notional` layering test,
   - added repeated-call hit-stat stability test.
+- Implemented Phase 1.8 execution diagnostics extension in `src/envs/core.py`:
+  - added step-level execution diagnostics payload (`execution_diagnostics`) with stable turnover fields,
+  - exposed top-level aliases in `step info` (`turnover`, `constraint_hit_ratio`) for lightweight consumption,
+  - extended constraint report with stable denominator fields and ratios (`n_legs`, `n_active_orders`, `hit_ratios`, `active_order_hit_ratios`).
+- Extended `tests/test_core_env.py`:
+  - expanded step-info assertions to cover turnover and constraint hit-ratio diagnostics,
+  - added zero-active-order stability test to ensure ratio fields remain deterministic (`0.0`) without divide-by-zero behavior.
 
 ## Reproduce
 - `pytest tests/test_masks.py -q`
