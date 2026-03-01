@@ -19,6 +19,9 @@ def _build_env(
     min_notional: float = 0.0,
     min_weight: float = 0.0,
     portfolio_value: float = 1.0,
+    fee_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+    impact_bps: float = 0.0,
 ) -> CoreTradingEnv:
     x_adj = np.arange(3 * 3 * 2 * 2, dtype=np.float32).reshape(3, 3, 2, 2)
     tradeable_mask = np.array(
@@ -61,6 +64,9 @@ def _build_env(
             min_notional=min_notional,
             min_weight=min_weight,
             portfolio_value=portfolio_value,
+            fee_bps=fee_bps,
+            slippage_bps=slippage_bps,
+            impact_bps=impact_bps,
         ),
     )
 
@@ -290,7 +296,7 @@ def test_step_returns_constraint_hit_report():
 
 
 def test_step_info_diagnostics_stable_when_no_active_orders():
-    env = _build_env()
+    env = _build_env(fee_bps=10.0, slippage_bps=5.0, impact_bps=2.0)
     env.reset()
 
     prev = np.array([0.20, 0.40, 0.0, 0.40], dtype=np.float32)
@@ -306,6 +312,39 @@ def test_step_info_diagnostics_stable_when_no_active_orders():
     assert np.isclose(info["execution_diagnostics"]["turnover_target"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_diagnostics"]["turnover_exec"], 0.0, atol=1e-8)
     assert np.isclose(info["execution_diagnostics"]["constraint_hit_ratio"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["trade_notional_exec"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_fee"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_slippage"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_impact"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_total"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_total_ratio"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_diagnostics"]["cost_breakdown"]["total"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost"], 0.0, atol=1e-8)
+    assert np.isclose(info["execution_cost_ratio"], 0.0, atol=1e-8)
     assert np.isclose(
         info["execution_diagnostics"]["constraint_active_order_hit_ratio"], 0.0, atol=1e-8
     )
+
+
+def test_step_info_reports_execution_cost_breakdown_placeholders():
+    env = _build_env(portfolio_value=1000.0, fee_bps=10.0, slippage_bps=5.0, impact_bps=2.0)
+    env.reset()
+
+    prev = np.array([1.00, 0.00, 0.0, 0.00], dtype=np.float32)
+    forced_target = np.array([0.50, 0.50, 0.0, 0.00], dtype=np.float32)
+    env._w_prev = prev.copy()
+    env._map_action_to_target_weights = lambda _action, _mask: forced_target.copy()  # type: ignore[method-assign]
+
+    _, _, _, _, info = env.step(np.zeros(4, dtype=np.float32))
+    diagnostics = info["execution_diagnostics"]
+
+    assert np.isclose(diagnostics["trade_notional_target"], 1000.0, atol=1e-8)
+    assert np.isclose(diagnostics["trade_notional_exec"], 1000.0, atol=1e-8)
+    assert np.isclose(diagnostics["cost_fee"], 1.0, atol=1e-8)
+    assert np.isclose(diagnostics["cost_slippage"], 0.5, atol=1e-8)
+    assert np.isclose(diagnostics["cost_impact"], 0.2, atol=1e-8)
+    assert np.isclose(diagnostics["cost_total"], 1.7, atol=1e-8)
+    assert np.isclose(diagnostics["cost_total_ratio"], 0.0017, atol=1e-8)
+    assert np.isclose(diagnostics["cost_breakdown"]["total_bps"], 17.0, atol=1e-8)
+    assert np.isclose(info["execution_cost"], 1.7, atol=1e-8)
+    assert np.isclose(info["execution_cost_ratio"], 0.0017, atol=1e-8)

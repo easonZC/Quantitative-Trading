@@ -63,6 +63,9 @@ class EnvConfig:
     min_notional: float = 0.0
     min_weight: float = 0.0
     portfolio_value: float = 1.0
+    fee_bps: float = 0.0
+    slippage_bps: float = 0.0
+    impact_bps: float = 0.0
 
 
 class CoreTradingEnv(gym.Env):
@@ -144,6 +147,12 @@ class CoreTradingEnv(gym.Env):
             raise ValueError("config.min_weight must be in [0.0, 1.0).")
         if self.config.portfolio_value <= 0.0:
             raise ValueError("config.portfolio_value must be > 0.0.")
+        if self.config.fee_bps < 0.0:
+            raise ValueError("config.fee_bps must be >= 0.0.")
+        if self.config.slippage_bps < 0.0:
+            raise ValueError("config.slippage_bps must be >= 0.0.")
+        if self.config.impact_bps < 0.0:
+            raise ValueError("config.impact_bps must be >= 0.0.")
 
         self.action_space = spaces.Box(
             low=-1.0, high=1.0, shape=(self.n_assets + 1,), dtype=np.float32
@@ -227,6 +236,8 @@ class CoreTradingEnv(gym.Env):
             "constraint_report": constraint_report,
             "turnover": execution_diagnostics["turnover_exec"],
             "constraint_hit_ratio": execution_diagnostics["constraint_hit_ratio"],
+            "execution_cost": execution_diagnostics["cost_total"],
+            "execution_cost_ratio": execution_diagnostics["cost_total_ratio"],
             "execution_diagnostics": execution_diagnostics,
         }
         return obs, reward, terminated, truncated, info
@@ -534,6 +545,18 @@ class CoreTradingEnv(gym.Env):
         delta_exec_abs = np.abs(w_exec_arr - w_prev_arr)
         active_order_mask = delta_target_abs > order_eps
         executed_order_mask = delta_exec_abs > order_eps
+        portfolio_value = float(self.config.portfolio_value)
+        executed_notional = float(np.sum(delta_exec_abs)) * portfolio_value
+        target_notional = float(np.sum(delta_target_abs)) * portfolio_value
+
+        fee_bps = float(self.config.fee_bps)
+        slippage_bps = float(self.config.slippage_bps)
+        impact_bps = float(self.config.impact_bps)
+        fee_cost = executed_notional * fee_bps * 1e-4
+        slippage_cost = executed_notional * slippage_bps * 1e-4
+        impact_cost = executed_notional * impact_bps * 1e-4
+        total_cost = fee_cost + slippage_cost + impact_cost
+        total_cost_ratio = total_cost / portfolio_value if portfolio_value > 0.0 else 0.0
 
         return {
             "turnover_target": 0.5 * float(np.sum(delta_target_abs)),
@@ -547,6 +570,23 @@ class CoreTradingEnv(gym.Env):
             "constraint_active_order_hit_ratio": float(
                 constraint_report["active_order_hit_ratios"]["total"]
             ),
+            "trade_notional_target": target_notional,
+            "trade_notional_exec": executed_notional,
+            "cost_fee": fee_cost,
+            "cost_slippage": slippage_cost,
+            "cost_impact": impact_cost,
+            "cost_total": total_cost,
+            "cost_total_ratio": total_cost_ratio,
+            "cost_breakdown": {
+                "fee": fee_cost,
+                "slippage": slippage_cost,
+                "impact": impact_cost,
+                "total": total_cost,
+                "fee_bps": fee_bps,
+                "slippage_bps": slippage_bps,
+                "impact_bps": impact_bps,
+                "total_bps": fee_bps + slippage_bps + impact_bps,
+            },
         }
 
     def _compute_reward(self, w_exec: np.ndarray, t: int) -> float:
