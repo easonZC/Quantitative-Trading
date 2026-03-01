@@ -13,6 +13,10 @@ need_cmd tee
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+
+# 全局暴露 LEAN 引擎物理路径，供后续 Agent 及测试脚本调用
+export LEAN_DIR="${LEAN_DIR:-../Lean}"
+
 mkdir -p runs
 
 for ((i=1; i<=ITER_MAX; i++)); do

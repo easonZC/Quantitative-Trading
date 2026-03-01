@@ -716,8 +716,9 @@
    - 按 `Sharpe`, `Calmar`, `稳定性 (1-CV)` 进行绝对排名。
    - 综合得分 = `Rank(Sharpe)*0.6 + Rank(Calmar)*0.3 + Rank(Stability)*0.1` (越小越好)。
    - **优化逻辑**：大幅提升 `Sharpe` 的权重（0.6）以追求单单位风险下的绝对超额动能；保留 0.3 的 `Calmar` 防止出现“高 Sharpe 但回撤一波崩”的情况。
-3. **存档建议**：
-   - 为了深度的架构 Capacity 研究和未来的异构集成 (Ensemble)，首轮 18 组矩阵中 **每一个独立架构**，都**建议在 `runs/checkpoints/best/` 下**建立以其配置命名的独立子目录（例如 `TCN-Attn-EntmaxHard/`），并在该目录下独立保留其自身的最优权重。建议保留所有独立架构的权重。
+3. **模型定型与入库 (Model Registry)**：
+   - 每次无人值守训练，原始权重都会自然散落在各自的 `runs/<run_id>/checkpoints/` 中。
+   - 为了深度的架构 Capacity 研究和未来的异构集成 (Ensemble)，首轮 18 组矩阵中 **每一个独立架构** 跑出最优分后，**必须将被选中的最优权重复制/软链接至项目根目录的 `models/` 注册中心**（例如保存为 `models/TCN-Attn-EntmaxHard_best.pth`），并将对应的 `<run_id>` 和超参记录在 `models/README.md` 中。这使得我们在最终测评与集成时，不需要去浩如烟海的 `runs/` 里海捞。
 
 #### B. 扩展流程
 1. **首轮基线**：执行 18 组矩阵（统一默认基准参数，跑 3 个固定种子）。
@@ -817,11 +818,13 @@ project_root/
   scripts/               # 入口节点 (run_train.py, run_bt.py)
     codex_autopush.sh    # Codex 改代码→pytest→commit→push
   tests/                 # [推荐] 单元测试 (TDD 基座)
-  runs/
-    logs/                # [推荐] 运行日志追踪，阶段试跑输出
-    checkpoints/         # 模型权重目录
-      best/              # 仅保存全生命周期内 Val 分数最高的 Best_Model.pth
-      periodic/          # [推荐] 定期保存的历史/末期切片权重 (如 Epo_10, Epo_20)，为后续离线归因与重用保留研究价值
+  runs/                  # 运行时日志输出与自动化实验工作区
+    <run_id>/            # [核心] 单次实验/迭代的独立快照目录 (如 20260228-213044/)
+      manifest.json      # 环境指纹与超参配置清单
+      codex.log          # Agent 执行轨迹与推理日志
+      checkpoints/       # 属于本次 run 的模型权重存储器 (Best & Periodic)
+    loop_iter_*.log      # 无人值守 Agent Loop 外层循环追踪日志
+    _last_*.log          # 最新系统级快照 (如 _last_pytest.log)
 ```
 
 ### 10.1 Config 设置规范（必须）
