@@ -1,0 +1,568 @@
+## Executive summary
+
+本报告总结并补全了 `ARCHITECTURE.md` 中提到的模型族（时序表征 Backbones、截面交互 Mixers、在线/离线/生成式 RL Agents、稀疏权重映射 entmax/sparsemax），并给出：
+
+- **模型清单**：逐一列出文档中出现的所有模型/变体。
+- **权威实现锚点**：对应论文（arXiv/会议）与官方/主流开源实现仓库（GitHub），以及可直接用的 Python 库入口（SB3 / d3rlpy / HuggingFace / pytorch-forecasting 等）。
+- **Canonical 配置**：尽量提供“原论文/官方脚本/权威库默认”中可复现的一组超参数（注意：许多 RL/OfflineRL/Diffusion 方法对任务敏感，真正复现通常以官方 repo 的 config/脚本为唯一真值）。
+- **Network Topology**：用模块级结构拆解每个模型（输入→核心 block→输出），并指出做金融时序（stock price / OHLCV / returns）时常见的口径偏移与注意事项。
+
+> 重要：本项目主线采用 **SchemeA（Logits Action）**：Policy 输出连续动作 `a_t∈[-1,1]^(N+1)`（logits/偏好分），环境/执行层将 logits 映射为可执行权重（entmax/sparsemax + hard TopK + band/min_notional 等执行约束）。  
+> 这保证了与 SB3/Tianshou 等标准 RL 工具链兼容，同时把“可执行约束”统一放在执行端，避免口径漂移。
+
+
+
+
+
+## 从 ARCHITECTURE.md 提取的模型清单
+
+### 明确提到的模型与变体（清单）
+
+**时序表征（Temporal Backbones / Encoders）**
+- **TCN** (CNN-style temporal encoder).
+- **InceptionTime** (multi-scale CNN modules).
+- **TFT** (Temporal Fusion Transformer).
+- **iTransformer** (inverted dimension Transformer for MTS).
+- **PatchTST** (patching + channel-independence Transformer).
+- **Mamba** (selective state space model).
+- **Autoformer** (decomposition + autocorrelation).
+
+**截面交互层（Cross-Asset Mixers）**
+- **None** (no cross-sectional interaction; ablation).
+- **Asset Attention** (cross-sectional self-attention across assets; optionally after Top‑M filtering). This is structurally standard Transformer attention.
+- **DeepSets (集合池化 / permutation-invariant pooling)**
+
+**动作头/稀疏映射原语（Action Head & Sparse Mapping）**
+- **entmax15** (sparse simplex mapping).
+- **TopK-Masked entmax15** (entmax + execution truncation / differentiability not assumed at env level).
+- **sparsemax** (2‑entmax).
+
+**训练协议/基线（Training Protocols / Baselines）**
+- **Behavior Cloning (“BC” pretraining stage)** (supervised imitation of a baseline expert, e.g., 1/N equal-weight) before switching to RL.
+
+**RL 算法族（RL Agents）**
+- Online: **SAC**, **TD3**, **PPO**.
+- Offline (non-diffusion): **CQL**, **IQL**, **TD3+BC**.
+- Diffusion-based offline RL: **Diffusion‑QL**, **IDQL**, **EDP**.
+- Sequence modeling control baseline: **Decision Transformer**.
+
+
+## 统一引用与开源实现锚点（便于 Agent 自行检索）
+
+> 说明：这里给的是“最权威/最常用”的入口组合：论文（arXiv/会议）+ 官方/作者仓库（GitHub）+ 可直接用的 Python 库（如 SB3 / d3rlpy / HuggingFace / pytorch-forecasting）。  
+> 具体超参以各条目“Canonical config”或官方脚本为准。
+
+| 类别 | 模型 | 论文/主页 | 官方/主流 GitHub | 可直接用的库/文档 |
+|---|---|---|---|---|
+| Temporal Backbone | TCN | https://arxiv.org/abs/1803.01271 | https://github.com/locuslab/TCN | （自写/参考 repo） |
+| Temporal Backbone | InceptionTime | https://arxiv.org/abs/1909.04939 | https://github.com/hfawaz/InceptionTime | （自写/参考 repo） |
+| Temporal Backbone | PatchTST | https://arxiv.org/abs/2211.14730 | https://github.com/yuqinie98/PatchTST | （自写/参考 repo） |
+| Temporal Backbone | Mamba | https://arxiv.org/abs/2312.00752 | https://github.com/state-spaces/mamba | pip/源码 |
+| Temporal Backbone | Autoformer | https://arxiv.org/abs/2106.13008 | https://github.com/thuml/Autoformer | （自写/参考 repo） |
+| Temporal Backbone | iTransformer | https://arxiv.org/abs/2310.06625 | https://github.com/thuml/iTransformer | （自写/参考 repo） |
+| Temporal Backbone | TFT | https://arxiv.org/abs/1912.09363 | （参考实现）https://github.com/google-research/google-research/tree/master/tft | https://pytorch-forecasting.readthedocs.io/ |
+| Mixer | Transformer Attention | https://arxiv.org/abs/1706.03762 | https://github.com/tensorflow/tensor2tensor (历史) / 各框架实现 | PyTorch/TF 内建 |
+| Mixer | DeepSets (集合池化 / permutation-invariant pooling) | https://arxiv.org/abs/1703.06114 | https://github.com/manzilzaheer/DeepSets | PyTorch Geometric：DeepSetsAggregation（phi->sum->rho） https://pytorch-geometric.readthedocs.io/en/2.7.0/generated/torch_geometric.nn.aggr.DeepSetsAggregation.html |
+| Sparse mapping | entmax/sparsemax | https://arxiv.org/abs/1905.05702 / https://arxiv.org/abs/1602.02068 | https://github.com/deep-spin/entmax | pip install entmax |
+| Online RL | SAC / TD3 / PPO | SAC: https://arxiv.org/abs/1812.05905；TD3: https://arxiv.org/abs/1802.09477；PPO: https://arxiv.org/abs/1707.06347 | SB3: https://github.com/DLR-RM/stable-baselines3 | https://stable-baselines3.readthedocs.io/ |
+| Offline RL | CQL | https://arxiv.org/abs/2006.04779 | https://github.com/aviralkumar2907/CQL | d3rlpy: https://github.com/takuseno/d3rlpy |
+| Offline RL | IQL | https://arxiv.org/abs/2110.06169 | https://github.com/ikostrikov/implicit_q_learning | d3rlpy IQL |
+| Offline RL | TD3+BC | https://arxiv.org/abs/2106.06860 | https://github.com/sfujim/TD3_BC | d3rlpy TD3+BC |
+| Diffusion RL | Diffusion-QL | https://arxiv.org/abs/2208.06193 | https://github.com/Zhendong-Wang/Diffusion-Policies-for-Offline-RL | 参照官方脚本 |
+| Diffusion RL | IDQL | https://arxiv.org/abs/2304.10573 | https://github.com/philippe-eecs/IDQL | 参照官方脚本 |
+| Diffusion RL | EDP | https://arxiv.org/abs/2305.20081 | https://github.com/sail-sg/edp | 参照官方脚本 |
+| Seq-model RL | Decision Transformer | https://arxiv.org/abs/2106.01345 | https://github.com/kzl/decision-transformer | HF: https://huggingface.co/docs/transformers/model_doc/decision_transformer |
+
+
+## Canonical 参考卡（论文/超参/拓扑/金融适配）
+
+本节提供：(a) 权威来源（论文/官方 repo），(b) 可复现的 canonical 超参（来自论文/官方脚本/权威库默认），(c) 模块级网络拓扑拆解，以及 (d) 与 **SchemeA（policy 输出 logits Box）/ SchemeB（policy 输出 simplex weights）** 的集成说明。
+
+### Temporal backbones
+
+**TCN (Temporal Convolutional Network)**
+Primary sources: empirical sequence modeling paper popularizing TCN design + official `locuslab/TCN` implementation.
+
+Canonical config (from official module defaults; task-specific widths are set by caller):
+- `kernel_size=2`, `dropout=0.2`
+- dilation per layer: `2**i`
+- each TemporalBlock uses 2 × (weight-norm Conv1d + Chomp + ReLU + Dropout) with residual/1×1 downsample if channels differ.
+
+Topology (block diagram, per layer):
+1. Input: `x ∈ R[B, C_in, L]`
+2. For level i:
+   - Conv1d(`C_i → C_{i+1}`, kernel=k, dilation=2^i, padding=(k−1)*d)
+   - Chomp to remove right-padding
+   - ReLU → Dropout
+   - Conv1d(`C_{i+1} → C_{i+1}`, same k,d)
+   - Chomp → ReLU → Dropout
+   - Residual add (with 1×1 downsample if needed) → ReLU
+
+Finance adaptation notes:
+- Use causal padding (already implied by Chomp) to avoid leakage.
+- For cross-asset time series, treat “asset slots” separately (TCN per asset) and optionally add a later cross-asset mixer.
+
+Scheme compatibility:
+- **SchemeA**: Yes (TCN outputs features; actor head produces logits Box).
+- **SchemeB**: Also possible, but would require policy head to output simplex weights directly.
+
+---
+
+**InceptionTime**
+Primary sources: InceptionTime paper + official `hfawaz/InceptionTime` code.
+
+Canonical config (from official code defaults):
+- `batch_size=64`, `nb_filters=32`, `depth=6`, `kernel_size=41` (code sets `self.kernel_size = kernel_size - 1`)
+- `nb_epochs=1500`, optimizer Adam, loss categorical cross-entropy, ReLU activations; residual shortcut every 3 modules.
+
+Topology (official code logic):
+1. Inception module: optional 1×1 bottleneck Conv1D → parallel Conv1D branches with decreasing kernel sizes + maxpool→1×1 conv branch → concat → BN → ReLU.
+2. Stack `depth` modules; if residual enabled, apply shortcut every 3 modules.
+3. GlobalAveragePooling1D → Dense head.
+
+Finance adaptation notes:
+- InceptionTime is optimized for classification in the canonical repo; for representation learning, replace the final Dense classifier with a projection head (MLP/linear).
+- Multi-scale kernels can be useful for capturing short/medium regime patterns (volatility bursts vs. drift).
+
+Scheme compatibility:
+- **SchemeA**: Yes (features → logits actor).
+- **SchemeB**: Possible with explicit simplex head.
+
+---
+
+**TFT (Temporal Fusion Transformer)**
+Primary source: TFT paper.
+
+Canonical implementation defaults: `pytorch-forecasting` explicitly recommends `hidden_size` around 8~512, `lstm_layers`="2 mostly optimal", and `attention_head_size`="4 good default".
+
+Topology (paper-level block structure):
+1. Input embeddings for static, known-future, observed-past covariates.
+2. Variable Selection Networks (VSN) for feature selection with gating.
+3. Sequence encoder (often LSTM-based) for local processing.
+4. Interpretable multi-head attention for long-range dependencies.
+5. Gated residual networks and output head (quantile forecasting in canonical usage).
+
+Finance adaptation notes:
+- TFT’s strength is *structured covariates + interpretability*. It is most valuable if you actually provide (a) static features (sector, size), (b) known-future covariates (calendar, scheduled events), and (c) observed covariates (prices/volumes).
+- If your feature set is only OHLCV-like and you already use cross-asset attention, TFT may be heavier than necessary.
+
+Scheme compatibility:
+- **SchemeA**: Yes (TFT produces features).
+- **SchemeB**: Yes.
+
+---
+
+**iTransformer (Inverted Transformer)**
+Primary sources: iTransformer paper + official repo/scripts.
+
+Canonical hyperparameters (official script example on Traffic):
+- `seq_len=96`, `pred_len ∈ {96,192,336,720}`
+- `e_layers=4`, `d_model=512`, `d_ff=512`, `batch_size=16`, `learning_rate=0.001`.
+
+Topology (core idea from paper):
+- “Variates as tokens”: transpose the multivariate series so that attention runs over **variables**, not time tokens.
+- Pipeline: per-variate time embedding → multi-head attention across variates → FFN per variate token.
+
+Finance adaptation notes:
+- For a changing daily universe, iTransformer’s “variate tokens” interpretation maps well to *asset tokens* if you treat each asset as a variate-like entity.
+- You must manage missing/invalid assets via an availability mask before attention (or use a fixed “slot” dictionary with padding).
+
+Scheme compatibility:
+- **SchemeA**: Yes (features → logits actor).
+- **SchemeB**: Yes.
+
+---
+
+**PatchTST**
+Primary sources: PatchTST paper + official scripts.
+
+Canonical hyperparameters (official supervised script example “weather”):
+- `seq_len=336`, `pred_len ∈ {96,192,336,720}`
+- `e_layers=3`, `n_heads=16`, `d_model=128`, `d_ff=256`
+- `patch_len=16`, `stride=8`
+- `dropout=0.2`, `fc_dropout=0.2`, `train_epochs=100`, `patience=20`, `batch_size=128`, `learning_rate=1e-4`.
+
+Topology (block-level):
+1. Patchify each univariate channel (or each asset’s series) into overlapping “patch tokens”.
+2. Shared embedding + Transformer encoder applied across patch tokens.
+3. Output head for forecasting/classification; for your system, replace with a pooling + projection to the RL state embedding.
+
+Finance adaptation notes:
+- PatchTST’s patching reduces attention quadratic cost in lookback length; it is particularly attractive when you consider longer windows.
+- For portfolio RL, you typically want a *state embedding* rather than a forecast; use the encoder outputs (CLS/pool) as the per-asset representation.
+
+Scheme compatibility:
+- **SchemeA**: Yes.
+- **SchemeB**: Yes.
+
+---
+
+**Mamba (Selective State Space Model)**
+Primary sources: Mamba paper page + official `state-spaces/mamba` documentation.
+
+Canonical hyperparameters (official README usage snippet):
+- `d_model = dim`, `d_state=16` (or broader like 64/128 in variants), `d_conv=4`, `expand=2`.
+
+Topology (Mamba block, per README):
+1. Local causal Conv1D (width `d_conv`) inside the block.
+2. Selective SSM “scan” (input-dependent parameters) for long context with linear complexity in sequence length.
+3. Residual connection + normalization (implementation-dependent; see repo modules).
+
+Finance adaptation notes:
+- Mamba is attractive if you want longer history without quadratic attention cost; it is sensitive to numeric stability (the official README explicitly notes precision/initialization sensitivity).
+- For daily data, you can treat each asset’s L-length series as the sequence and run Mamba per asset, then mix cross-asset later.
+
+Scheme compatibility:
+- **SchemeA**: Yes.
+- **SchemeB**: Yes.
+
+---
+
+**Autoformer**
+Primary sources: Autoformer paper + official scripts/repo.
+
+Canonical hyperparameters (official ETTm1 script):
+- `seq_len=96`, `label_len=48`, `pred_len ∈ {24,48,96,288,672}`
+- `e_layers=2`, `d_layers=1`, `factor=3` (attention-related factor), multivariate settings `enc_in=7`, `dec_in=7`, `c_out=7`.
+
+Topology (paper-level):
+1. Progressive **series decomposition** into trend/seasonal components within each layer.
+2. Auto‑Correlation mechanism (period-based dependency discovery) as an alternative to pointwise self-attention.
+
+Finance adaptation notes:
+- Decomposition can be helpful when trend/seasonality priors are meaningful; but equity returns are often closer to stationary/noisy processes than load/traffic series, so validate carefully.
+- Autoformer may be more useful on price-level or log-price features than on pure returns.
+
+Scheme compatibility:
+- **SchemeA**: Yes.
+- **SchemeB**: Yes.
+
+### Cross-asset mixer
+
+**None (no cross-sectional interaction)**
+- This is the key ablation baseline in the MD: per-asset features are learned independently; the RL layer is expected to learn cross-asset selection implicitly.
+
+**Asset Attention (cross-sectional self-attention over assets)**
+Primary source for the mechanism: Transformer attention.
+
+Canonical topology (for cross-asset tokens):
+- Input tokens: `E_t ∈ R[B, N, d]` (asset embeddings at time t)
+- Multi-Head Self-Attention across the N tokens
+- Residual + LayerNorm
+- FFN + Residual + LayerNorm
+
+Finance adaptation notes:
+- Use an availability mask to prevent padded/untradeable assets from contributing to attention scores.
+- If N is large, consider “Top‑M prefilter then attention” (explicitly mentioned in MD’s mixer description).
+
+Compatibility: independent of SchemeA/SchemeB (it sits in representation pipeline).
+
+### RL agents and offline variants
+
+**SAC (Soft Actor-Critic)**
+Primary sources: SAC paper(s) + widely used reference implementations.
+
+Canonical hyperparameters (SB3 default, continuous Box):
+- `learning_rate=3e-4`, `buffer_size=1_000_000`, `batch_size=256`
+- `gamma=0.99`, `tau=0.005`, `train_freq=1`, `gradient_steps=1`
+- `ent_coef='auto'`, `target_entropy='auto'`.
+
+Topology (canonical SAC networks):
+- Actor: MLP → mean/logstd (Gaussian) → squashed (tanh) action sample.
+- Critics: two Q networks `Q1(s,a), Q2(s,a)`; target networks for Bellman backup.
+
+Finance adaptation notes:
+- SAC is typically robust in continuous control; for day-frequency portfolio RL, reward scaling and transaction-cost accounting dominate stability more than SAC-specific tweaks.
+- Your logits-action contract is naturally a Box action space, which SAC supports.
+
+Scheme compatibility:
+- **SchemeA**: Native fit (actor outputs Box action).
+- **SchemeB**: Would require a simplex policy class (nonstandard for SAC).
+
+---
+
+**PPO (Proximal Policy Optimization)**
+Primary sources: PPO paper + SB3 defaults.
+
+Canonical hyperparameters (SB3 default):
+- `learning_rate=3e-4`, `n_steps=2048`, `batch_size=64`, `n_epochs=10`
+- `gamma=0.99`, `gae_lambda=0.95`, `clip_range=0.2`
+- `ent_coef=0.0`, `vf_coef=0.5`, `max_grad_norm=0.5`.
+
+Topology:
+- Actor-Critic shared or separate MLP trunk; policy head outputs action distribution parameters; value head outputs scalar V(s).
+
+Scheme compatibility:
+- **SchemeA**: Works (continuous control PPO supports Box actions in common implementations).
+- **SchemeB**: Needs custom distribution (Dirichlet / simplex).
+
+---
+
+**TD3 (Twin Delayed DDPG)**
+Primary source: TD3 paper. 官方实现锚点：OpenAI Spinning Up 的 TD3。
+
+Canonical Hyperparams (Spinning Up defaults):
+- `replay_size=1_000_000`, `gamma=0.99`, `polyak=0.995`
+- `pi_lr=1e-3`, `q_lr=1e-3`, `batch_size=100`
+- `start_steps=10_000`, `update_after=1_000`, `update_every=50`
+- `act_noise=0.1`, `target_noise=0.2`, `noise_clip=0.5`, `policy_delay=2`
+
+Topology:
+- Actor (deterministic): `π(s)` outputs action (MLP + tanh).
+- Critic: Twin Q networks `Q1(s,a), Q2(s,a)`.
+- Scheme compatibility: **SchemeA** works well (deterministic Box action).
+
+---
+
+**TD3+BC (Minimalist offline RL baseline)**
+Primary sources: NeurIPS 2021 ("Minimalist Approach…") + official repo + d3rlpy.
+
+Canonical Hyperparams (d3rlpy `TD3PlusBCConfig` defaults):
+- `batch_size=256`, `gamma=0.99`, `tau=0.005`, `n_critics=2`
+- `actor_lr=3e-4`, `critic_lr=3e-4`, `alpha=2.5`, `update_actor_interval=2`
+- `target_smoothing_sigma=0.2`, `target_smoothing_clip=0.5`
+
+Topology:
+- Same as TD3, but actor loss adds a behavior cloning term: `λ Q(s, π(s)) - (a_data - π(s))^2`.
+- Scheme compatibility: **SchemeA** Yes.
+
+---
+
+**CQL (Conservative Q-Learning)**
+Primary sources: CQL paper + official repo + d3rlpy `CQLConfig`.
+
+Canonical Hyperparams (d3rlpy defaults for continuous SAC-based CQL):
+- `batch_size=256`, `gamma=0.99`, `tau=0.005`, `n_critics=2`
+- `initial_temperature=1.0`, `initial_alpha=1.0`, `alpha_threshold=10.0`
+- `conservative_weight=5.0`, `n_action_samples=10`
+- `soft_q_backup=False`, `max_q_backup=False`
+
+Topology:
+- Actor: Gaussian policy (tanh-squashed). Critic: Q ensemble. 
+- Critic loss = Bellman error + conservative regularizer (logsumexp sampling).
+- Scheme compatibility: **SchemeA** Yes (SAC-based CQL).
+
+---
+
+**IQL (Implicit Q-Learning)**
+Primary sources: IQL paper + official repo + d3rlpy `IQLConfig`.
+
+Canonical Hyperparams (d3rlpy defaults):
+- `batch_size=256`, `gamma=0.99`, `tau=0.005`, `n_critics=2`
+- `actor_lr=3e-4`, `critic_lr=3e-4`
+- `expectile=0.7`, `weight_temp=3.0`, `max_weight=100.0`
+
+Topology:
+- V(s): expectile regression. Q(s,a): target uses `r + γ V(s')`.
+- Actor: Advantage-Weighted Regression (weights `exp(β(Q−V))` and clipped).
+- Scheme compatibility: **SchemeA** Yes (continuous actions).
+
+### Diffusion-based RL policy classes
+
+A key point: **Diffusion‑QL / IDQL / EDP are designed for continuous action spaces**, because the diffusion model is a continuous denoising process generating real-valued actions. This maps perfectly to SchemeA logits Box.
+
+**Diffusion‑QL**
+Primary sources: Diffusion‑QL paper + official repo.
+- **Topology**: Conditional diffusion model `π(a|s)` acting as the policy. Critic `Q(s,a)` is used for Q-guidance/policy improvement. Training combines BC + Q-guided terms.
+- **Canonical config**: Official repo relies on environment-specific hard-coded dicts in `main.py` (lr/epochs/eta/gn/top_k). The official repo's `main.py` serves as the absolute ground truth.
+
+**IDQL (IQL + Diffusion Policies)**
+Primary sources: IDQL paper + official repo.
+- **Topology**: Reinterprets IQL as actor-critic with an implicit actor. Uses DDPM parameterization (`εθ`) coupled with IQL's Q/V updates. Extracts a multimodal policy via diffuision. 
+
+**EDP (Efficient Diffusion Policies)**
+Primary sources: EDP paper + official repo.
+- **Key Idea**: Faster training/sampling while retaining expressive diffusion capabilities. Acts as a "diffusion policy plug-in" compatible with multiple RL critic losses (like TD3-loss or IQL-loss).
+- **Scheme compatibility** (All Three): **SchemeA** (Strong fit — generates continuous logits actions in `[-1,1]^(N+1)`).
+
+### Sequence modeling baseline
+
+**Decision Transformer (DT)**
+Primary sources: paper + official repo + HF `DecisionTransformerConfig`.
+
+Canonical config & Topology:
+- `hidden_size=128`, `n_layer=3`, `n_head=1`, `dropout=0.1`
+- Tokens are interleaved: `(Return-to-go, state, action)` using causal mask.
+- Transformer (GPT-style) predicts the next action autoregressively (often with `action_tanh=True` bounds).
+- **SchemeA compatibility**: Yes — outputs continuous action tokens perfectly matching your logits Box.
+
+### Sparse probability mapping operators
+
+**entmax / entmax15 and sparsemax**
+Primary sources: α-entmax and sparsemax papers + deep-spin implementation.
+
+Key implementation detail (why you should use the standard library):
+- The deep-spin repo provides efficient exact algorithms for entmax15 and sparsemax and supports gradients and even gradients w.r.t. α for learned sparsity.
+
+## Finance-specific adaptation notes and SchemeA vs SchemeB integration
+
+### Scheme definitions used in this report
+
+- **SchemeA (recommended by your MD):** Policy outputs **logits actions** in a Gymnasium Box; the environment (or an execution wrapper) maps logits to simplex weights using entmax/sparsemax + top‑K execution constraints. This is fully compatible with SAC/PPO/TD3 and diffusion policies because those algorithms only require a valid action space, not differentiability through the environment.
+- **SchemeB:** Policy outputs **simplex weights** directly (constrained action distribution). This requires custom policy distributions and is less plug-and-play with mainstream continuous-control RL implementations.
+
+### Portfolio action mapping: key “gotchas” for finance
+
+**Cash dimension**
+Your action space is `(N+1)` (cash + N assets). In SchemeA, keep cash as a normal dimension in the logits vector; the mapping step should ensure the resulting weights are nonnegative and sum to one (simplex). entmax/sparsemax naturally output simplex vectors.
+
+**Tradeability and missing data**
+For cross-asset attention and for action mapping, enforce an availability mask (e.g., set logits of untradeable assets to a large negative before entmax, or zero their weights after mapping and renormalize). This prevents selection of padded assets in dynamic universes. (The MD highlights availability masks as a first-class input.)
+
+**Diffusion and offline RL in finance**
+Offline RL methods are very sensitive to distribution shift; finance datasets are regime-changing and often nonstationary, which makes offline RL “hard mode.” CQL explicitly targets OOD action overestimation via conservative regularization.
+Diffusion policies help when the behavior/action distribution is multimodal; in finance portfolios, multimodality can arise from multiple “good” allocations in the dataset. Diffusion‑QL and IDQL specifically motivate diffusion as a more expressive policy class than unimodal Gaussians.
+
+**Two-stage BC → RL**
+Your MD recommends a 2-stage protocol: first imitate a stable baseline (e.g., equal weight) using supervised loss, then switch to RL (SAC/PPO etc.). This is conceptually aligned with the “offline pretrain then fine-tune” pattern seen in AWAC and IQL-style pipelines, though your Stage‑1 BC target is a rule-based baseline rather than demonstrations.
+
+## Comparative tables and tradeoffs
+
+### Backbone compute and modeling tradeoffs
+
+Estimates here are qualitative and based on each model’s known asymptotic behavior (you will tune embedding sizes and window length separately, per your note).
+
+| Backbone | Core inductive bias | Time complexity vs. history length | Strengths | Risks in finance |
+|---|---|---:|---|---|
+| TCN | causal dilated conv | **O(L)** | stable, fast, strong baseline  | may underfit long-range patterns |
+| InceptionTime | multi-scale conv | **O(L)** | learns multi-scale cues  | canonical code is classification-focused |
+| PatchTST | patch tokens + Transformer | ~O((L/p)^2) tokens | long-window efficiency via patching  | patch choices can be brittle |
+| iTransformer | attention over variates | ~O(N^2) token mixing | strong cross-variate modeling  | needs careful masking with dynamic universes |
+| TFT | covariate + gating | mixed | interpretability, covariate selection  | heavy, best when covariates are rich |
+| Autoformer | decomposition + autocorr | ~log-linear mechanisms | periodicity/trend structure  | equity returns may not match assumptions well |
+| Mamba | selective SSM | **O(L)** | long context with linear scaling  | numerical sensitivity; stability care needed |
+
+### RL agent tradeoffs in your logits-action setting
+
+| Agent | Online/offline | Typical sample efficiency | Stability | Notes for logits-action |
+|---|---|---:|---:|---|
+| SAC | online | high | high | very compatible with Box logits; widely used defaults  |
+| PPO | online | medium | high | stable but can be data-hungry; still works with Box logits  |
+| TD3 | online | high | medium | deterministic policy; sensitive to noise/scaling  |
+| CQL | offline | varies | medium–high | conservative regularization combats OOD actions  |
+| IQL | offline | high | high | avoids querying unseen actions; strong offline baseline  |
+| TD3+BC | offline | medium | high | strong minimalist baseline; easy to implement  |
+| Diffusion‑QL | offline | high | medium | expressive action distribution; heavier compute  |
+| IDQL | offline | high | high | diffusion extraction for IQL; robust to hyperparams claims  |
+| EDP | offline | high | high | reduces diffusion cost; repo claims broad RL compatibility  |
+| Decision Transformer | offline | dataset-dependent | medium | reframes RL as sequence modeling  |
+
+## Implementation snippets and integration patterns
+
+### Policy head: producing `(N+1)` logits in a Box
+
+Use a standard actor head (MLP) ending with `tanh` to satisfy `[-1,1]` bounds (common in SAC continuous policies).
+
+```python
+# PyTorch pseudo-code (batch-safe)
+class LogitsActorHead(nn.Module):
+    def __init__(self, d_in: int, n_assets: int):
+        super().__init__()
+        self.n_actions = n_assets + 1  # +cash
+        self.net = nn.Sequential(
+            nn.Linear(d_in, 256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.ReLU(),
+            nn.Linear(256, self.n_actions),
+            nn.Tanh(),  # enforce [-1, 1]
+        )
+
+    def forward(self, z):  # z: [B, d_in]
+        return self.net(z)  # a_t logits: [B, N+1] in [-1,1]
+```
+
+### Mapping logits → sparse simplex weights with entmax
+
+Use the official deep-spin `entmax15` / `sparsemax` operators (fast, tested).
+
+```python
+# Pseudo-code: env-side (SchemeA) mapping
+# Requires: pip install entmax
+from entmax import entmax15  # or sparsemax
+
+def logits_to_weights(a_t, tradeable_mask, logit_scale=5.0, eps=1e-12, topk=None):
+    """
+    a_t:            [B, N+1] in [-1, 1]
+    tradeable_mask: [B, N] boolean for stocks only (cash always tradeable)
+    """
+    # scale logits for sharper ranking
+    logits = a_t * logit_scale  # [B, N+1]
+
+    # build a full mask including cash token at index 0
+    cash_mask = torch.ones((a_t.shape[0], 1), device=a_t.device, dtype=torch.bool)
+    full_mask = torch.cat([cash_mask, tradeable_mask], dim=1)  # [B, N+1]
+
+    # mask out untradeable assets BEFORE entmax
+    logits = logits.masked_fill(~full_mask, -1e9)
+
+    # sparse simplex mapping
+    w = entmax15(logits, dim=-1)  # [B, N+1], sum=1, sparse
+
+    # optional hard TopK on stock legs (not including cash)
+    if topk is not None:
+        w_cash = w[:, :1]
+        w_stock = w[:, 1:]
+
+        idx = torch.topk(w_stock, k=topk, dim=-1).indices
+        keep = torch.zeros_like(w_stock).scatter_(1, idx, 1.0)
+        w_stock = w_stock * keep
+
+        # renormalize (cash + kept stocks)
+        w = torch.cat([w_cash, w_stock], dim=1)
+        w = w / (w.sum(dim=-1, keepdim=True) + eps)
+
+    return w
+```
+
+
+
+### Diffusion policy sampling logits (Diffusion‑QL / EDP style)
+
+Diffusion‑QL represents the policy as a conditional diffusion model over actions (continuous), making it a natural fit for generating Box logits vectors.
+EDP targets faster training/sampling while retaining diffusion expressiveness.
+
+```python
+# High-level pseudo-code (not tied to a specific repo)
+# eps_model predicts noise given (x_t, state, t)
+
+def sample_logits_ddpm(eps_model, state_emb, T=50):
+    x = torch.randn(state_emb.shape[0], N_plus_1, device=state_emb.device)  # start noise
+    for t in reversed(range(1, T+1)):
+        eps = eps_model(x, state_emb, t)
+        x = ddpm_step(x, eps, t)  # standard DDPM reverse step
+    return x.tanh()  # enforce [-1,1] logits
+```
+
+### Decision Transformer as logits generator
+
+Decision Transformer outputs actions autoregressively conditioned on returns and history. For continuous actions, the output token can be your logits vector.
+
+```python
+# Pseudo-code outline
+# tokens: [R_t, s_t, a_t, R_{t+1}, s_{t+1}, ...]
+# model outputs next action token a_t (logits)
+
+a_t = decision_transformer(tokens)           # [B, N+1]
+a_t = torch.tanh(a_t)                        # [-1,1]
+w_t = logits_to_weights(a_t, tradeable_mask) # execute in env
+```
+
+### Timeline of your model families (useful for “Top‑N after Round‑1” planning)
+
+```mermaid
+timeline
+  title Key papers/repos used by the ARCHITECTURE.md model zoo
+  2016 : Sparsemax (simplex projection activation)
+  2017 : Transformer attention
+  2018 : TCN-style empirical seq modeling; TD3; early SAC
+  2019 : entmax (alpha-entmax); TFT
+  2020 : InceptionTime paper lineage; CQL; AWAC
+  2021 : Autoformer; Decision Transformer; TD3+BC; IQL
+  2022 : Diffusion-QL (diffusion policies for offline RL)
+  2023 : PatchTST; Mamba; IDQL; EDP
+  2024 : iTransformer spotlight; continued iTransformer scripts
+```
+
+Key citations: sparsemax , Transformer , TD3 , SAC , entmax , TFT , Autoformer , Decision Transformer , TD3+BC , IQL , Diffusion‑QL , PatchTST , Mamba , IDQL , EDP , iTransformer .
+
