@@ -3,7 +3,7 @@
 > 此文件基于 `ARCHITECTURE.md` 的 Part V 提取。供自动化 Agent (Orchestrator 或半自动脚本) 逐项认领执行，完成后将 `[ ]` 修改为 `[x]`。每次只提取第一个状态为 `[ ]` 的任务。
 
 ## Phase 0: 基础设施搭建 (Scaffolding & Init)
-- [x] **0.1 目录结构与 Git**：根据第 10 节在 `project_root` 一次性建立所有的 `src/`, `conf/`, `tests/`, `runs/` 目录树。立即执行 `git init` 并做 Initial Commit。
+- [ ] **0.1 目录结构与 Git**：根据第 10 节在 `project_root` 一次性建立所有的 `src/`, `conf/`, `tests/`, `runs/` 目录树。立即执行 `git init` 并做 Initial Commit。
 - [x] **0.2 依赖与环境梳理**：建立 `requirements.txt` (包含 `gymnasium`, `stable-baselines3`, `torch`, `hydra-core`, `pandas`, `entmax` 等)，并安装验证环境。
 - [x] **0.3 状态注册**：在根目录创建 `AGENT_STATE.md`。
 
@@ -27,9 +27,10 @@
 - [ ] **3.3 终极炼丹执行 (Final Optuna Tuning)**：选拔 4 强阵容（2个扩散类 + 2个基础类），全面联调前/后端细节超参，最优模型归档至 `best_models/`。
 
 ## Phase 4: LEAN 部署与实盘对账 (Deployment & Live Prep)
-- [ ] **4.1 本地与 LEAN 深度对账 (Sanity Check)**：将推演结果灌入 `QuantConnect LEAN`，验证纯本地与 LEAN 官方账本的跟踪误差。
+- [ ] **4.1 本地与 LEAN 深度对账 (Sanity Check)**：将推演结果灌入 `QuantConnect LEAN,即/Lean下(You should determine which to use, there is a lot of scripts under /Lean, check their readme and official docs for guidance)`，验证纯本地与 LEAN 官方账本的跟踪误差。
 - [ ] **4.2 物理摩擦参数标定 (K_live 与 rebalance_band)**：在 2024 年前 Val 集标定执行门限参数，权衡单日订单数与执行失败率。
 - [ ] **4.3 四轨矩阵 LEAN 终极回测**：使用 4 强模型在 2024-01-01 到 2026-02-20 的大后期盲区进行高保真最终回测，产出战报。
 - [ ] **4.4 切入实盘模拟模式 (Phase B)**：修改配置表 `price_mode_bt = raw`，切为 `INTRADAY / PSEUDO_MOC_FRACTIONAL` 碎股指令，跑纸盘（Paper Trading）。
   **[Agent 必读指南]**: 请务必参考 `[docs/LEAN_GUIDE.md]` 以贯彻 LEAN API 细则。
 - [ ] **4.5 投产报告提取 (Production Report)**：解析 LEAN 输出，生成曲线图、换手统计和 Metric 综合战报交付审阅。
+- [ ] **4.6 成果总结 (Results Conclusion)**：回顾整个做好的project，修改README.md做一个完备的脉络解析

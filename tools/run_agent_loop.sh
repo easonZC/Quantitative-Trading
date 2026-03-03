@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ITER_MAX=${ITER_MAX:-500}
+# 这是一个自动化 Agent 循环执行脚本，核心功能是：
+# 1. 从 TODO.md 中提取未完成的任务（- [ ]
+# 2. 调用 autopush 脚本执行任务
+# 3. 记录日志并统计连续失败次数，超过阈值则自动停止循环，防止死循环
+# 4. 单轮最多执行 ITER_MAX 次，默认 100 次，每次循环后休眠 SLEEP_SEC 秒，默认 60 秒
+ITER_MAX=${ITER_MAX:-100}
 SLEEP_SEC=${SLEEP_SEC:-60}
 FAIL_THRESHOLD=5  # 连续失败 5 次就开启熔断
 fail_count=0
