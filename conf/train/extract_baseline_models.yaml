@@ -1,0 +1,9 @@
+runner: extract_baseline_models
+
+promotion:
+  matrix_root: runs/matrix
+  output_dir: baseline_models
+  group_by: temporal
+  top_k_per_group: 1
+  min_val_sharpe: 0.0
+  min_total_return: 0.0

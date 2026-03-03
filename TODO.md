@@ -21,7 +21,7 @@
 - [x] **2.4 执行 18 组矩阵对比实验 (Matrix Run)**：循环执行定义好的 18 组骨干变体（3x3x2），验证集 checkpoint 为 `val_sharpe`，并粗筛 `logit_scale` 等温度参数。
 
 ## Phase 3: 优胜劣汰与大超参时代 (Top-N & Optuna)
-- [ ] **3.1 提取冠军大基座**：结合 Val 表现筛去劣势项，提取各架构分类下的 Top 权重并存入 `baseline_models/`。
+- [x] **3.1 提取冠军大基座**：结合 Val 表现筛去劣势项，提取各架构分类下的 Top 权重并存入 `baseline_models/`。
 - [ ] **3.2 自驱型循环迭代 (Structural Auto-Iteration)**：对 Top 架构主动开启 Optuna/网格 扫掠拓扑参数，并尝试解绑 SAC 接入更高阶生成式 RL（Diffusion-QL/PPO 等）。
   **[Agent 必读指南]**: 设置参数边界时，必须强行参照 `[docs/MODEL_ZOO.md]`，切忌按默认经验盲搜。
 - [ ] **3.3 终极炼丹执行 (Final Optuna Tuning)**：选拔 4 强阵容（2个扩散类 + 2个基础类），全面联调前/后端细节超参，最优模型归档至 `best_models/`。

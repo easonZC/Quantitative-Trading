@@ -1,0 +1,49 @@
+{
+  "source_matrix_report": "/workspace/Quantitative-Trading/runs/matrix/20260303-102015/matrix_report.json",
+  "generated_at_utc": "2026-03-03T10:30:33.029648+00:00",
+  "dry_run": false,
+  "selection_rule": {
+    "group_by": "temporal",
+    "top_k_per_group": 1,
+    "min_val_sharpe": 0.0,
+    "min_total_return": 0.0
+  },
+  "selected_models": [
+    {
+      "group_key": "TCN",
+      "group_rank": 1,
+      "variant": "TCN-DeepSets-EntmaxHard",
+      "seed": 20260303,
+      "logit_scale": 15.0,
+      "cash_scale": 1.0,
+      "val_sharpe": 11.862249923224542,
+      "total_return": 0.06708188592417375,
+      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260303-102015/checkpoints/TCN-DeepSets-EntmaxHard_seed20260303_ls15_cs1.pt",
+      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/TCN_DeepSets_EntmaxHard_SAC_base.pth"
+    },
+    {
+      "group_key": "PatchTST",
+      "group_rank": 1,
+      "variant": "PatchTST-None-EntmaxHard",
+      "seed": 20260303,
+      "logit_scale": 15.0,
+      "cash_scale": 1.0,
+      "val_sharpe": 9.267176977788434,
+      "total_return": 0.037208501274866634,
+      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260303-102015/checkpoints/PatchTST-None-EntmaxHard_seed20260303_ls15_cs1.pt",
+      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/PatchTST_None_EntmaxHard_SAC_base.pth"
+    },
+    {
+      "group_key": "Mamba",
+      "group_rank": 1,
+      "variant": "Mamba-Attn-EntmaxHard",
+      "seed": 20260303,
+      "logit_scale": 1.0,
+      "cash_scale": 1.0,
+      "val_sharpe": 8.669428334128563,
+      "total_return": 0.04570492019319072,
+      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260303-102015/checkpoints/Mamba-Attn-EntmaxHard_seed20260303_ls1_cs1.pt",
+      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/Mamba_Attn_EntmaxHard_SAC_base.pth"
+    }
+  ]
+}

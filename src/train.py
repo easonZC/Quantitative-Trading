@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1180,6 +1181,195 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
     )
 
 
+def _resolve_matrix_report_path(promotion_cfg: dict[str, Any]) -> Path:
+    report_path_cfg = promotion_cfg.get("matrix_report_path")
+    if report_path_cfg:
+        report_path = Path(report_path_cfg)
+        if not report_path.is_absolute():
+            report_path = PROJECT_ROOT / report_path
+        if report_path.is_dir():
+            report_path = report_path / "matrix_report.json"
+        if report_path.exists():
+            return report_path
+        raise FileNotFoundError(f"Matrix report does not exist: {report_path}")
+
+    matrix_root = Path(promotion_cfg.get("matrix_root", "runs/matrix"))
+    if not matrix_root.is_absolute():
+        matrix_root = PROJECT_ROOT / matrix_root
+    candidates = sorted(matrix_root.glob("*/matrix_report.json"))
+    if not candidates:
+        raise FileNotFoundError(f"No matrix_report.json found under: {matrix_root}")
+    return candidates[-1]
+
+
+def _parse_variant_signature(signature: str) -> tuple[str, str, str]:
+    parts = signature.split("-")
+    if len(parts) != 3:
+        raise ValueError(f"Invalid variant signature: {signature}")
+    temporal, mixer, execution_mapping = parts
+    return temporal, mixer, execution_mapping
+
+
+def _select_group_key(
+    *,
+    temporal: str,
+    mixer: str,
+    execution_mapping: str,
+    signature: str,
+    group_by: str,
+) -> str:
+    if group_by == "temporal":
+        return temporal
+    if group_by == "mixer":
+        return mixer
+    if group_by == "execution_mapping":
+        return execution_mapping
+    if group_by == "variant":
+        return signature
+    raise ValueError(f"Unsupported group_by setting: {group_by}")
+
+
+def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> None:
+    promotion_cfg = dict(config.get("promotion", {}))
+    group_by = str(promotion_cfg.get("group_by", "temporal"))
+    top_k_per_group = int(promotion_cfg.get("top_k_per_group", 1))
+    min_val_sharpe = float(promotion_cfg.get("min_val_sharpe", 0.0))
+    min_total_return = float(promotion_cfg.get("min_total_return", -np.inf))
+
+    if top_k_per_group <= 0:
+        raise ValueError("top_k_per_group must be >= 1")
+
+    report_path = _resolve_matrix_report_path(promotion_cfg)
+    with report_path.open("r", encoding="utf-8") as fp:
+        matrix_report = json.load(fp)
+
+    leaderboard_raw = list(matrix_report.get("leaderboard", []))
+    if not leaderboard_raw:
+        raise RuntimeError(f"Matrix report has empty leaderboard: {report_path}")
+
+    leaderboard = sorted(
+        leaderboard_raw,
+        key=lambda x: float(x.get("val_sharpe", float("-inf"))),
+        reverse=True,
+    )
+
+    selected: list[dict[str, Any]] = []
+    selected_counts: dict[str, int] = {}
+    for item in leaderboard:
+        signature = str(item["variant"])
+        temporal, mixer, execution_mapping = _parse_variant_signature(signature)
+        group_key = _select_group_key(
+            temporal=temporal,
+            mixer=mixer,
+            execution_mapping=execution_mapping,
+            signature=signature,
+            group_by=group_by,
+        )
+        if selected_counts.get(group_key, 0) >= top_k_per_group:
+            continue
+
+        val_sharpe = float(item.get("val_sharpe", float("-inf")))
+        total_return = float(item.get("total_return", float("-inf")))
+        if val_sharpe < min_val_sharpe or total_return < min_total_return:
+            continue
+
+        checkpoint_path = Path(str(item["checkpoint_path"]))
+        if not checkpoint_path.is_absolute():
+            checkpoint_path = PROJECT_ROOT / checkpoint_path
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"Checkpoint missing for {signature}: {checkpoint_path}")
+
+        rank = selected_counts.get(group_key, 0) + 1
+        selected_counts[group_key] = rank
+        selected.append(
+            {
+                "group_key": group_key,
+                "group_rank": rank,
+                "variant": signature,
+                "temporal": temporal,
+                "mixer": mixer,
+                "execution_mapping": execution_mapping,
+                "seed": int(item["seed"]),
+                "logit_scale": float(item["logit_scale"]),
+                "cash_scale": float(item["cash_scale"]),
+                "val_sharpe": val_sharpe,
+                "total_return": total_return,
+                "checkpoint_path": checkpoint_path,
+            },
+        )
+
+    if not selected:
+        raise RuntimeError(
+            "No eligible baseline models found after filtering "
+            f"(min_val_sharpe={min_val_sharpe}, min_total_return={min_total_return}).",
+        )
+
+    output_dir = Path(promotion_cfg.get("output_dir", "baseline_models"))
+    if not output_dir.is_absolute():
+        output_dir = PROJECT_ROOT / output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    promoted_records: list[dict[str, Any]] = []
+    for item in selected:
+        suffix = ""
+        if top_k_per_group > 1:
+            suffix = f"_r{item['group_rank']}"
+        destination_name = (
+            f"{item['temporal']}_{item['mixer']}_{item['execution_mapping']}_SAC_base{suffix}.pth"
+        )
+        destination_path = output_dir / destination_name
+
+        if not dry_run:
+            shutil.copy2(item["checkpoint_path"], destination_path)
+
+        promoted_records.append(
+            {
+                "group_key": item["group_key"],
+                "group_rank": item["group_rank"],
+                "variant": item["variant"],
+                "seed": item["seed"],
+                "logit_scale": item["logit_scale"],
+                "cash_scale": item["cash_scale"],
+                "val_sharpe": item["val_sharpe"],
+                "total_return": item["total_return"],
+                "source_checkpoint_path": str(item["checkpoint_path"]),
+                "baseline_checkpoint_path": str(destination_path),
+            },
+        )
+        print(
+            "BASELINE_PROMOTE "
+            f"group={item['group_key']} "
+            f"rank={item['group_rank']} "
+            f"variant={item['variant']} "
+            f"val_sharpe={item['val_sharpe']:.6f} "
+            f"dst={destination_path}",
+        )
+
+    report = {
+        "source_matrix_report": str(report_path),
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "dry_run": bool(dry_run),
+        "selection_rule": {
+            "group_by": group_by,
+            "top_k_per_group": top_k_per_group,
+            "min_val_sharpe": min_val_sharpe,
+            "min_total_return": min_total_return,
+        },
+        "selected_models": promoted_records,
+    }
+    report_path = output_dir / "baseline_report.json"
+    with report_path.open("w", encoding="utf-8") as fp:
+        json.dump(report, fp, ensure_ascii=True, indent=2)
+
+    print(
+        "BASELINE_DONE "
+        f"selected={len(promoted_records)} "
+        f"group_by={group_by} "
+        f"output={output_dir} "
+        f"report={report_path}",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Training entrypoint")
     parser.add_argument(
@@ -1208,6 +1398,9 @@ def main() -> None:
         return
     if runner == "matrix_18_sac":
         run_matrix_18_sac(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "extract_baseline_models":
+        run_extract_baseline_models(config=config, dry_run=bool(args.dry_run))
         return
     raise ValueError(f"Unknown runner: {runner}")
 
