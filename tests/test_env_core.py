@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+pytest.importorskip("gymnasium")
+
+from src.envs import FeeSchedule, StockEnv
+
+
+def _build_tiny_dataset(tmp_path: Path) -> dict[str, Path]:
+    dates = pd.date_range("2024-01-02", periods=3, freq="D")
+
+    constituents = pd.DataFrame(
+        {
+            "date": [dates[0], dates[1], dates[2], dates[0], dates[1], dates[2], dates[1], dates[2]],
+            "ticker": ["AAA", "AAA", "AAA", "BBB", "BBB", "BBB", "CCC", "CCC"],
+        },
+    )
+    constituents_path = tmp_path / "constituents.csv"
+    constituents.to_csv(constituents_path, index=False)
+
+    universe_path = tmp_path / "universe.csv"
+    pd.DataFrame({"symbol": ["AAA", "BBB", "CCC"]}).to_csv(universe_path, index=False)
+
+    ohlcv_dir = tmp_path / "ohlcv"
+    ohlcv_dir.mkdir()
+
+    aaa = pd.DataFrame(
+        {
+            "date": dates,
+            "adjOpen": [10.0, 12.0, 13.0],
+            "adjHigh": [10.5, 12.5, 13.5],
+            "adjLow": [9.5, 11.5, 12.5],
+            "adjClose": [10.0, 12.0, 13.0],
+            "adjVolume": [1000.0, 1200.0, 1300.0],
+        },
+    )
+    aaa.to_csv(ohlcv_dir / "AAA.csv", index=False)
+
+    bbb = pd.DataFrame(
+        {
+            "date": dates,
+            "adjOpen": [20.0, 19.0, 18.0],
+            "adjHigh": [20.5, 19.5, 18.5],
+            "adjLow": [19.5, 18.5, 17.5],
+            "adjClose": [20.0, 19.0, 18.0],
+            "adjVolume": [1500.0, 1400.0, 1300.0],
+        },
+    )
+    bbb.to_csv(ohlcv_dir / "BBB.csv", index=False)
+
+    ccc = pd.DataFrame(
+        {
+            "date": dates,
+            "adjOpen": [30.0, 30.5, 31.0],
+            "adjHigh": [30.5, 31.0, 31.5],
+            "adjLow": [29.5, 30.0, 30.5],
+            "adjClose": [30.0, 30.5, 31.0],
+            "adjVolume": [500.0, 600.0, 700.0],
+        },
+    )
+    ccc.to_csv(ohlcv_dir / "CCC.csv", index=False)
+
+    macro_path = tmp_path / "macro.csv"
+    pd.DataFrame(
+        {
+            "date": dates,
+            "VIX": [12.0, 13.0, 14.0],
+            "T10Y2Y": [1.0, 1.1, 1.2],
+        },
+    ).to_csv(macro_path, index=False)
+
+    snapshot_path = tmp_path / "snapshot_1545.csv"
+    pd.DataFrame(
+        {
+            "date": [*dates, *dates, *dates],
+            "symbol": ["AAA", "AAA", "AAA", "BBB", "BBB", "BBB", "CCC", "CCC", "CCC"],
+            "open_sofar": [9.0, 9.5, 10.0, 19.0, 18.5, 18.0, 29.0, 29.5, 30.0],
+            "high_sofar": [9.5, 10.0, 10.5, 19.5, 19.0, 18.5, 29.5, 30.0, 30.5],
+            "low_sofar": [8.5, 9.0, 9.5, 18.5, 18.0, 17.5, 28.5, 29.0, 29.5],
+            "close_1545": [11.0, 11.5, 12.0, 17.0, 16.5, 16.0, 31.0, 31.5, 32.0],
+            "volume_sofar": [900.0, 950.0, 1000.0, 700.0, 750.0, 800.0, 300.0, 350.0, 400.0],
+            "bars_count_sofar": [377] * 9,
+        },
+    ).to_csv(snapshot_path, index=False)
+
+    exec_path = tmp_path / "exec_sequence.csv"
+    pd.DataFrame(
+        {
+            "date": [dates[0], dates[1], dates[2], dates[0], dates[1], dates[2], dates[0], dates[1], dates[2]],
+            "symbol": ["AAA", "AAA", "AAA", "BBB", "BBB", "BBB", "CCC", "CCC", "CCC"],
+            "timestamp": [
+                "2024-01-02 20:59:00+00:00",
+                "2024-01-03 20:59:00+00:00",
+                "2024-01-04 20:59:00+00:00",
+                "2024-01-02 20:59:00+00:00",
+                "2024-01-03 20:59:00+00:00",
+                "2024-01-04 20:59:00+00:00",
+                "2024-01-02 20:59:00+00:00",
+                "2024-01-03 20:59:00+00:00",
+                "2024-01-04 20:59:00+00:00",
+            ],
+            "close": [20.0, 21.0, 22.0, 40.0, 39.0, 38.0, 30.0, 30.5, 31.0],
+        },
+    ).to_csv(exec_path, index=False)
+
+    return {
+        "constituents_path": constituents_path,
+        "universe_path": universe_path,
+        "ohlcv_dir": ohlcv_dir,
+        "macro_path": macro_path,
+        "snapshot_path": snapshot_path,
+        "exec_path": exec_path,
+    }
+
+
+def test_eod_env_step_returns_gymnasium_tuple_and_updates_nav(tmp_path: Path) -> None:
+    paths = _build_tiny_dataset(tmp_path)
+    env = StockEnv(
+        execution_mode="EOD",
+        lookback=2,
+        initial_cash=1_000.0,
+        ohlcv_dir=paths["ohlcv_dir"],
+        macro_path=paths["macro_path"],
+        constituents_path=paths["constituents_path"],
+        universe_path=paths["universe_path"],
+        intraday_snapshot_path=paths["snapshot_path"],
+        intraday_exec_path=paths["exec_path"],
+        topk=2,
+        band_weight=0.0,
+        band_notional=0.0,
+        min_trade_notional=0.0,
+        fee_schedule=FeeSchedule(slippage_bps=100.0, taf_per_share=0.0, taf_min=0.0, taf_max=0.0),
+    )
+
+    obs, info = env.reset()
+    assert obs["x_adj"].shape == (3, 2, 5)
+    assert obs["tradeable_mask"].shape == (3,)
+    assert obs["macro"].shape == (2,)
+    assert info["execution_mode"] == "EOD"
+
+    action = np.array([1.0, -1.0, -1.0, -1.0], dtype=np.float32)
+    next_obs, reward, terminated, truncated, step_info = env.step(action)
+
+    assert isinstance(reward, float)
+    assert np.isfinite(reward)
+    assert not terminated
+    assert not truncated
+    assert next_obs["w_prev"].shape == (4,)
+    assert np.allclose(next_obs["w_prev"], step_info["w_hard"], atol=1e-6)
+    assert step_info["nav"] < step_info["nav_before_trade"]
+
+
+def test_intraday_mode_uses_exec_sequence_fill_prices_and_masking(tmp_path: Path) -> None:
+    paths = _build_tiny_dataset(tmp_path)
+    env = StockEnv(
+        execution_mode="INTRADAY",
+        lookback=1,
+        initial_cash=1_000.0,
+        ohlcv_dir=paths["ohlcv_dir"],
+        macro_path=paths["macro_path"],
+        constituents_path=paths["constituents_path"],
+        universe_path=paths["universe_path"],
+        intraday_snapshot_path=paths["snapshot_path"],
+        intraday_exec_path=paths["exec_path"],
+        topk=None,
+        min_weight=0.0,
+        band_weight=0.0,
+        band_notional=0.0,
+        min_trade_notional=0.0,
+        fee_schedule=FeeSchedule(
+            commission_bps=0.0,
+            slippage_bps=0.0,
+            sec_fee_rate=0.0,
+            sec_fee_min=0.0,
+            taf_per_share=0.0,
+            taf_min=0.0,
+            taf_max=0.0,
+        ),
+    )
+
+    env.reset()
+    action = np.array([1.0, 1.0, 1.0, -1.0], dtype=np.float32)
+    _, _, _, _, step_info = env.step(action)
+
+    aaa_idx = env.tickers.index("AAA")
+    ccc_idx = env.tickers.index("CCC")
+
+    assert step_info["fill_prices"][aaa_idx] == pytest.approx(20.0)
+    assert step_info["w_target"][ccc_idx] == pytest.approx(0.0)
+    assert not bool(step_info["tradeable_mask"][ccc_idx])

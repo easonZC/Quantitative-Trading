@@ -63,7 +63,11 @@ def build_pit_masks(
 
 
 def _load_constituents(constituents_path: str | Path) -> pd.DataFrame:
-    constituents_df = pd.read_parquet(constituents_path)
+    path = Path(constituents_path)
+    if path.suffix.lower() == ".parquet":
+        constituents_df = pd.read_parquet(path)
+    else:
+        constituents_df = pd.read_csv(path)
     required_columns = {"date", "ticker"}
     missing = required_columns - set(constituents_df.columns)
     if missing:

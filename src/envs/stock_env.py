@@ -1,0 +1,708 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from .masks import build_pit_masks
+from .ts_normalizer import RollingTSNormalizer
+
+try:
+    import gymnasium as gym
+    from gymnasium import spaces
+except ImportError:  # pragma: no cover
+    gym = None
+    spaces = None
+
+try:
+    import torch
+    from entmax import entmax15
+except ImportError:  # pragma: no cover
+    entmax15 = None
+    torch = None
+
+
+_OHLCV_COLUMNS = ("open", "high", "low", "close", "volume")
+
+
+if gym is None:  # pragma: no cover
+    _EnvBase = object
+else:
+    _EnvBase = gym.Env
+
+
+@dataclass(frozen=True)
+class FeeSchedule:
+    commission_bps: float = 0.0
+    slippage_bps: float = 5.0
+    sec_fee_rate: float = 0.0
+    sec_fee_min: float = 0.0
+    taf_per_share: float = 0.000195
+    taf_min: float = 0.01
+    taf_max: float = 9.79
+
+
+class StockEnv(_EnvBase):
+    """Core Scheme-A trading environment with EOD/INTRADAY execution modes."""
+
+    metadata = {"render_modes": []}
+
+    def __init__(
+        self,
+        execution_mode: str = "EOD",
+        lookback: int = 60,
+        initial_cash: float = 4_000.0,
+        ohlcv_dir: str | Path = "data/base/ohlcv/adj",
+        intraday_snapshot_path: str | Path = "data/intraday/adj/snapshot_1545_adj.parquet",
+        intraday_exec_path: str | Path = "data/intraday/adj/exec_sequence_adj_v2.parquet",
+        macro_path: str | Path = "data/features/macro/merged_macro_features.parquet",
+        constituents_path: str | Path = "data/base/sp100_constituents_history.parquet",
+        universe_path: str | Path = "data/base/sp100_superset_cleaned.csv",
+        universe_col: str = "symbol",
+        normalizer: RollingTSNormalizer | None = None,
+        fee_schedule: FeeSchedule | None = None,
+        logit_scale: float = 5.0,
+        topk: int | None = 15,
+        min_weight: float = 0.01,
+        band_weight: float = 0.01,
+        band_notional: float = 50.0,
+        min_trade_notional: float = 25.0,
+    ) -> None:
+        if spaces is None:
+            raise ImportError("gymnasium is required to instantiate StockEnv")
+        if lookback < 1:
+            raise ValueError("lookback must be >= 1")
+        if initial_cash <= 0:
+            raise ValueError("initial_cash must be > 0")
+
+        self.execution_mode = _canonical_execution_mode(execution_mode)
+        self.lookback = int(lookback)
+        self.initial_cash = float(initial_cash)
+
+        self._ohlcv_dir = Path(ohlcv_dir)
+        self._intraday_snapshot_path = Path(intraday_snapshot_path)
+        self._intraday_exec_path = Path(intraday_exec_path)
+        self._macro_path = Path(macro_path)
+        self._constituents_path = Path(constituents_path)
+        self._universe_path = Path(universe_path)
+        self._universe_col = universe_col
+
+        self._normalizer = normalizer or RollingTSNormalizer(
+            window=self.lookback,
+            min_periods=self.lookback,
+        )
+        self._fee_schedule = fee_schedule or FeeSchedule()
+
+        self.logit_scale = float(logit_scale)
+        self.topk = None if topk is None else int(topk)
+        self.min_weight = float(min_weight)
+        self.band_weight = float(band_weight)
+        self.band_notional = float(band_notional)
+        self.min_trade_notional = float(min_trade_notional)
+
+        self._calendar, self._tickers, self._feature_cube, self._macro, self._prices, self._tradeable = (
+            self._prepare_data()
+        )
+
+        self.num_steps = len(self._calendar)
+        self.num_assets = len(self._tickers)
+        self.num_features = self._feature_cube.shape[-1]
+        self.num_macro = self._macro.shape[-1]
+
+        if self.topk is not None:
+            self.topk = max(1, min(self.topk, self.num_assets))
+
+        self.action_space = spaces.Box(
+            low=-1.0,
+            high=1.0,
+            shape=(self.num_assets + 1,),
+            dtype=np.float32,
+        )
+        self.observation_space = spaces.Dict(
+            {
+                "x_adj": spaces.Box(
+                    low=-np.inf,
+                    high=np.inf,
+                    shape=(self.num_assets, self.lookback, self.num_features),
+                    dtype=np.float32,
+                ),
+                "tradeable_mask": spaces.Box(
+                    low=0.0,
+                    high=1.0,
+                    shape=(self.num_assets,),
+                    dtype=np.float32,
+                ),
+                "macro": spaces.Box(
+                    low=-np.inf,
+                    high=np.inf,
+                    shape=(self.num_macro,),
+                    dtype=np.float32,
+                ),
+                "w_prev": spaces.Box(
+                    low=0.0,
+                    high=1.0,
+                    shape=(self.num_assets + 1,),
+                    dtype=np.float32,
+                ),
+                "delta_exec": spaces.Box(
+                    low=-1.0,
+                    high=1.0,
+                    shape=(self.num_assets + 1,),
+                    dtype=np.float32,
+                ),
+            },
+        )
+
+        self._t = 0
+        self._cash = self.initial_cash
+        self._shares = np.zeros(self.num_assets, dtype=np.float64)
+        self._w_prev = np.zeros(self.num_assets + 1, dtype=np.float64)
+        self._w_prev[-1] = 1.0
+        self._delta_exec = np.zeros(self.num_assets + 1, dtype=np.float64)
+        self._last_nav = self.initial_cash
+
+    @property
+    def calendar(self) -> pd.DatetimeIndex:
+        return self._calendar
+
+    @property
+    def tickers(self) -> list[str]:
+        return list(self._tickers)
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        if gym is not None:
+            super().reset(seed=seed)
+
+        start_index = 0
+        if options and "start_index" in options:
+            start_index = int(options["start_index"])
+        start_index = max(0, min(start_index, self.num_steps - 1))
+
+        self._t = start_index
+        self._cash = self.initial_cash
+        self._shares = np.zeros(self.num_assets, dtype=np.float64)
+        self._w_prev = np.zeros(self.num_assets + 1, dtype=np.float64)
+        self._w_prev[-1] = 1.0
+        self._delta_exec = np.zeros(self.num_assets + 1, dtype=np.float64)
+        self._last_nav = self.initial_cash
+
+        observation = self._build_observation(self._t)
+        info = {
+            "date": self._calendar[self._t],
+            "nav": self._last_nav,
+            "execution_mode": self.execution_mode,
+        }
+        return observation, info
+
+    def step(
+        self,
+        action_t: np.ndarray,
+    ) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, Any]]:
+        if self._t >= self.num_steps:
+            raise RuntimeError("Episode already finished; call reset() before step().")
+
+        action = np.asarray(action_t, dtype=np.float32)
+        if action.shape != (self.num_assets + 1,):
+            raise ValueError(
+                f"action shape must be {(self.num_assets + 1,)}, got {action.shape}",
+            )
+
+        date_t = self._calendar[self._t]
+        prices_t = self._prices[self._t]
+        mask_t = self._tradeable[self._t]
+
+        nav_before_trade = self._calculate_nav(prices_t)
+        w_current = self._compute_portfolio_weights(prices_t, nav_before_trade)
+
+        w_target = self._action_to_target_weights(action=action, tradeable_mask=mask_t)
+        w_target = self._apply_rebalance_band(
+            w_target=w_target,
+            w_current=w_current,
+            tradeable_mask=mask_t,
+            nav=nav_before_trade,
+        )
+
+        nav_after_trade, turnover_dollar, fees_dollar = self._rebalance_to_target(
+            w_target=w_target,
+            prices=prices_t,
+            nav_reference=nav_before_trade,
+        )
+
+        nav_after_trade = max(nav_after_trade, 1e-12)
+        reward = float(np.log(nav_after_trade / max(self._last_nav, 1e-12)))
+
+        w_hard = self._compute_portfolio_weights(prices_t, nav_after_trade)
+        delta_exec = w_hard - w_target
+        self._w_prev = w_hard
+        self._delta_exec = delta_exec
+        self._last_nav = nav_after_trade
+
+        self._t += 1
+        terminated = self._t >= self.num_steps
+        truncated = False
+        obs_index = min(self._t, self.num_steps - 1)
+
+        info = {
+            "date": date_t,
+            "execution_mode": self.execution_mode,
+            "nav": nav_after_trade,
+            "nav_before_trade": nav_before_trade,
+            "turnover_dollar": float(turnover_dollar),
+            "turnover_ratio": float(turnover_dollar / max(nav_before_trade, 1e-12)),
+            "fees_dollar": float(fees_dollar),
+            "w_target": w_target.astype(np.float32),
+            "w_hard": w_hard.astype(np.float32),
+            "tradeable_mask": mask_t.astype(np.bool_),
+            "fill_prices": prices_t.astype(np.float32),
+            "shares": self._shares.astype(np.float32),
+        }
+
+        return self._build_observation(obs_index), reward, terminated, truncated, info
+
+    def _prepare_data(
+        self,
+    ) -> tuple[pd.DatetimeIndex, list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        mask_bundle = build_pit_masks(
+            constituents_path=self._constituents_path,
+            ohlcv_dir=self._ohlcv_dir,
+            lookback=self.lookback,
+            universe_path=self._universe_path,
+            universe_col=self._universe_col,
+        )
+
+        calendar = mask_bundle.calendar
+        tickers = mask_bundle.tickers
+
+        if self.execution_mode == "EOD":
+            raw_stock, price_df = self._load_eod_panel(calendar=calendar, tickers=tickers)
+        else:
+            raw_stock, price_df = self._load_intraday_panel(calendar=calendar, tickers=tickers)
+
+        normalized_stock = self._normalizer.normalize_ohlcv(raw_stock, asset_level="ticker")
+        feature_cube = normalized_stock.to_numpy(dtype=np.float32).reshape(
+            len(calendar),
+            len(tickers),
+            len(_OHLCV_COLUMNS),
+        )
+
+        macro = self._load_macro(calendar)
+        normalized_macro = self._normalizer.normalize_macro(macro)
+        macro_values = normalized_macro.to_numpy(dtype=np.float32)
+
+        tradeable_df = mask_bundle.tradeable_mask.reindex(index=calendar, columns=tickers, fill_value=False)
+        valid_price_mask = price_df.notna() & np.isfinite(price_df) & (price_df > 0.0)
+        tradeable_df = tradeable_df & valid_price_mask
+
+        prices = (
+            price_df.replace([np.inf, -np.inf], np.nan)
+            .ffill()
+            .fillna(0.0)
+            .to_numpy(dtype=np.float64)
+        )
+        tradeable = tradeable_df.to_numpy(dtype=bool)
+
+        return calendar, tickers, feature_cube, macro_values, prices, tradeable
+
+    def _load_eod_panel(
+        self,
+        calendar: pd.DatetimeIndex,
+        tickers: list[str],
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        full_index = pd.MultiIndex.from_product([calendar, tickers], names=["date", "ticker"])
+        panel = pd.DataFrame(index=full_index, columns=list(_OHLCV_COLUMNS), dtype=np.float64)
+        close_df = pd.DataFrame(np.nan, index=calendar, columns=tickers, dtype=np.float64)
+
+        for ticker in tickers:
+            csv_path = self._ohlcv_dir / f"{ticker}.csv"
+            if not csv_path.exists():
+                continue
+
+            raw_df = _read_table(csv_path)
+            if "date" not in raw_df.columns:
+                continue
+
+            rename_map = _resolve_ohlcv_columns(raw_df.columns)
+            if rename_map is None:
+                continue
+
+            local = raw_df.loc[:, ["date", *rename_map.keys()]].copy()
+            local["date"] = _normalize_dates(local["date"])
+            local = local.dropna(subset=["date"]).drop_duplicates(subset=["date"], keep="last")
+            local = local.set_index("date").sort_index()
+            local = local.rename(columns=rename_map)
+            local = local.apply(pd.to_numeric, errors="coerce")
+            local = local.reindex(calendar)
+
+            panel.loc[pd.IndexSlice[:, ticker], :] = local[list(_OHLCV_COLUMNS)].to_numpy()
+            close_df.loc[:, ticker] = local["close"]
+
+        panel = panel.fillna(0.0)
+        return panel, close_df
+
+    def _load_intraday_panel(
+        self,
+        calendar: pd.DatetimeIndex,
+        tickers: list[str],
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        snapshot = _read_table(self._intraday_snapshot_path)
+        required_snapshot_cols = {
+            "date",
+            "symbol",
+            "open_sofar",
+            "high_sofar",
+            "low_sofar",
+            "close_1545",
+            "volume_sofar",
+        }
+        missing_snapshot = required_snapshot_cols - set(snapshot.columns)
+        if missing_snapshot:
+            raise ValueError(
+                f"Missing intraday snapshot columns: {sorted(missing_snapshot)}",
+            )
+
+        snapshot = snapshot.copy()
+        snapshot["date"] = _normalize_dates(snapshot["date"])
+        snapshot["symbol"] = snapshot["symbol"].astype(str).str.strip()
+        snapshot = snapshot[snapshot["symbol"].isin(tickers)]
+        snapshot = snapshot.dropna(subset=["date", "symbol"])
+        snapshot = snapshot.sort_values(["date", "symbol"]).drop_duplicates(
+            subset=["date", "symbol"],
+            keep="last",
+        )
+
+        feature_map = {
+            "open_sofar": "open",
+            "high_sofar": "high",
+            "low_sofar": "low",
+            "close_1545": "close",
+            "volume_sofar": "volume",
+        }
+        panel = (
+            snapshot.set_index(["date", "symbol"])[list(feature_map.keys())]
+            .rename(columns=feature_map)
+            .reindex(pd.MultiIndex.from_product([calendar, tickers], names=["date", "ticker"]))
+            .fillna(0.0)
+        )
+
+        exec_df = _read_table(self._intraday_exec_path)
+        required_exec_cols = {"date", "symbol", "close"}
+        missing_exec = required_exec_cols - set(exec_df.columns)
+        if missing_exec:
+            raise ValueError(f"Missing intraday exec columns: {sorted(missing_exec)}")
+
+        exec_df = exec_df.copy()
+        exec_df["date"] = _normalize_dates(exec_df["date"])
+        exec_df["symbol"] = exec_df["symbol"].astype(str).str.strip()
+        exec_df = exec_df[exec_df["symbol"].isin(tickers)]
+        exec_df = exec_df.dropna(subset=["date", "symbol"])
+
+        sort_columns = ["date", "symbol"]
+        if "timestamp" in exec_df.columns:
+            exec_df["timestamp"] = pd.to_datetime(exec_df["timestamp"], utc=True, errors="coerce")
+            sort_columns.append("timestamp")
+
+        exec_df = exec_df.sort_values(sort_columns)
+        last_exec = exec_df.groupby(["date", "symbol"], as_index=False).tail(1)
+        close_df = (
+            last_exec.pivot(index="date", columns="symbol", values="close")
+            .reindex(index=calendar, columns=tickers)
+            .apply(pd.to_numeric, errors="coerce")
+        )
+
+        return panel, close_df
+
+    def _load_macro(self, calendar: pd.DatetimeIndex) -> pd.DataFrame:
+        macro = _read_table(self._macro_path)
+        if "date" not in macro.columns:
+            raise ValueError(f"Macro file is missing 'date' column: {self._macro_path}")
+
+        macro = macro.copy()
+        macro["date"] = _normalize_dates(macro["date"])
+        macro = macro.dropna(subset=["date"]).drop_duplicates(subset=["date"], keep="last")
+        macro = macro.set_index("date").sort_index()
+
+        numeric_columns = [
+            column
+            for column in macro.columns
+            if pd.api.types.is_numeric_dtype(macro[column])
+        ]
+        if not numeric_columns:
+            macro = pd.DataFrame({"macro_dummy": 0.0}, index=macro.index)
+            numeric_columns = ["macro_dummy"]
+
+        macro = macro.loc[:, numeric_columns].apply(pd.to_numeric, errors="coerce")
+        macro = macro.reindex(calendar).ffill().fillna(0.0)
+        return macro
+
+    def _build_observation(self, index: int) -> dict[str, np.ndarray]:
+        x_adj = self._slice_lookback(index)
+        obs = {
+            "x_adj": x_adj.astype(np.float32),
+            "tradeable_mask": self._tradeable[index].astype(np.float32),
+            "macro": self._macro[index].astype(np.float32),
+            "w_prev": self._w_prev.astype(np.float32),
+            "delta_exec": self._delta_exec.astype(np.float32),
+        }
+        return obs
+
+    def _slice_lookback(self, index: int) -> np.ndarray:
+        start = max(0, index - self.lookback + 1)
+        history = self._feature_cube[start : index + 1]  # [T_window, N, F]
+        if history.shape[0] < self.lookback:
+            pad = np.zeros(
+                (self.lookback - history.shape[0], self.num_assets, self.num_features),
+                dtype=np.float32,
+            )
+            history = np.concatenate([pad, history], axis=0)
+        return np.transpose(history, (1, 0, 2))
+
+    def _action_to_target_weights(
+        self,
+        action: np.ndarray,
+        tradeable_mask: np.ndarray,
+    ) -> np.ndarray:
+        clipped = np.clip(action.astype(np.float64), -1.0, 1.0)
+        stock_logits = clipped[:-1] * self.logit_scale
+        stock_logits = np.where(tradeable_mask, stock_logits, -1e9)
+        logits = np.concatenate([stock_logits, clipped[-1:]])
+
+        w_soft = _sparse_simplex(logits)
+        stock_soft = np.where(tradeable_mask, w_soft[:-1], 0.0)
+
+        if self.topk is not None and self.topk < self.num_assets:
+            valid_indices = np.flatnonzero(tradeable_mask)
+            if valid_indices.size > self.topk:
+                scores = stock_soft[valid_indices]
+                local_idx = np.argpartition(scores, -self.topk)[-self.topk:]
+                keep = valid_indices[local_idx]
+                topk_stock = np.zeros_like(stock_soft)
+                topk_stock[keep] = stock_soft[keep]
+                stock_soft = topk_stock
+
+        if self.min_weight > 0.0:
+            stock_soft[stock_soft < self.min_weight] = 0.0
+
+        stock_mass = stock_soft.sum()
+        cash_weight = float(w_soft[-1])
+
+        if stock_mass <= 0.0:
+            out = np.zeros(self.num_assets + 1, dtype=np.float64)
+            out[-1] = 1.0
+            return out
+
+        stock_target = stock_soft / stock_mass * max(0.0, 1.0 - cash_weight)
+        out = np.concatenate([stock_target, [cash_weight]])
+        out = np.clip(out, 0.0, 1.0)
+        out /= max(out.sum(), 1e-12)
+        return out
+
+    def _apply_rebalance_band(
+        self,
+        w_target: np.ndarray,
+        w_current: np.ndarray,
+        tradeable_mask: np.ndarray,
+        nav: float,
+    ) -> np.ndarray:
+        band = max(self.band_weight, self.band_notional / max(nav, 1e-12))
+
+        stock_target = w_target[:-1].copy()
+        stock_current = w_current[:-1]
+
+        abs_delta = np.abs(stock_target - stock_current)
+        small_change = abs_delta < band
+        tiny_notional = abs_delta * nav < self.min_trade_notional
+        keep_current = (small_change | tiny_notional) & tradeable_mask
+
+        stock_target[keep_current] = stock_current[keep_current]
+        stock_target[~tradeable_mask] = 0.0
+
+        if self.min_weight > 0.0:
+            stock_target[stock_target < self.min_weight] = 0.0
+
+        stock_target = np.clip(stock_target, 0.0, 1.0)
+        stock_sum = stock_target.sum()
+
+        out = np.zeros(self.num_assets + 1, dtype=np.float64)
+        if stock_sum <= 0.0:
+            out[-1] = 1.0
+            return out
+
+        out[:-1] = stock_target / stock_sum * min(1.0, stock_sum)
+        out[-1] = max(0.0, 1.0 - out[:-1].sum())
+        out /= max(out.sum(), 1e-12)
+        return out
+
+    def _rebalance_to_target(
+        self,
+        w_target: np.ndarray,
+        prices: np.ndarray,
+        nav_reference: float,
+    ) -> tuple[float, float, float]:
+        safe_prices = np.where(prices > 0.0, prices, 0.0)
+        current_values = self._shares * safe_prices
+        target_values = w_target[:-1] * nav_reference
+        delta_values = target_values - current_values
+
+        sell_values = np.clip(-delta_values, 0.0, None)
+        buy_values = np.clip(delta_values, 0.0, None)
+
+        sell_shares = np.divide(
+            sell_values,
+            safe_prices,
+            out=np.zeros_like(sell_values),
+            where=safe_prices > 0.0,
+        )
+        buy_shares = np.divide(
+            buy_values,
+            safe_prices,
+            out=np.zeros_like(buy_values),
+            where=safe_prices > 0.0,
+        )
+
+        total_turnover = 0.0
+        total_fees = 0.0
+
+        for idx in np.flatnonzero(sell_shares > 0.0):
+            shares = min(sell_shares[idx], self._shares[idx])
+            if shares <= 0.0:
+                continue
+            notional = float(shares * safe_prices[idx])
+            if notional < self.min_trade_notional:
+                continue
+
+            fee = self._estimate_trade_fee(notional=notional, shares=shares, side="sell")
+            self._shares[idx] -= shares
+            self._cash += notional - fee
+            total_turnover += notional
+            total_fees += fee
+
+        desired_buy_notional = float((buy_shares * safe_prices).sum())
+        desired_buy_fees = 0.0
+        for idx in np.flatnonzero(buy_shares > 0.0):
+            notional = float(buy_shares[idx] * safe_prices[idx])
+            if notional < self.min_trade_notional:
+                continue
+            desired_buy_fees += self._estimate_trade_fee(notional=notional, shares=buy_shares[idx], side="buy")
+
+        buy_scale = 1.0
+        total_required = desired_buy_notional + desired_buy_fees
+        if total_required > self._cash > 0.0:
+            buy_scale = self._cash / total_required
+
+        for idx in np.flatnonzero(buy_shares > 0.0):
+            shares = buy_shares[idx] * buy_scale
+            notional = float(shares * safe_prices[idx])
+            if notional < self.min_trade_notional:
+                continue
+
+            fee = self._estimate_trade_fee(notional=notional, shares=shares, side="buy")
+            total_cost = notional + fee
+            if total_cost > self._cash:
+                continue
+
+            self._shares[idx] += shares
+            self._cash -= total_cost
+            total_turnover += notional
+            total_fees += fee
+
+        nav_after = self._calculate_nav(safe_prices)
+        return nav_after, total_turnover, total_fees
+
+    def _estimate_trade_fee(self, notional: float, shares: float, side: str) -> float:
+        schedule = self._fee_schedule
+        commission = notional * schedule.commission_bps / 10_000.0
+        slippage = notional * schedule.slippage_bps / 10_000.0
+
+        sec = 0.0
+        taf = 0.0
+        if side == "sell":
+            sec = max(schedule.sec_fee_min, notional * schedule.sec_fee_rate) if schedule.sec_fee_rate > 0 else 0.0
+            taf = min(schedule.taf_max, max(schedule.taf_min, shares * schedule.taf_per_share))
+
+        return float(commission + slippage + sec + taf)
+
+    def _calculate_nav(self, prices: np.ndarray) -> float:
+        stock_value = float(np.dot(self._shares, prices))
+        return float(self._cash + stock_value)
+
+    def _compute_portfolio_weights(self, prices: np.ndarray, nav: float) -> np.ndarray:
+        out = np.zeros(self.num_assets + 1, dtype=np.float64)
+        if nav <= 0.0:
+            out[-1] = 1.0
+            return out
+
+        stock_values = np.clip(self._shares * prices, 0.0, None)
+        out[:-1] = stock_values / nav
+        out[-1] = max(0.0, self._cash / nav)
+        out /= max(out.sum(), 1e-12)
+        return out
+
+
+def _canonical_execution_mode(mode: str) -> str:
+    normalized = mode.strip().upper()
+    if normalized in {"EOD", "EOD_MOC"}:
+        return "EOD"
+    if normalized in {"INTRADAY", "INTRADAY_1545_MOC", "PSEUDO_MOC_FRACTIONAL"}:
+        return "INTRADAY"
+    raise ValueError(f"Unsupported execution_mode: {mode}")
+
+
+def _resolve_ohlcv_columns(columns: pd.Index) -> dict[str, str] | None:
+    candidates = [
+        {
+            "adjOpen": "open",
+            "adjHigh": "high",
+            "adjLow": "low",
+            "adjClose": "close",
+            "adjVolume": "volume",
+        },
+        {
+            "open": "open",
+            "high": "high",
+            "low": "low",
+            "close": "close",
+            "volume": "volume",
+        },
+    ]
+
+    for mapping in candidates:
+        if set(mapping.keys()).issubset(columns):
+            return mapping
+    return None
+
+
+def _normalize_dates(series: pd.Series) -> pd.Series:
+    return pd.to_datetime(series, utc=True, errors="coerce").dt.tz_localize(None).dt.normalize()
+
+
+def _read_table(path: str | Path) -> pd.DataFrame:
+    table_path = Path(path)
+    if table_path.suffix.lower() == ".parquet":
+        return pd.read_parquet(table_path)
+    return pd.read_csv(table_path)
+
+
+def _sparse_simplex(logits: np.ndarray) -> np.ndarray:
+    finite_logits = np.where(np.isfinite(logits), logits, -1e9)
+    if entmax15 is not None and torch is not None:
+        with torch.no_grad():
+            tensor = torch.as_tensor(finite_logits, dtype=torch.float32)
+            weights = entmax15(tensor, dim=-1).cpu().numpy()
+        return weights.astype(np.float64)
+
+    shifted = finite_logits - np.max(finite_logits)
+    exp = np.exp(shifted)
+    total = exp.sum()
+    if total <= 0:
+        out = np.zeros_like(finite_logits, dtype=np.float64)
+        out[-1] = 1.0
+        return out
+    return (exp / total).astype(np.float64)

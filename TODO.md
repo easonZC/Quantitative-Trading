@@ -10,7 +10,7 @@
 ## Phase 1: 环境底座搭建 (Env & Normalization)
 - [x] **1.1 PIT 成分解析与掩码生成**：读取 `data/base/sp100_constituents_history.parquet` 构建 `availability_mask`，并配合历史行情生成实时的 `data_valid_mask` 与 `min_history_mask`。
 - [x] **1.2 特征转换器 (TS Normalizer)**：在 `src/envs/` 下实现 rolling TS-only 标准化算子，对 OHLCV 和宏观特征分别执行。配套测试验证无未来函数泄漏。
-- [ ] **1.3 核心 Gymnasium Env 组装**：继承 `gymnasium.Env`。根据传入的 `execution_mode` (EOD/INTRADAY) 组织 `obs` 数据，实现账本逻辑 `NAV_t` (考虑碎股与实盘手续费)，输出标准交互元组。
+- [x] **1.3 核心 Gymnasium Env 组装**：继承 `gymnasium.Env`。根据传入的 `execution_mode` (EOD/INTRADAY) 组织 `obs` 数据，实现账本逻辑 `NAV_t` (考虑碎股与实盘手续费)，输出标准交互元组。
 
 ## Phase 2: 模型库与首轮贯通 (MVP & Baseline 3x3x2)
 - [ ] **2.1 基础模型类编写**：在 `src/models/` 编写 `BaseTemporalEncoder`, `BaseCrossAssetMixer`, `BasePolicyHead`。记得 `N+1` Cash token 的拼接。

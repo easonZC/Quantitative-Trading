@@ -15,8 +15,8 @@ def test_build_pit_masks_generates_three_layer_masks(tmp_path: Path) -> None:
             "ticker": ["AAA", "AAA", "AAA", "AAA", "AAA", "BBB", "BBB", "BBB"],
         },
     )
-    constituents_path = tmp_path / "sp100_constituents_history.parquet"
-    constituents.to_parquet(constituents_path, index=False)
+    constituents_path = tmp_path / "sp100_constituents_history.csv"
+    constituents.to_csv(constituents_path, index=False)
 
     universe = pd.DataFrame({"symbol": ["AAA", "BBB", "CCC"]})
     universe_path = tmp_path / "sp100_superset_cleaned.csv"
