@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -41,6 +43,21 @@ class MatrixTrialResult:
     cash_scale: float
     val_sharpe: float
     total_return: float
+    checkpoint_path: Path
+
+
+@dataclass
+class AutoIterationTrialResult:
+    variant: MatrixVariant
+    algorithm: str
+    seed: int
+    structural_id: int
+    logit_scale: float
+    cash_scale: float
+    topk: int | None
+    val_sharpe: float
+    total_return: float
+    model_overrides: dict[str, Any]
     checkpoint_path: Path
 
 
@@ -818,28 +835,61 @@ def _build_cross_asset_mixer(
     d_model: int,
     model_cfg: dict[str, Any],
 ) -> Any:
+    import torch
+    from torch import nn
+
     from src.models.mixers import (
         CrossAssetAttentionMixer,
         DeepSetsMixer,
         IdentityCrossAssetMixer,
     )
 
+    class _StackedMixer(nn.Module):
+        def __init__(self, layers: list[Any]) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList(layers)
+
+        def forward(self, h_in: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            h = h_in
+            for layer in self.layers:
+                h = layer(h, mask)
+            return h
+
     if mixer_name == "None":
         return IdentityCrossAssetMixer()
     if mixer_name == "Attn":
         mixer_cfg = dict(model_cfg.get("mixer_attn", {}))
-        return CrossAssetAttentionMixer(
-            d_model=d_model,
-            n_heads=int(mixer_cfg.get("n_heads", 4)),
-            dropout=float(mixer_cfg.get("dropout", 0.0)),
-        )
+        num_layers = int(mixer_cfg.get("num_layers", 1))
+        if num_layers < 1:
+            raise ValueError("mixer_attn.num_layers must be >= 1")
+        layers = [
+            CrossAssetAttentionMixer(
+                d_model=d_model,
+                n_heads=int(mixer_cfg.get("n_heads", 4)),
+                dropout=float(mixer_cfg.get("dropout", 0.0)),
+            )
+            for _ in range(num_layers)
+        ]
+        if num_layers == 1:
+            return layers[0]
+        return _StackedMixer(layers)
     if mixer_name == "DeepSets":
         mixer_cfg = dict(model_cfg.get("mixer_deepsets", {}))
-        return DeepSetsMixer(
-            d_model=d_model,
-            hidden_dim=int(mixer_cfg.get("hidden_dim", d_model)),
-            dropout=float(mixer_cfg.get("dropout", 0.0)),
-        )
+        num_layers = int(mixer_cfg.get("num_layers", 1))
+        if num_layers < 1:
+            raise ValueError("mixer_deepsets.num_layers must be >= 1")
+        layers = [
+            DeepSetsMixer(
+                d_model=d_model,
+                hidden_dim=int(mixer_cfg.get("hidden_dim", d_model)),
+                dropout=float(mixer_cfg.get("dropout", 0.0)),
+                pool=str(mixer_cfg.get("pool", "mean")),
+            )
+            for _ in range(num_layers)
+        ]
+        if num_layers == 1:
+            return layers[0]
+        return _StackedMixer(layers)
     raise ValueError(f"Unsupported cross-asset mixer: {mixer_name}")
 
 
@@ -1370,6 +1420,1109 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
     )
 
 
+def _resolve_baseline_report_path(auto_cfg: dict[str, Any]) -> Path:
+    report_cfg = auto_cfg.get("baseline_report_path")
+    if report_cfg:
+        report_path = Path(str(report_cfg))
+    else:
+        report_path = Path("baseline_models/baseline_report.json")
+    if not report_path.is_absolute():
+        report_path = PROJECT_ROOT / report_path
+    if report_path.is_dir():
+        report_path = report_path / "baseline_report.json"
+    if not report_path.exists():
+        raise FileNotFoundError(f"Baseline report does not exist: {report_path}")
+    return report_path
+
+
+def _normalize_algorithm_name(name: str) -> str:
+    normalized = str(name).strip().lower().replace("-", "_")
+    aliases = {
+        "diffusionql": "diffusion_ql_proxy",
+        "diffusion_ql": "diffusion_ql_proxy",
+        "idql": "diffusion_ql_proxy",
+        "edp": "diffusion_ql_proxy",
+    }
+    return aliases.get(normalized, normalized)
+
+
+def _infer_temporal_output_dim(
+    temporal: str,
+    *,
+    temporal_cfg: dict[str, Any],
+    model_cfg: dict[str, Any],
+) -> int:
+    if temporal == "TCN":
+        if "channel_width" in temporal_cfg:
+            return int(temporal_cfg["channel_width"])
+        tcn_cfg = dict(model_cfg.get("tcn", {}))
+        channels = list(tcn_cfg.get("channels", [32]))
+        return int(channels[-1])
+    if temporal == "Mamba":
+        if "d_model" in temporal_cfg:
+            return int(temporal_cfg["d_model"])
+        return int(dict(model_cfg.get("mamba", {})).get("d_model", 64))
+    if temporal == "PatchTST":
+        if "d_model" in temporal_cfg:
+            return int(temporal_cfg["d_model"])
+        return int(dict(model_cfg.get("patchtst", {})).get("d_model", 64))
+    raise ValueError(f"Unsupported temporal encoder: {temporal}")
+
+
+def _build_temporal_trial_space(
+    temporal: str,
+    *,
+    search_cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if temporal == "TCN":
+        tcn_cfg = dict(search_cfg.get("tcn", {}))
+        kernel_sizes = [int(v) for v in tcn_cfg.get("kernel_size", [2, 3, 5])]
+        num_layers = [int(v) for v in tcn_cfg.get("num_layers", [4, 5, 6, 7, 8])]
+        channels = [int(v) for v in tcn_cfg.get("channels", [32, 64, 128])]
+        dropouts = [float(v) for v in tcn_cfg.get("dropout", [0.05, 0.15, 0.25])]
+        return [
+            {
+                "kernel_size": kernel_size,
+                "num_layers": depth,
+                "channel_width": channel,
+                "dropout": dropout,
+            }
+            for kernel_size, depth, channel, dropout in itertools.product(
+                kernel_sizes,
+                num_layers,
+                channels,
+                dropouts,
+            )
+        ]
+    if temporal == "Mamba":
+        mamba_cfg = dict(search_cfg.get("mamba", {}))
+        d_models = [int(v) for v in mamba_cfg.get("d_model", [64, 128, 256])]
+        d_convs = [int(v) for v in mamba_cfg.get("d_conv", [2, 4])]
+        n_layers = [int(v) for v in mamba_cfg.get("n_layers", [2, 4, 6, 8])]
+        dropouts = [float(v) for v in mamba_cfg.get("dropout", [0.05, 0.15, 0.25])]
+        return [
+            {
+                "d_model": d_model,
+                "d_conv": d_conv,
+                "n_layers": depth,
+                "dropout": dropout,
+            }
+            for d_model, d_conv, depth, dropout in itertools.product(
+                d_models,
+                d_convs,
+                n_layers,
+                dropouts,
+            )
+        ]
+    if temporal == "PatchTST":
+        patch_cfg = dict(search_cfg.get("patchtst", {}))
+        patch_lens = [int(v) for v in patch_cfg.get("patch_len", [8, 16, 32])]
+        stride_ratios = [float(v) for v in patch_cfg.get("stride_ratio", [0.25, 0.5, 1.0])]
+        d_models = [int(v) for v in patch_cfg.get("d_model", [64, 128, 256])]
+        num_layers = [int(v) for v in patch_cfg.get("num_layers", [2, 3, 4])]
+        dropouts = [float(v) for v in patch_cfg.get("dropout", [0.05, 0.15, 0.25])]
+        default_heads_map = {64: [4, 8], 128: [8, 16], 256: [8, 16]}
+        raw_heads_map = patch_cfg.get("n_heads_by_d_model", default_heads_map)
+        heads_map: dict[int, list[int]] = {}
+        for key, value in dict(raw_heads_map).items():
+            d_model = int(key)
+            if isinstance(value, (list, tuple)):
+                heads_map[d_model] = [int(v) for v in value]
+            else:
+                heads_map[d_model] = [int(value)]
+
+        combos: list[dict[str, Any]] = []
+        for patch_len, ratio, d_model, depth, dropout in itertools.product(
+            patch_lens,
+            stride_ratios,
+            d_models,
+            num_layers,
+            dropouts,
+        ):
+            stride = max(1, int(round(patch_len * ratio)))
+            head_choices = heads_map.get(d_model, [h for h in (4, 8, 16) if d_model % h == 0])
+            for n_heads in head_choices:
+                if n_heads < 1 or d_model % int(n_heads) != 0:
+                    continue
+                combos.append(
+                    {
+                        "patch_len": patch_len,
+                        "stride": stride,
+                        "d_model": d_model,
+                        "n_heads": int(n_heads),
+                        "num_layers": depth,
+                        "dropout": dropout,
+                    },
+                )
+        return combos
+    raise ValueError(f"Unsupported temporal encoder: {temporal}")
+
+
+def _build_mixer_trial_space(
+    mixer: str,
+    *,
+    d_model: int,
+    search_cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if mixer == "None":
+        return [{}]
+    if mixer == "Attn":
+        mixer_cfg = dict(search_cfg.get("mixer_attn", {}))
+        n_heads_cfg = mixer_cfg.get("n_heads")
+        if n_heads_cfg is None:
+            n_heads = [h for h in (4, 8, 16) if d_model % h == 0]
+            if not n_heads:
+                n_heads = [1]
+        else:
+            if isinstance(n_heads_cfg, (list, tuple)):
+                n_heads = [int(v) for v in n_heads_cfg]
+            else:
+                n_heads = [int(n_heads_cfg)]
+            n_heads = [h for h in n_heads if h >= 1 and d_model % h == 0]
+            if not n_heads:
+                n_heads = [1]
+
+        num_layers = [int(v) for v in mixer_cfg.get("num_layers", [1, 2, 3])]
+        dropouts = [float(v) for v in mixer_cfg.get("dropout", [0.0, 0.1, 0.2])]
+        return [
+            {"n_heads": head, "num_layers": depth, "dropout": dropout}
+            for head, depth, dropout in itertools.product(n_heads, num_layers, dropouts)
+        ]
+    if mixer == "DeepSets":
+        mixer_cfg = dict(search_cfg.get("mixer_deepsets", {}))
+        hidden_dims = [int(v) for v in mixer_cfg.get("hidden_dim", [64, 128, 256])]
+        num_layers = [int(v) for v in mixer_cfg.get("num_layers", [1, 2, 3])]
+        dropouts = [float(v) for v in mixer_cfg.get("dropout", [0.0, 0.1, 0.2])]
+        pools = [str(v) for v in mixer_cfg.get("pool", ["mean", "sum"])]
+        return [
+            {
+                "hidden_dim": hidden_dim,
+                "num_layers": depth,
+                "dropout": dropout,
+                "pool": pool,
+            }
+            for hidden_dim, depth, dropout, pool in itertools.product(
+                hidden_dims,
+                num_layers,
+                dropouts,
+                pools,
+            )
+        ]
+    raise ValueError(f"Unsupported mixer: {mixer}")
+
+
+def _build_mapping_trial_space(
+    variant: MatrixVariant,
+    *,
+    search_cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    logit_scales = [float(v) for v in search_cfg.get("logit_scales", [1.0, 5.0, 15.0])]
+    cash_scales = [float(v) for v in search_cfg.get("cash_scales", [1.0])]
+
+    if variant.execution_mapping == "EntmaxHard":
+        topk_values = [int(v) for v in search_cfg.get("topk", [20, 30, 50])]
+    else:
+        topk_values = [None]
+
+    return [
+        {"logit_scale": logit_scale, "cash_scale": cash_scale, "topk": topk}
+        for logit_scale, cash_scale, topk in itertools.product(
+            logit_scales,
+            cash_scales,
+            topk_values,
+        )
+    ]
+
+
+def build_structural_trial_specs(
+    variant: MatrixVariant,
+    *,
+    model_cfg: dict[str, Any],
+    search_cfg: dict[str, Any],
+    dry_run: bool,
+    seed: int,
+) -> list[dict[str, Any]]:
+    temporal_space = _build_temporal_trial_space(
+        variant.temporal,
+        search_cfg=search_cfg,
+    )
+    mapping_space = _build_mapping_trial_space(
+        variant,
+        search_cfg=search_cfg,
+    )
+    combined: list[dict[str, Any]] = []
+    for temporal_trial in temporal_space:
+        d_model = _infer_temporal_output_dim(
+            variant.temporal,
+            temporal_cfg=temporal_trial,
+            model_cfg=model_cfg,
+        )
+        mixer_space = _build_mixer_trial_space(
+            variant.mixer,
+            d_model=d_model,
+            search_cfg=search_cfg,
+        )
+        for mixer_trial, mapping_trial in itertools.product(mixer_space, mapping_space):
+            combined.append(
+                {
+                    "temporal": temporal_trial,
+                    "mixer": mixer_trial,
+                    "mapping": mapping_trial,
+                },
+            )
+
+    if not combined:
+        raise RuntimeError(f"No structural candidates generated for {variant.signature}")
+
+    rng = random.Random(seed)
+    rng.shuffle(combined)
+    max_key = "dry_run_max_structural_trials_per_arch" if dry_run else "max_structural_trials_per_arch"
+    max_trials = int(search_cfg.get(max_key, 2 if dry_run else 12))
+    if max_trials > 0:
+        combined = combined[:max_trials]
+    return combined
+
+
+def _apply_structural_overrides(
+    *,
+    base_model_cfg: dict[str, Any],
+    variant: MatrixVariant,
+    temporal_override: dict[str, Any],
+    mixer_override: dict[str, Any],
+) -> dict[str, Any]:
+    model_cfg = copy.deepcopy(base_model_cfg)
+    if variant.temporal == "TCN":
+        tcn_cfg = dict(model_cfg.get("tcn", {}))
+        channel_width = int(temporal_override["channel_width"])
+        num_layers = int(temporal_override["num_layers"])
+        tcn_cfg.update(
+            {
+                "kernel_size": int(temporal_override["kernel_size"]),
+                "dropout": float(temporal_override["dropout"]),
+                "channels": [channel_width for _ in range(num_layers)],
+            },
+        )
+        model_cfg["tcn"] = tcn_cfg
+    elif variant.temporal == "Mamba":
+        mamba_cfg = dict(model_cfg.get("mamba", {}))
+        mamba_cfg.update(
+            {
+                "d_model": int(temporal_override["d_model"]),
+                "d_conv": int(temporal_override["d_conv"]),
+                "n_layers": int(temporal_override["n_layers"]),
+                "dropout": float(temporal_override["dropout"]),
+            },
+        )
+        model_cfg["mamba"] = mamba_cfg
+    elif variant.temporal == "PatchTST":
+        patch_cfg = dict(model_cfg.get("patchtst", {}))
+        patch_cfg.update(
+            {
+                "patch_len": int(temporal_override["patch_len"]),
+                "stride": int(temporal_override["stride"]),
+                "d_model": int(temporal_override["d_model"]),
+                "n_heads": int(temporal_override["n_heads"]),
+                "num_layers": int(temporal_override["num_layers"]),
+                "dropout": float(temporal_override["dropout"]),
+            },
+        )
+        model_cfg["patchtst"] = patch_cfg
+    else:
+        raise ValueError(f"Unsupported temporal encoder: {variant.temporal}")
+
+    if variant.mixer == "Attn":
+        attn_cfg = dict(model_cfg.get("mixer_attn", {}))
+        attn_cfg.update(
+            {
+                "n_heads": int(mixer_override["n_heads"]),
+                "num_layers": int(mixer_override["num_layers"]),
+                "dropout": float(mixer_override["dropout"]),
+            },
+        )
+        model_cfg["mixer_attn"] = attn_cfg
+    elif variant.mixer == "DeepSets":
+        deepsets_cfg = dict(model_cfg.get("mixer_deepsets", {}))
+        deepsets_cfg.update(
+            {
+                "hidden_dim": int(mixer_override["hidden_dim"]),
+                "num_layers": int(mixer_override["num_layers"]),
+                "dropout": float(mixer_override["dropout"]),
+                "pool": str(mixer_override["pool"]),
+            },
+        )
+        model_cfg["mixer_deepsets"] = deepsets_cfg
+    elif variant.mixer != "None":
+        raise ValueError(f"Unsupported mixer: {variant.mixer}")
+    return model_cfg
+
+
+def _safe_float_tag(value: float) -> str:
+    text = f"{float(value):g}"
+    return text.replace("-", "m").replace(".", "p")
+
+
+def _is_diffusion_algorithm(name: str) -> bool:
+    return str(name).strip().lower().startswith("diffusion")
+
+
+def select_structural_champions(
+    results: list[AutoIterationTrialResult],
+    *,
+    top_k_diffusion: int,
+    top_k_non_diffusion: int,
+) -> dict[str, list[AutoIterationTrialResult]]:
+    diffusion = sorted(
+        [item for item in results if _is_diffusion_algorithm(item.algorithm)],
+        key=lambda x: x.val_sharpe,
+        reverse=True,
+    )
+    non_diffusion = sorted(
+        [item for item in results if not _is_diffusion_algorithm(item.algorithm)],
+        key=lambda x: x.val_sharpe,
+        reverse=True,
+    )
+
+    if top_k_diffusion > 0 and not diffusion:
+        raise RuntimeError("No diffusion-class trials were produced.")
+    if top_k_non_diffusion > 0 and not non_diffusion:
+        raise RuntimeError("No non-diffusion trials were produced.")
+
+    return {
+        "diffusion": diffusion[: max(0, int(top_k_diffusion))],
+        "non_diffusion": non_diffusion[: max(0, int(top_k_non_diffusion))],
+    }
+
+
+def _run_single_structural_sb3_trial(
+    *,
+    variant: MatrixVariant,
+    algorithm: str,
+    seed: int,
+    structural_id: int,
+    logit_scale: float,
+    cash_scale: float,
+    topk: int | None,
+    env_cfg: dict[str, Any],
+    model_cfg: dict[str, Any],
+    rl_cfg: dict[str, Any],
+    tiny_paths: dict[str, Path],
+    run_dir: Path,
+    dry_run: bool,
+) -> tuple[float, float, Path]:
+    _append_local_deps()
+    os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+    Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
+
+    import torch
+    from gymnasium import spaces
+    from stable_baselines3 import PPO, SAC
+    from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
+    from stable_baselines3.common.vec_env import DummyVecEnv
+
+    from src.envs import StockEnv
+
+    algorithm = _normalize_algorithm_name(algorithm)
+    _set_seed(seed)
+    torch.manual_seed(seed)
+
+    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
+    env_kwargs = _build_env_kwargs(
+        env_cfg=env_cfg,
+        tiny_paths=tiny_paths,
+        fee_schedule=fee_schedule,
+        logit_scale=logit_scale,
+        cash_scale=cash_scale,
+        topk=topk,
+    )
+
+    probe_env = StockEnv(**env_kwargs)
+    try:
+        obs_space = probe_env.observation_space
+        input_features = int(obs_space.spaces["x_adj"].shape[-1])
+    finally:
+        probe_env.close()
+
+    class StructuralFeatureExtractor(BaseFeaturesExtractor):
+        def __init__(
+            self,
+            observation_space: spaces.Dict,
+            *,
+            temporal_name: str,
+            mixer_name: str,
+            model_cfg_local: dict[str, Any],
+        ) -> None:
+            macro_dim = int(observation_space.spaces["macro"].shape[0])
+            w_prev_dim = int(observation_space.spaces["w_prev"].shape[0])
+            temporal = _build_temporal_encoder(
+                temporal_name=temporal_name,
+                input_features=input_features,
+                model_cfg=model_cfg_local,
+            )
+            d_model = int(temporal.output_dim)
+            features_dim = int((2 * d_model) + macro_dim + w_prev_dim + w_prev_dim)
+            super().__init__(observation_space, features_dim=features_dim)
+            self.temporal = temporal
+            self.mixer = _build_cross_asset_mixer(
+                mixer_name=mixer_name,
+                d_model=d_model,
+                model_cfg=model_cfg_local,
+            )
+
+        def forward(self, observations: dict[str, torch.Tensor]) -> torch.Tensor:
+            x_adj = observations["x_adj"]
+            tradeable_mask = observations["tradeable_mask"] > 0.5
+            macro = observations["macro"]
+            w_prev = observations["w_prev"]
+            delta_exec = observations["delta_exec"]
+
+            h_stock = self.temporal(x_adj)
+            h_mixed = self.mixer(h_stock, tradeable_mask)
+            h_final = torch.cat([h_stock, h_mixed], dim=-1)
+            mask_expanded = tradeable_mask.unsqueeze(-1).to(dtype=h_final.dtype)
+            pooled = (h_final * mask_expanded).sum(dim=1) / mask_expanded.sum(dim=1).clamp(min=1.0)
+            return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
+
+    policy_kwargs = {
+        "features_extractor_class": StructuralFeatureExtractor,
+        "features_extractor_kwargs": {
+            "temporal_name": variant.temporal,
+            "mixer_name": variant.mixer,
+            "model_cfg_local": model_cfg,
+        },
+        "net_arch": [int(v) for v in rl_cfg.get("net_arch", [128, 128])],
+    }
+
+    def make_env() -> StockEnv:
+        return StockEnv(**env_kwargs)
+
+    vec_env = DummyVecEnv([make_env])
+    if algorithm == "sac":
+        sac_cfg = dict(rl_cfg.get("sac", {}))
+        total_timesteps = int(
+            sac_cfg.get("dry_run_timesteps", 48)
+            if dry_run
+            else sac_cfg.get("total_timesteps", 20_000),
+        )
+        model = SAC(
+            policy="MultiInputPolicy",
+            env=vec_env,
+            learning_rate=float(sac_cfg.get("learning_rate", rl_cfg.get("learning_rate", 3e-4))),
+            buffer_size=int(sac_cfg.get("buffer_size", rl_cfg.get("buffer_size", 512))),
+            learning_starts=int(sac_cfg.get("learning_starts", rl_cfg.get("learning_starts", 4))),
+            batch_size=int(sac_cfg.get("batch_size", rl_cfg.get("batch_size", 8))),
+            tau=float(sac_cfg.get("tau", rl_cfg.get("tau", 0.005))),
+            gamma=float(sac_cfg.get("gamma", rl_cfg.get("gamma", 0.99))),
+            train_freq=(int(sac_cfg.get("train_freq", rl_cfg.get("train_freq", 1))), "step"),
+            gradient_steps=int(sac_cfg.get("gradient_steps", rl_cfg.get("gradient_steps", 1))),
+            policy_kwargs=policy_kwargs,
+            seed=seed,
+            device="cpu",
+            verbose=0,
+        )
+    elif algorithm == "ppo":
+        ppo_cfg = dict(rl_cfg.get("ppo", {}))
+        total_timesteps = int(
+            ppo_cfg.get("dry_run_timesteps", 256)
+            if dry_run
+            else ppo_cfg.get("total_timesteps", 50_000),
+        )
+        model = PPO(
+            policy="MultiInputPolicy",
+            env=vec_env,
+            learning_rate=float(ppo_cfg.get("learning_rate", 3e-4)),
+            n_steps=int(ppo_cfg.get("n_steps", 128)),
+            batch_size=int(ppo_cfg.get("batch_size", 64)),
+            n_epochs=int(ppo_cfg.get("n_epochs", 4)),
+            gamma=float(ppo_cfg.get("gamma", 0.99)),
+            gae_lambda=float(ppo_cfg.get("gae_lambda", 0.95)),
+            ent_coef=float(ppo_cfg.get("ent_coef", 0.0)),
+            clip_range=float(ppo_cfg.get("clip_range", 0.2)),
+            policy_kwargs=policy_kwargs,
+            seed=seed,
+            device="cpu",
+            verbose=0,
+        )
+    else:
+        vec_env.close()
+        raise ValueError(f"Unsupported SB3 algorithm for structural run: {algorithm}")
+
+    try:
+        model.learn(total_timesteps=total_timesteps, progress_bar=False)
+    finally:
+        vec_env.close()
+
+    val_sharpe, total_return = _evaluate_matrix_policy(
+        model,
+        env_kwargs=env_kwargs,
+        seed=seed + 19,
+    )
+
+    checkpoint_name = (
+        f"{variant.signature}_{algorithm}_sid{structural_id}_seed{seed}"
+        f"_ls{_safe_float_tag(logit_scale)}_cs{_safe_float_tag(cash_scale)}.pt"
+    )
+    checkpoint_path = run_dir / "checkpoints" / checkpoint_name
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "algorithm": algorithm,
+            "policy_state_dict": model.policy.state_dict(),
+            "seed": seed,
+            "variant": variant.signature,
+            "structural_id": structural_id,
+            "logit_scale": logit_scale,
+            "cash_scale": cash_scale,
+            "topk": topk,
+            "val_sharpe": val_sharpe,
+            "total_return": total_return,
+            "model_cfg": model_cfg,
+        },
+        checkpoint_path,
+    )
+    return val_sharpe, total_return, checkpoint_path
+
+
+def _collect_behavior_dataset_for_diffusion(
+    *,
+    env_kwargs: dict[str, Any],
+    seed: int,
+) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    from src.envs import StockEnv
+
+    env = StockEnv(**env_kwargs)
+    obs_buffer: dict[str, list[np.ndarray]] = {}
+    action_buffer: list[np.ndarray] = []
+    reward_buffer: list[float] = []
+    try:
+        obs, _ = env.reset(seed=seed)
+        obs_buffer = {key: [] for key in obs}
+
+        while True:
+            for key, value in obs.items():
+                obs_buffer[key].append(np.asarray(value, dtype=np.float32))
+
+            target_weights = build_equal_weight_target(obs["tradeable_mask"])
+            expert_action = np.clip(2.0 * target_weights - 1.0, -1.0, 1.0).astype(np.float32)
+            action_buffer.append(expert_action)
+
+            obs, reward, terminated, truncated, _ = env.step(expert_action)
+            reward_buffer.append(float(reward))
+            if terminated or truncated:
+                break
+    finally:
+        env.close()
+
+    if not action_buffer:
+        raise RuntimeError("Diffusion proxy dataset collection returned zero samples.")
+
+    obs_tensor = {
+        key: np.stack(values, axis=0).astype(np.float32)
+        for key, values in obs_buffer.items()
+    }
+    actions = np.stack(action_buffer, axis=0).astype(np.float32)
+    rewards = np.asarray(reward_buffer, dtype=np.float32)
+    return obs_tensor, actions, rewards
+
+
+def _run_single_diffusion_proxy_trial(
+    *,
+    variant: MatrixVariant,
+    seed: int,
+    structural_id: int,
+    logit_scale: float,
+    cash_scale: float,
+    topk: int | None,
+    env_cfg: dict[str, Any],
+    model_cfg: dict[str, Any],
+    rl_cfg: dict[str, Any],
+    tiny_paths: dict[str, Path],
+    run_dir: Path,
+    dry_run: bool,
+) -> tuple[float, float, Path]:
+    _append_local_deps()
+    os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+    Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
+
+    import torch
+    import torch.nn.functional as F
+    from torch import nn
+
+    _set_seed(seed)
+    torch.manual_seed(seed)
+    device = torch.device("cpu")
+
+    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
+    env_kwargs = _build_env_kwargs(
+        env_cfg=env_cfg,
+        tiny_paths=tiny_paths,
+        fee_schedule=fee_schedule,
+        logit_scale=logit_scale,
+        cash_scale=cash_scale,
+        topk=topk,
+    )
+
+    obs_np, actions_np, rewards_np = _collect_behavior_dataset_for_diffusion(
+        env_kwargs=env_kwargs,
+        seed=seed,
+    )
+    obs_tensor = {
+        key: torch.as_tensor(value, dtype=torch.float32, device=device)
+        for key, value in obs_np.items()
+    }
+    action_tensor = torch.as_tensor(actions_np, dtype=torch.float32, device=device)
+    reward_tensor = torch.as_tensor(rewards_np, dtype=torch.float32, device=device)
+
+    x_shape = obs_tensor["x_adj"].shape
+    num_samples = int(x_shape[0])
+    num_assets = int(x_shape[1])
+    input_features = int(x_shape[-1])
+    macro_dim = int(obs_tensor["macro"].shape[-1])
+    w_prev_dim = int(obs_tensor["w_prev"].shape[-1])
+    action_dim = int(action_tensor.shape[-1])
+
+    diffusion_cfg = dict(rl_cfg.get("diffusion_ql_proxy", {}))
+    hidden_dim = int(diffusion_cfg.get("hidden_dim", 128))
+    diffusion_steps = int(diffusion_cfg.get("diffusion_steps", 6))
+    reward_weight = float(diffusion_cfg.get("reward_weight", 1.0))
+    batch_size = max(1, int(diffusion_cfg.get("batch_size", 16)))
+    epochs = int(diffusion_cfg.get("dry_run_epochs", 8) if dry_run else diffusion_cfg.get("epochs", 128))
+
+    temporal = _build_temporal_encoder(
+        temporal_name=variant.temporal,
+        input_features=input_features,
+        model_cfg=model_cfg,
+    )
+    d_model = int(temporal.output_dim)
+    mixer = _build_cross_asset_mixer(
+        mixer_name=variant.mixer,
+        d_model=d_model,
+        model_cfg=model_cfg,
+    )
+
+    class DiffusionQLProxyPolicy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.temporal = temporal
+            self.mixer = mixer
+            obs_dim = int((2 * d_model) + macro_dim + w_prev_dim + w_prev_dim)
+            self.timestep_embed = nn.Embedding(diffusion_steps + 1, hidden_dim)
+            self.obs_proj = nn.Sequential(
+                nn.Linear(obs_dim, hidden_dim),
+                nn.GELU(),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+            self.action_proj = nn.Sequential(
+                nn.Linear(action_dim, hidden_dim),
+                nn.GELU(),
+            )
+            self.head = nn.Sequential(
+                nn.Linear(hidden_dim * 3, hidden_dim),
+                nn.GELU(),
+                nn.Linear(hidden_dim, action_dim),
+            )
+
+        def _encode_obs(self, observations: dict[str, torch.Tensor]) -> torch.Tensor:
+            x_adj = observations["x_adj"]
+            tradeable_mask = observations["tradeable_mask"] > 0.5
+            macro = observations["macro"]
+            w_prev = observations["w_prev"]
+            delta_exec = observations["delta_exec"]
+
+            h_stock = self.temporal(x_adj)
+            h_mixed = self.mixer(h_stock, tradeable_mask)
+            h_final = torch.cat([h_stock, h_mixed], dim=-1)
+            mask_expanded = tradeable_mask.unsqueeze(-1).to(dtype=h_final.dtype)
+            pooled = (h_final * mask_expanded).sum(dim=1) / mask_expanded.sum(dim=1).clamp(min=1.0)
+            return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
+
+        def forward(
+            self,
+            observations: dict[str, torch.Tensor],
+            noisy_action: torch.Tensor,
+            timesteps: torch.Tensor,
+        ) -> torch.Tensor:
+            obs_feat = self._encode_obs(observations)
+            t_idx = timesteps.to(dtype=torch.long).clamp(min=0, max=diffusion_steps)
+            t_embed = self.timestep_embed(t_idx)
+            h_obs = self.obs_proj(obs_feat)
+            h_action = self.action_proj(noisy_action)
+            logits = self.head(torch.cat([h_obs, h_action, t_embed], dim=-1))
+            return torch.tanh(logits)
+
+    model = DiffusionQLProxyPolicy().to(device)
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=float(diffusion_cfg.get("learning_rate", 1e-3)),
+        weight_decay=float(diffusion_cfg.get("weight_decay", 0.0)),
+    )
+
+    for _ in range(epochs):
+        permutation = torch.randperm(num_samples, device=device)
+        model.train()
+        for start in range(0, num_samples, batch_size):
+            idx = permutation[start : start + batch_size]
+            batch_obs = {key: value[idx] for key, value in obs_tensor.items()}
+            clean_action = action_tensor[idx]
+            reward_local = reward_tensor[idx]
+            local_batch = int(clean_action.shape[0])
+            steps = torch.randint(
+                low=1,
+                high=diffusion_steps + 1,
+                size=(local_batch,),
+                device=device,
+            )
+            alpha = steps.to(dtype=torch.float32).unsqueeze(-1) / float(diffusion_steps)
+            noise = torch.randn_like(clean_action)
+            noisy_action = torch.sqrt(1.0 - alpha) * clean_action + torch.sqrt(alpha) * noise
+            pred_action = model(batch_obs, noisy_action, steps)
+
+            sample_weight = 1.0 + reward_weight * torch.relu(reward_local).unsqueeze(-1)
+            loss = ((pred_action - clean_action) ** 2 * sample_weight).mean()
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+
+    model.eval()
+    with torch.no_grad():
+        zero_steps = torch.zeros(num_samples, dtype=torch.long, device=device)
+        recon = model(obs_tensor, action_tensor, zero_steps)
+        recon_loss = float(F.mse_loss(recon, action_tensor).item())
+    if not np.isfinite(recon_loss):
+        raise RuntimeError("Diffusion proxy produced non-finite reconstruction loss.")
+
+    class DiffusionPredictor:
+        def __init__(self, policy: nn.Module) -> None:
+            self.policy = policy
+
+        @torch.no_grad()
+        def predict(
+            self,
+            observation: dict[str, np.ndarray],
+            deterministic: bool = True,
+        ) -> tuple[np.ndarray, None]:
+            obs_batch = {
+                key: torch.as_tensor(
+                    np.asarray(value, dtype=np.float32),
+                    dtype=torch.float32,
+                    device=device,
+                ).unsqueeze(0)
+                for key, value in observation.items()
+            }
+            if deterministic:
+                action = torch.zeros((1, action_dim), dtype=torch.float32, device=device)
+            else:
+                action = torch.randn((1, action_dim), dtype=torch.float32, device=device)
+
+            for step in range(diffusion_steps, 0, -1):
+                t = torch.full((1,), step, dtype=torch.long, device=device)
+                action = self.policy(obs_batch, action, t)
+            action = action.clamp(-1.0, 1.0)
+            return action.cpu().numpy().astype(np.float32).reshape(-1), None
+
+    predictor = DiffusionPredictor(model)
+    val_sharpe, total_return = _evaluate_matrix_policy(
+        predictor,
+        env_kwargs=env_kwargs,
+        seed=seed + 19,
+    )
+
+    checkpoint_name = (
+        f"{variant.signature}_diffusion_ql_proxy_sid{structural_id}_seed{seed}"
+        f"_ls{_safe_float_tag(logit_scale)}_cs{_safe_float_tag(cash_scale)}.pt"
+    )
+    checkpoint_path = run_dir / "checkpoints" / checkpoint_name
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "algorithm": "diffusion_ql_proxy",
+            "model_state_dict": model.state_dict(),
+            "seed": seed,
+            "variant": variant.signature,
+            "structural_id": structural_id,
+            "logit_scale": logit_scale,
+            "cash_scale": cash_scale,
+            "topk": topk,
+            "val_sharpe": val_sharpe,
+            "total_return": total_return,
+            "recon_mse": recon_loss,
+            "model_cfg": model_cfg,
+        },
+        checkpoint_path,
+    )
+    return val_sharpe, total_return, checkpoint_path
+
+
+def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> None:
+    seed = int(config.get("seed", 20260303))
+    _set_seed(seed)
+
+    env_cfg = dict(config.get("env", {}))
+    model_cfg = dict(config.get("model", {}))
+    rl_cfg = dict(config.get("rl", {}))
+    search_cfg = dict(config.get("search", {}))
+    auto_cfg = dict(config.get("auto_iteration", {}))
+    run_cfg = dict(config.get("run", {}))
+
+    baseline_report_path = _resolve_baseline_report_path(auto_cfg)
+    with baseline_report_path.open("r", encoding="utf-8") as fp:
+        baseline_report = json.load(fp)
+    baseline_models = list(baseline_report.get("selected_models", []))
+    if not baseline_models:
+        raise RuntimeError(f"Baseline report has no selected models: {baseline_report_path}")
+
+    baseline_ranked = sorted(
+        baseline_models,
+        key=lambda x: float(x.get("val_sharpe", float("-inf"))),
+        reverse=True,
+    )
+    top_architectures = int(auto_cfg.get("top_architectures", len(baseline_ranked)))
+    top_architectures = max(1, min(top_architectures, len(baseline_ranked)))
+    selected_baselines = baseline_ranked[:top_architectures]
+
+    algorithms_cfg = auto_cfg.get("algorithms")
+    if algorithms_cfg is None:
+        algorithm_names = ["sac", "ppo", "diffusion_ql_proxy"]
+    elif isinstance(algorithms_cfg, (list, tuple)):
+        algorithm_names = [str(item) for item in algorithms_cfg]
+    else:
+        algorithm_names = [str(algorithms_cfg)]
+    if dry_run and auto_cfg.get("dry_run_algorithms"):
+        dry_algos = auto_cfg.get("dry_run_algorithms")
+        if isinstance(dry_algos, (list, tuple)):
+            algorithm_names = [str(item) for item in dry_algos]
+        else:
+            algorithm_names = [str(dry_algos)]
+    algorithm_names = [_normalize_algorithm_name(name) for name in algorithm_names]
+    if not algorithm_names:
+        raise RuntimeError("No algorithms configured for structural auto-iteration.")
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_cfg.get("output_dir", "runs/auto_iteration")) / run_id
+    if not run_dir.is_absolute():
+        run_dir = PROJECT_ROOT / run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    data_version = str(run_cfg.get("data_version", "tiny_synth_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase3_structural_auto_iteration",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+    )
+
+    tiny_paths, dataset_holder = _resolve_dataset_paths(
+        env_cfg,
+        prefix="structural_auto_iteration_",
+    )
+
+    results: list[AutoIterationTrialResult] = []
+    algo_offset = {"sac": 1, "ppo": 2, "diffusion_ql_proxy": 3}
+
+    try:
+        for baseline_idx, baseline in enumerate(selected_baselines, start=1):
+            variant_name = str(baseline["variant"])
+            temporal, mixer, execution_mapping = _parse_variant_signature(variant_name)
+            variant = MatrixVariant(
+                temporal=temporal,
+                mixer=mixer,
+                execution_mapping=execution_mapping,
+            )
+
+            trial_specs = build_structural_trial_specs(
+                variant,
+                model_cfg=model_cfg,
+                search_cfg=search_cfg,
+                dry_run=dry_run,
+                seed=seed + baseline_idx,
+            )
+
+            for structural_id, trial_spec in enumerate(trial_specs, start=1):
+                trial_model_cfg = _apply_structural_overrides(
+                    base_model_cfg=model_cfg,
+                    variant=variant,
+                    temporal_override=dict(trial_spec["temporal"]),
+                    mixer_override=dict(trial_spec["mixer"]),
+                )
+                mapping_cfg = dict(trial_spec["mapping"])
+                logit_scale = float(mapping_cfg["logit_scale"])
+                cash_scale = float(mapping_cfg["cash_scale"])
+                topk = mapping_cfg["topk"]
+                topk_value = None if topk is None else int(topk)
+
+                for algorithm in algorithm_names:
+                    trial_seed = seed + baseline_idx * 1_000 + structural_id * 31 + algo_offset.get(algorithm, 17)
+                    if _is_diffusion_algorithm(algorithm):
+                        val_sharpe, total_return, checkpoint_path = _run_single_diffusion_proxy_trial(
+                            variant=variant,
+                            seed=trial_seed,
+                            structural_id=structural_id,
+                            logit_scale=logit_scale,
+                            cash_scale=cash_scale,
+                            topk=topk_value,
+                            env_cfg=env_cfg,
+                            model_cfg=trial_model_cfg,
+                            rl_cfg=rl_cfg,
+                            tiny_paths=tiny_paths,
+                            run_dir=run_dir,
+                            dry_run=dry_run,
+                        )
+                    else:
+                        val_sharpe, total_return, checkpoint_path = _run_single_structural_sb3_trial(
+                            variant=variant,
+                            algorithm=algorithm,
+                            seed=trial_seed,
+                            structural_id=structural_id,
+                            logit_scale=logit_scale,
+                            cash_scale=cash_scale,
+                            topk=topk_value,
+                            env_cfg=env_cfg,
+                            model_cfg=trial_model_cfg,
+                            rl_cfg=rl_cfg,
+                            tiny_paths=tiny_paths,
+                            run_dir=run_dir,
+                            dry_run=dry_run,
+                        )
+
+                    results.append(
+                        AutoIterationTrialResult(
+                            variant=variant,
+                            algorithm=algorithm,
+                            seed=trial_seed,
+                            structural_id=structural_id,
+                            logit_scale=logit_scale,
+                            cash_scale=cash_scale,
+                            topk=topk_value,
+                            val_sharpe=val_sharpe,
+                            total_return=total_return,
+                            model_overrides=copy.deepcopy(trial_spec),
+                            checkpoint_path=checkpoint_path,
+                        ),
+                    )
+                    print(
+                        "AUTO_TRIAL "
+                        f"baseline={variant_name} "
+                        f"structural_id={structural_id} "
+                        f"algorithm={algorithm} "
+                        f"logit_scale={logit_scale:.2f} "
+                        f"cash_scale={cash_scale:.2f} "
+                        f"topk={topk_value} "
+                        f"val_sharpe={val_sharpe:.6f} "
+                        f"total_return={total_return:.6f}",
+                    )
+    finally:
+        if dataset_holder is not None:
+            dataset_holder.cleanup()
+
+    if not results:
+        raise RuntimeError("Structural auto-iteration did not produce any trial results.")
+
+    top_k_diffusion = int(auto_cfg.get("top_k_diffusion", 2))
+    top_k_non_diffusion = int(auto_cfg.get("top_k_non_diffusion", 2))
+    champions = select_structural_champions(
+        results,
+        top_k_diffusion=top_k_diffusion,
+        top_k_non_diffusion=top_k_non_diffusion,
+    )
+    best_overall = max(results, key=lambda x: x.val_sharpe)
+
+    report_trials = [
+        {
+            "variant": item.variant.signature,
+            "algorithm": item.algorithm,
+            "seed": item.seed,
+            "structural_id": item.structural_id,
+            "logit_scale": item.logit_scale,
+            "cash_scale": item.cash_scale,
+            "topk": item.topk,
+            "val_sharpe": item.val_sharpe,
+            "total_return": item.total_return,
+            "checkpoint_path": str(item.checkpoint_path),
+            "model_overrides": item.model_overrides,
+        }
+        for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True)
+    ]
+    champion_payload = {
+        "diffusion": [
+            {
+                "variant": item.variant.signature,
+                "algorithm": item.algorithm,
+                "seed": item.seed,
+                "structural_id": item.structural_id,
+                "val_sharpe": item.val_sharpe,
+                "total_return": item.total_return,
+                "checkpoint_path": str(item.checkpoint_path),
+            }
+            for item in champions["diffusion"]
+        ],
+        "non_diffusion": [
+            {
+                "variant": item.variant.signature,
+                "algorithm": item.algorithm,
+                "seed": item.seed,
+                "structural_id": item.structural_id,
+                "val_sharpe": item.val_sharpe,
+                "total_return": item.total_return,
+                "checkpoint_path": str(item.checkpoint_path),
+            }
+            for item in champions["non_diffusion"]
+        ],
+    }
+    report_payload = {
+        "manifest": manifest,
+        "dry_run": bool(dry_run),
+        "source_baseline_report": str(baseline_report_path),
+        "selected_baselines": selected_baselines,
+        "algorithms": algorithm_names,
+        "n_trials": len(results),
+        "best_overall": {
+            "variant": best_overall.variant.signature,
+            "algorithm": best_overall.algorithm,
+            "seed": best_overall.seed,
+            "structural_id": best_overall.structural_id,
+            "val_sharpe": best_overall.val_sharpe,
+            "total_return": best_overall.total_return,
+            "checkpoint_path": str(best_overall.checkpoint_path),
+        },
+        "champions": champion_payload,
+        "trials": report_trials,
+    }
+
+    report_path = run_dir / "auto_iteration_report.json"
+    with report_path.open("w", encoding="utf-8") as fp:
+        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
+    champions_path = run_dir / "champions_report.json"
+    with champions_path.open("w", encoding="utf-8") as fp:
+        json.dump(champion_payload, fp, ensure_ascii=True, indent=2)
+    manifest_path = run_dir / "run_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fp:
+        json.dump(manifest, fp, ensure_ascii=True, indent=2)
+
+    for label, items in champion_payload.items():
+        for rank, payload in enumerate(items, start=1):
+            print(
+                "AUTO_CHAMPION "
+                f"group={label} "
+                f"rank={rank} "
+                f"variant={payload['variant']} "
+                f"algorithm={payload['algorithm']} "
+                f"val_sharpe={float(payload['val_sharpe']):.6f} "
+                f"checkpoint={payload['checkpoint_path']}",
+            )
+
+    print(
+        "AUTO_DONE "
+        f"trials={len(results)} "
+        f"best_variant={best_overall.variant.signature} "
+        f"best_algorithm={best_overall.algorithm} "
+        f"val_sharpe={best_overall.val_sharpe:.6f} "
+        f"report={report_path}",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Training entrypoint")
     parser.add_argument(
@@ -1401,6 +2554,9 @@ def main() -> None:
         return
     if runner == "extract_baseline_models":
         run_extract_baseline_models(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "structural_auto_iteration":
+        run_structural_auto_iteration(config=config, dry_run=bool(args.dry_run))
         return
     raise ValueError(f"Unknown runner: {runner}")
 

@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from src.train import (
+    AutoIterationTrialResult,
+    MatrixVariant,
+    build_structural_trial_specs,
+    select_structural_champions,
+)
+
+
+def test_build_structural_trial_specs_respects_tcn_and_deepsets_grid_axes() -> None:
+    variant = MatrixVariant(temporal="TCN", mixer="DeepSets", execution_mapping="EntmaxHard")
+    model_cfg = {
+        "tcn": {"channels": [32, 32, 32, 32]},
+        "mixer_deepsets": {"hidden_dim": 64},
+    }
+    search_cfg = {
+        "tcn": {
+            "kernel_size": [2, 5],
+            "num_layers": [4],
+            "channels": [32],
+            "dropout": [0.05],
+        },
+        "mixer_deepsets": {
+            "hidden_dim": [64],
+            "num_layers": [1, 2],
+            "pool": ["mean", "sum"],
+            "dropout": [0.0],
+        },
+        "logit_scales": [1.0, 5.0],
+        "cash_scales": [1.0],
+        "topk": [20],
+        "max_structural_trials_per_arch": 0,
+    }
+
+    specs = build_structural_trial_specs(
+        variant,
+        model_cfg=model_cfg,
+        search_cfg=search_cfg,
+        dry_run=False,
+        seed=7,
+    )
+
+    assert len(specs) == 16
+    for spec in specs:
+        assert spec["temporal"]["kernel_size"] in {2, 5}
+        assert spec["temporal"]["num_layers"] == 4
+        assert spec["temporal"]["channel_width"] == 32
+        assert spec["temporal"]["dropout"] == 0.05
+
+        assert spec["mixer"]["hidden_dim"] == 64
+        assert spec["mixer"]["num_layers"] in {1, 2}
+        assert spec["mixer"]["pool"] in {"mean", "sum"}
+
+        assert spec["mapping"]["logit_scale"] in {1.0, 5.0}
+        assert spec["mapping"]["cash_scale"] == 1.0
+        assert spec["mapping"]["topk"] == 20
+
+
+def test_select_structural_champions_keeps_top_two_diffusion_and_non_diffusion() -> None:
+    variant = MatrixVariant(temporal="TCN", mixer="DeepSets", execution_mapping="EntmaxHard")
+    results = [
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="diffusion_ql_proxy",
+            seed=1,
+            structural_id=1,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=0.8,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/d1.pt"),
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="diffusion_ql_proxy",
+            seed=2,
+            structural_id=2,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.6,
+            total_return=0.02,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/d2.pt"),
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="diffusion_ql_proxy",
+            seed=3,
+            structural_id=3,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.1,
+            total_return=0.03,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/d3.pt"),
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="sac",
+            seed=4,
+            structural_id=1,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=0.5,
+            total_return=0.00,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/s1.pt"),
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="ppo",
+            seed=5,
+            structural_id=2,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.7,
+            total_return=0.04,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/p1.pt"),
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="sac",
+            seed=6,
+            structural_id=3,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.2,
+            total_return=0.02,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/s2.pt"),
+        ),
+    ]
+
+    champions = select_structural_champions(
+        results,
+        top_k_diffusion=2,
+        top_k_non_diffusion=2,
+    )
+
+    assert [item.val_sharpe for item in champions["diffusion"]] == [1.6, 1.1]
+    assert [item.val_sharpe for item in champions["non_diffusion"]] == [1.7, 1.2]
