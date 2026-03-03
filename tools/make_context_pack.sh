@@ -11,6 +11,9 @@ mkdir -p "$(dirname "$OUT")"
 echo "### 0) AGENT_STATE" > "$OUT"
 test -f AGENT_STATE.md && sed -n '1,220p' AGENT_STATE.md >> "$OUT" || echo "(missing AGENT_STATE.md)" >> "$OUT"
 
+echo -e "\n### 0.5) TODO.md (Roadmap)" >> "$OUT"
+test -f TODO.md && cat TODO.md >> "$OUT" || echo "(missing TODO.md)" >> "$OUT"
+
 echo -e "\n### 1) git status (porcelain)" >> "$OUT"
 git status --porcelain=v1 >> "$OUT" || true
 
@@ -30,8 +33,8 @@ cat <<'REQ' >> "$OUT"
 - Must run and pass: pytest -q
 - If training is involved, also run: python -m src.train --config <...> --dry-run (or a fast smoke run)
 - After success:
-  1) Update AGENT_STATE.md (next task, what changed, how to reproduce)
-  2) Write runs/<run_id>/manifest.json (git_sha, config, fee_schedule_id, etc.)
+  1) Check off your task in TODO.md by changing [ ] to [x]
+  2) Update AGENT_STATE.md (write short record under Checkpoints)
   3) git add -A && git commit -m "<capsule>" && git push
 REQ
 
