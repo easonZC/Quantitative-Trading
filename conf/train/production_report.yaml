@@ -1,0 +1,16 @@
+runner: production_report
+seed: 20260303
+
+input:
+  phase_b_root: runs/paper_trading
+  lean_result_json: Lean/Tests/TestData/test_report_data.json
+
+report:
+  strategy_source: lean_ledger
+  benchmark_mode: local_ledger
+  periods: [5, 20, 60, YTD, ALL]
+
+run:
+  output_dir: runs/reports
+  fee_schedule_id: Moomoo_US_2025_08
+  data_version: sp100_phase_b_raw_v1

@@ -3749,6 +3749,474 @@ def _resolve_four_track_report_path(input_cfg: dict[str, Any]) -> Path:
     return candidates[-1]
 
 
+def _resolve_phase_b_report_path(input_cfg: dict[str, Any]) -> Path:
+    report_cfg = input_cfg.get("phase_b_report")
+    if report_cfg:
+        report_path = Path(str(report_cfg))
+        if not report_path.is_absolute():
+            report_path = PROJECT_ROOT / report_path
+        if report_path.is_dir():
+            report_path = report_path / "phase_b_paper_trading_report.json"
+        if not report_path.exists():
+            raise FileNotFoundError(f"Phase-B paper report does not exist: {report_path}")
+        return report_path
+
+    root_cfg = input_cfg.get("phase_b_root", "runs/paper_trading")
+    root = Path(str(root_cfg))
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    candidates = sorted(root.glob("*/phase_b_paper_trading_report.json"))
+    if not candidates:
+        raise FileNotFoundError(f"No phase_b_paper_trading_report.json found under: {root}")
+    return candidates[-1]
+
+
+def _resolve_optional_lean_result_path(input_cfg: dict[str, Any]) -> Path | None:
+    lean_cfg = input_cfg.get("lean_result_json")
+    if not lean_cfg:
+        return None
+    lean_path = Path(str(lean_cfg))
+    if not lean_path.is_absolute():
+        lean_path = PROJECT_ROOT / lean_path
+    if not lean_path.exists():
+        raise FileNotFoundError(f"LEAN result JSON does not exist: {lean_path}")
+    return lean_path
+
+
+def _resolve_artifact_path(raw_path: Any, *, base_dir: Path, label: str) -> Path:
+    if raw_path is None:
+        raise ValueError(f"Artifact path is missing for {label}.")
+    artifact_path = Path(str(raw_path))
+    if not artifact_path.is_absolute():
+        artifact_path = base_dir / artifact_path
+    if not artifact_path.exists():
+        raise FileNotFoundError(f"Artifact for {label} does not exist: {artifact_path}")
+    return artifact_path
+
+
+def _parse_lean_point_timestamp(raw_x: Any) -> pd.Timestamp | None:
+    try:
+        value = float(raw_x)
+    except (TypeError, ValueError):
+        return None
+
+    abs_value = abs(value)
+    unit = "s"
+    if abs_value > 1e14:
+        unit = "ns"
+    elif abs_value > 1e11:
+        unit = "ms"
+
+    try:
+        ts = pd.to_datetime(value, unit=unit, utc=True)
+    except Exception:
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert(None)
+    return ts.normalize()
+
+
+def _extract_lean_series_dataframe(
+    charts: dict[str, Any],
+    *,
+    chart_candidates: tuple[str, ...],
+    series_candidates: tuple[str, ...],
+) -> pd.DataFrame:
+    chart_lookup = {str(key).strip().lower(): value for key, value in charts.items()}
+    values: list[Any] = []
+
+    for chart_name in chart_candidates:
+        chart_obj = chart_lookup.get(chart_name.lower())
+        if not isinstance(chart_obj, dict):
+            continue
+        series_obj = chart_obj.get("Series", chart_obj.get("series", {}))
+        if not isinstance(series_obj, dict):
+            continue
+        series_lookup = {str(key).strip().lower(): value for key, value in series_obj.items()}
+        for series_name in series_candidates:
+            candidate = series_lookup.get(series_name.lower())
+            if not isinstance(candidate, dict):
+                continue
+            points = candidate.get("Values", candidate.get("values", []))
+            if isinstance(points, list) and points:
+                values = points
+                break
+        if values:
+            break
+
+    rows: list[dict[str, Any]] = []
+    for point in values:
+        if not isinstance(point, dict):
+            continue
+        raw_x = point.get("x", point.get("X"))
+        ts = _parse_lean_point_timestamp(raw_x)
+        if ts is None:
+            continue
+        raw_y = point.get("y", point.get("Y"))
+        if raw_y is None:
+            raw_y = point.get("close", point.get("Close"))
+        if raw_y is None:
+            raw_y = point.get("value", point.get("Value"))
+        try:
+            value = float(raw_y)
+        except (TypeError, ValueError):
+            continue
+        rows.append({"date": ts, "value": value})
+
+    if not rows:
+        return pd.DataFrame(columns=["date", "value"])
+    frame = pd.DataFrame(rows)
+    frame = frame.sort_values("date", kind="mergesort")
+    frame = frame.groupby("date", as_index=False)["value"].last()
+    return frame.reset_index(drop=True)
+
+
+def parse_lean_chart_series(result_payload: dict[str, Any]) -> dict[str, pd.DataFrame]:
+    charts_raw = result_payload.get("Charts", result_payload.get("charts", {}))
+    if not isinstance(charts_raw, dict):
+        empty = pd.DataFrame(columns=["date", "value"])
+        return {"strategy": empty.copy(), "benchmark": empty.copy()}
+
+    strategy_series = _extract_lean_series_dataframe(
+        charts_raw,
+        chart_candidates=("Strategy Equity", "Equity", "Portfolio Equity"),
+        series_candidates=("Equity", "Strategy Equity", "Performance"),
+    )
+    benchmark_series = _extract_lean_series_dataframe(
+        charts_raw,
+        chart_candidates=("Benchmark",),
+        series_candidates=("Benchmark", "Benchmark Performance"),
+    )
+    return {
+        "strategy": strategy_series,
+        "benchmark": benchmark_series,
+    }
+
+
+def _slice_period_frame(curve_df: pd.DataFrame, token: Any) -> tuple[str, pd.DataFrame]:
+    if isinstance(token, (int, np.integer)):
+        window = max(int(token), 1)
+        label = f"{window}D"
+        return label, curve_df.iloc[max(0, len(curve_df) - window) :].copy()
+
+    normalized = str(token).strip().upper()
+    if normalized == "ALL":
+        return "ALL", curve_df.copy()
+
+    end_date = pd.Timestamp(curve_df["date"].iloc[-1])
+    if normalized == "YTD":
+        start_date = pd.Timestamp(year=end_date.year, month=1, day=1)
+    elif normalized == "QTD":
+        quarter_month = ((end_date.month - 1) // 3) * 3 + 1
+        start_date = pd.Timestamp(year=end_date.year, month=quarter_month, day=1)
+    elif normalized == "MTD":
+        start_date = pd.Timestamp(year=end_date.year, month=end_date.month, day=1)
+    else:
+        raise ValueError(f"Unsupported period token: {token!r}")
+
+    sliced = curve_df[curve_df["date"] >= start_date].copy()
+    if sliced.empty:
+        sliced = curve_df.copy()
+    return normalized, sliced
+
+
+def build_period_return_comparison(
+    curve_df: pd.DataFrame,
+    *,
+    periods: list[Any] | tuple[Any, ...],
+) -> list[dict[str, Any]]:
+    if curve_df.empty:
+        return []
+    required = {"date", "strategy_index", "benchmark_index"}
+    missing = sorted(required.difference(curve_df.columns))
+    if missing:
+        raise ValueError(f"Curve frame is missing required columns: {', '.join(missing)}")
+
+    base = curve_df.copy()
+    base["date"] = pd.to_datetime(base["date"]).dt.normalize()
+    base = base.sort_values("date", kind="mergesort").drop_duplicates("date", keep="last")
+    base = base.reset_index(drop=True)
+
+    period_tokens: list[Any] = list(periods) if periods else [5, 20, 60, "YTD", "ALL"]
+    rows: list[dict[str, Any]] = []
+    for token in period_tokens:
+        label, sliced = _slice_period_frame(base, token)
+        if sliced.empty:
+            continue
+
+        strategy_start = float(sliced["strategy_index"].iloc[0])
+        strategy_end = float(sliced["strategy_index"].iloc[-1])
+        benchmark_start = float(sliced["benchmark_index"].iloc[0])
+        benchmark_end = float(sliced["benchmark_index"].iloc[-1])
+
+        strategy_return = strategy_end / max(strategy_start, 1e-12) - 1.0
+        benchmark_return = benchmark_end / max(benchmark_start, 1e-12) - 1.0
+        rows.append(
+            {
+                "period": label,
+                "start_date": str(pd.Timestamp(sliced["date"].iloc[0]).date()),
+                "end_date": str(pd.Timestamp(sliced["date"].iloc[-1]).date()),
+                "n_obs": int(len(sliced)),
+                "strategy_return": float(strategy_return),
+                "benchmark_return": float(benchmark_return),
+                "excess_return": float(strategy_return - benchmark_return),
+            },
+        )
+    return rows
+
+
+def _prepare_ledger_frame(ledger_df: pd.DataFrame) -> pd.DataFrame:
+    required_cols = {
+        "date",
+        "nav_before_trade",
+        "nav_after_trade",
+        "turnover_dollar",
+        "fees_dollar",
+    }
+    missing = sorted(required_cols.difference(ledger_df.columns))
+    if missing:
+        raise ValueError(f"Ledger CSV is missing required columns: {', '.join(missing)}")
+
+    frame = ledger_df.copy()
+    frame["date"] = pd.to_datetime(frame["date"]).dt.normalize()
+    frame = frame.sort_values("date", kind="mergesort")
+    frame = frame.drop_duplicates("date", keep="last")
+    for col in ("nav_before_trade", "nav_after_trade", "turnover_dollar", "fees_dollar"):
+        frame[col] = frame[col].astype(float)
+    frame["turnover_ratio"] = frame["turnover_dollar"] / frame["nav_before_trade"].abs().clip(lower=1e-12)
+    frame["fee_ratio"] = frame["fees_dollar"] / frame["nav_before_trade"].abs().clip(lower=1e-12)
+    return frame.reset_index(drop=True)
+
+
+def _escape_svg_text(value: str) -> str:
+    return str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _write_line_chart_svg(
+    *,
+    path: Path,
+    title: str,
+    x_labels: list[str],
+    series_payload: list[tuple[str, np.ndarray, str]],
+) -> None:
+    width = 980
+    height = 520
+    margin_left = 80
+    margin_right = 24
+    margin_top = 56
+    margin_bottom = 64
+
+    plot_left = float(margin_left)
+    plot_right = float(width - margin_right)
+    plot_top = float(margin_top)
+    plot_bottom = float(height - margin_bottom)
+    plot_width = max(plot_right - plot_left, 1.0)
+    plot_height = max(plot_bottom - plot_top, 1.0)
+
+    all_values: list[float] = []
+    sanitized_series: list[tuple[str, np.ndarray, str]] = []
+    for name, raw_values, color in series_payload:
+        values = np.asarray(raw_values, dtype=np.float64)
+        if values.size == 0:
+            continue
+        valid_values = values[np.isfinite(values)]
+        if valid_values.size == 0:
+            continue
+        all_values.extend(valid_values.tolist())
+        sanitized_series.append((name, values, color))
+
+    if not sanitized_series:
+        raise ValueError("Cannot draw line chart without valid series.")
+
+    y_min = float(min(all_values))
+    y_max = float(max(all_values))
+    if abs(y_max - y_min) < 1e-12:
+        y_min -= 0.5
+        y_max += 0.5
+    if y_min > 0.0:
+        y_min = 0.0
+
+    n_points = max(max(values.size for _, values, _ in sanitized_series), 1)
+
+    def to_x(index: int) -> float:
+        if n_points <= 1:
+            return plot_left + plot_width / 2.0
+        ratio = float(index) / float(n_points - 1)
+        return plot_left + ratio * plot_width
+
+    def to_y(value: float) -> float:
+        ratio = (float(value) - y_min) / (y_max - y_min)
+        return plot_bottom - ratio * plot_height
+
+    grid_lines: list[str] = []
+    for idx in range(6):
+        frac = idx / 5.0
+        y_val = y_min + (y_max - y_min) * frac
+        y = to_y(y_val)
+        grid_lines.append(
+            f'<line x1="{plot_left:.2f}" y1="{y:.2f}" x2="{plot_right:.2f}" y2="{y:.2f}" '
+            'stroke="#d7dde5" stroke-width="1" />',
+        )
+        grid_lines.append(
+            f'<text x="{plot_left - 8:.2f}" y="{y + 4:.2f}" text-anchor="end" '
+            'font-size="11" fill="#374151">'
+            f"{y_val:.2f}</text>",
+        )
+
+    line_paths: list[str] = []
+    for idx, (name, values, color) in enumerate(sanitized_series):
+        coords = [f"{to_x(i):.2f},{to_y(v):.2f}" for i, v in enumerate(values)]
+        line_paths.append(
+            f'<polyline fill="none" stroke="{color}" stroke-width="2.5" points="{" ".join(coords)}" />',
+        )
+        legend_y = plot_top + 16.0 + idx * 18.0
+        line_paths.append(
+            f'<line x1="{plot_left + 8:.2f}" y1="{legend_y:.2f}" x2="{plot_left + 30:.2f}" '
+            f'y2="{legend_y:.2f}" stroke="{color}" stroke-width="2.5" />',
+        )
+        line_paths.append(
+            f'<text x="{plot_left + 36:.2f}" y="{legend_y + 4:.2f}" font-size="12" fill="#111827">'
+            f"{_escape_svg_text(name)}</text>",
+        )
+
+    x_tick_specs = [
+        (0, x_labels[0] if x_labels else ""),
+        (max((n_points - 1) // 2, 0), x_labels[max((len(x_labels) - 1) // 2, 0)] if x_labels else ""),
+        (n_points - 1, x_labels[-1] if x_labels else ""),
+    ]
+    x_ticks: list[str] = []
+    for x_idx, label in x_tick_specs:
+        x = to_x(x_idx)
+        x_ticks.append(
+            f'<line x1="{x:.2f}" y1="{plot_bottom:.2f}" x2="{x:.2f}" y2="{plot_bottom + 6:.2f}" '
+            'stroke="#9ca3af" stroke-width="1" />',
+        )
+        x_ticks.append(
+            f'<text x="{x:.2f}" y="{plot_bottom + 22:.2f}" text-anchor="middle" '
+            'font-size="11" fill="#374151">'
+            f"{_escape_svg_text(label)}</text>",
+        )
+
+    svg_parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect x="0" y="0" width="100%" height="100%" fill="#ffffff" />',
+        f'<text x="{width / 2:.2f}" y="30" text-anchor="middle" font-size="18" fill="#111827">'
+        f"{_escape_svg_text(title)}</text>",
+        f'<line x1="{plot_left:.2f}" y1="{plot_top:.2f}" x2="{plot_left:.2f}" y2="{plot_bottom:.2f}" '
+        'stroke="#111827" stroke-width="1.2" />',
+        f'<line x1="{plot_left:.2f}" y1="{plot_bottom:.2f}" x2="{plot_right:.2f}" y2="{plot_bottom:.2f}" '
+        'stroke="#111827" stroke-width="1.2" />',
+        *grid_lines,
+        *line_paths,
+        *x_ticks,
+        '</svg>',
+    ]
+    path.write_text("\n".join(svg_parts) + "\n", encoding="utf-8")
+
+
+def _write_grouped_bar_chart_svg(
+    *,
+    path: Path,
+    title: str,
+    labels: list[str],
+    strategy_values: np.ndarray,
+    benchmark_values: np.ndarray,
+) -> None:
+    width = 980
+    height = 520
+    margin_left = 90
+    margin_right = 24
+    margin_top = 56
+    margin_bottom = 80
+
+    plot_left = float(margin_left)
+    plot_right = float(width - margin_right)
+    plot_top = float(margin_top)
+    plot_bottom = float(height - margin_bottom)
+    plot_width = max(plot_right - plot_left, 1.0)
+    plot_height = max(plot_bottom - plot_top, 1.0)
+
+    strategy_values = np.asarray(strategy_values, dtype=np.float64)
+    benchmark_values = np.asarray(benchmark_values, dtype=np.float64)
+    if strategy_values.size == 0 or benchmark_values.size == 0:
+        raise ValueError("Bar chart requires at least one value in each series.")
+
+    all_values = np.concatenate([strategy_values, benchmark_values, np.array([0.0], dtype=np.float64)])
+    y_min = float(np.nanmin(all_values))
+    y_max = float(np.nanmax(all_values))
+    if abs(y_max - y_min) < 1e-12:
+        y_min -= 1.0
+        y_max += 1.0
+
+    def to_y(value: float) -> float:
+        ratio = (float(value) - y_min) / (y_max - y_min)
+        return plot_bottom - ratio * plot_height
+
+    zero_y = to_y(0.0)
+    n = max(len(labels), 1)
+    group_width = plot_width / n
+    bar_width = group_width * 0.28
+
+    bars: list[str] = []
+    for idx, label in enumerate(labels):
+        center_x = plot_left + group_width * (idx + 0.5)
+        s_val = float(strategy_values[idx])
+        b_val = float(benchmark_values[idx])
+
+        s_top = to_y(max(s_val, 0.0))
+        s_bottom = to_y(min(s_val, 0.0))
+        b_top = to_y(max(b_val, 0.0))
+        b_bottom = to_y(min(b_val, 0.0))
+
+        bars.append(
+            f'<rect x="{center_x - bar_width - 2:.2f}" y="{s_top:.2f}" width="{bar_width:.2f}" '
+            f'height="{max(s_bottom - s_top, 1.0):.2f}" fill="#1f77b4" />',
+        )
+        bars.append(
+            f'<rect x="{center_x + 2:.2f}" y="{b_top:.2f}" width="{bar_width:.2f}" '
+            f'height="{max(b_bottom - b_top, 1.0):.2f}" fill="#ff7f0e" />',
+        )
+        bars.append(
+            f'<text x="{center_x:.2f}" y="{plot_bottom + 20:.2f}" text-anchor="middle" '
+            'font-size="11" fill="#374151">'
+            f"{_escape_svg_text(label)}</text>",
+        )
+
+    grid: list[str] = []
+    for idx in range(6):
+        frac = idx / 5.0
+        y_val = y_min + (y_max - y_min) * frac
+        y = to_y(y_val)
+        grid.append(
+            f'<line x1="{plot_left:.2f}" y1="{y:.2f}" x2="{plot_right:.2f}" y2="{y:.2f}" '
+            'stroke="#d7dde5" stroke-width="1" />',
+        )
+        grid.append(
+            f'<text x="{plot_left - 10:.2f}" y="{y + 4:.2f}" text-anchor="end" '
+            'font-size="11" fill="#374151">'
+            f"{y_val:.2f}%</text>",
+        )
+
+    svg_parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect x="0" y="0" width="100%" height="100%" fill="#ffffff" />',
+        f'<text x="{width / 2:.2f}" y="30" text-anchor="middle" font-size="18" fill="#111827">'
+        f"{_escape_svg_text(title)}</text>",
+        f'<line x1="{plot_left:.2f}" y1="{plot_top:.2f}" x2="{plot_left:.2f}" y2="{plot_bottom:.2f}" '
+        'stroke="#111827" stroke-width="1.2" />',
+        f'<line x1="{plot_left:.2f}" y1="{zero_y:.2f}" x2="{plot_right:.2f}" y2="{zero_y:.2f}" '
+        'stroke="#111827" stroke-width="1.2" />',
+        *grid,
+        *bars,
+        f'<rect x="{plot_left + 8:.2f}" y="{plot_top + 8:.2f}" width="10" height="10" fill="#1f77b4" />',
+        f'<text x="{plot_left + 24:.2f}" y="{plot_top + 17:.2f}" font-size="12" fill="#111827">Strategy</text>',
+        f'<rect x="{plot_left + 102:.2f}" y="{plot_top + 8:.2f}" width="10" height="10" fill="#ff7f0e" />',
+        f'<text x="{plot_left + 118:.2f}" y="{plot_top + 17:.2f}" font-size="12" fill="#111827">Benchmark</text>',
+        '</svg>',
+    ]
+    path.write_text("\n".join(svg_parts) + "\n", encoding="utf-8")
+
+
 def _compute_max_drawdown(nav_series: np.ndarray) -> float:
     series = np.asarray(nav_series, dtype=np.float64)
     if series.size == 0:
@@ -4916,6 +5384,336 @@ def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
     )
 
 
+def run_production_report(config: dict[str, Any], *, dry_run: bool) -> None:
+    seed = int(config.get("seed", 20260303))
+    input_cfg = dict(config.get("input", {}))
+    report_cfg = dict(config.get("report", {}))
+    run_cfg = dict(config.get("run", {}))
+
+    phase_b_report_path = _resolve_phase_b_report_path(input_cfg)
+    with phase_b_report_path.open("r", encoding="utf-8") as fp:
+        phase_b_payload = json.load(fp) or {}
+
+    track_report_raw = phase_b_payload.get("track_report_path")
+    if not track_report_raw:
+        raise ValueError(f"Phase-B report does not contain track_report_path: {phase_b_report_path}")
+    track_report_path = Path(str(track_report_raw))
+    if not track_report_path.is_absolute():
+        track_report_path = phase_b_report_path.parent / track_report_path
+    if not track_report_path.exists():
+        raise FileNotFoundError(f"Phase-B track report does not exist: {track_report_path}")
+
+    with track_report_path.open("r", encoding="utf-8") as fp:
+        track_payload = json.load(fp) or {}
+    artifacts = dict(track_payload.get("artifacts", {}))
+
+    lean_ledger_path = _resolve_artifact_path(
+        artifacts.get("lean_ledger"),
+        base_dir=track_report_path.parent,
+        label="lean_ledger",
+    )
+    local_ledger_path = _resolve_artifact_path(
+        artifacts.get("local_ledger"),
+        base_dir=track_report_path.parent,
+        label="local_ledger",
+    )
+
+    lean_ledger = _prepare_ledger_frame(pd.read_csv(lean_ledger_path))
+    local_ledger = _prepare_ledger_frame(pd.read_csv(local_ledger_path))
+
+    strategy_source = str(report_cfg.get("strategy_source", "lean_ledger")).strip().lower()
+    if strategy_source == "local_ledger":
+        strategy_frame = local_ledger.copy()
+    else:
+        strategy_source = "lean_ledger"
+        strategy_frame = lean_ledger.copy()
+
+    benchmark_mode = str(report_cfg.get("benchmark_mode", "local_ledger")).strip().lower()
+    benchmark_source = "cash"
+    benchmark_nav = pd.Series(
+        np.full(len(strategy_frame), float(strategy_frame["nav_after_trade"].iloc[0]), dtype=np.float64),
+        index=strategy_frame.index,
+    )
+    optional_lean_benchmark = pd.DataFrame(columns=["date", "value"])
+    optional_lean_strategy = pd.DataFrame(columns=["date", "value"])
+    lean_result_path: Path | None = None
+
+    if benchmark_mode == "local_ledger":
+        benchmark_source = "local_ledger"
+        local_by_date = local_ledger.set_index("date")
+        benchmark_nav = strategy_frame["date"].map(local_by_date["nav_after_trade"])
+        benchmark_nav = benchmark_nav.astype(float).ffill().bfill()
+    elif benchmark_mode == "lean_json":
+        lean_result_path = _resolve_optional_lean_result_path(input_cfg)
+        if lean_result_path is not None:
+            with lean_result_path.open("r", encoding="utf-8") as fp:
+                lean_result_payload = json.load(fp) or {}
+            parsed_series = parse_lean_chart_series(lean_result_payload)
+            optional_lean_strategy = parsed_series["strategy"]
+            optional_lean_benchmark = parsed_series["benchmark"]
+            if not optional_lean_benchmark.empty:
+                benchmark_series = optional_lean_benchmark.copy()
+                benchmark_series["benchmark_index"] = (
+                    benchmark_series["value"] / max(float(benchmark_series["value"].iloc[0]), 1e-12)
+                )
+                strategy_dates = strategy_frame[["date"]].sort_values("date")
+                benchmark_aligned = pd.merge_asof(
+                    strategy_dates,
+                    benchmark_series[["date", "benchmark_index"]].sort_values("date"),
+                    on="date",
+                    direction="backward",
+                )
+                benchmark_aligned["benchmark_index"] = benchmark_aligned["benchmark_index"].ffill().fillna(1.0)
+                benchmark_nav = (
+                    benchmark_aligned["benchmark_index"]
+                    * float(strategy_frame["nav_after_trade"].iloc[0])
+                )
+                benchmark_source = "lean_json_benchmark"
+            else:
+                benchmark_source = "cash"
+                benchmark_nav = pd.Series(
+                    np.full(len(strategy_frame), float(strategy_frame["nav_after_trade"].iloc[0]), dtype=np.float64),
+                    index=strategy_frame.index,
+                )
+        else:
+            benchmark_source = "cash"
+    else:
+        benchmark_mode = "cash"
+
+    curve_df = pd.DataFrame(
+        {
+            "date": strategy_frame["date"],
+            "strategy_nav": strategy_frame["nav_after_trade"].astype(float),
+            "benchmark_nav": benchmark_nav.astype(float),
+        },
+    )
+    curve_df = curve_df.sort_values("date", kind="mergesort").reset_index(drop=True)
+    curve_df["benchmark_nav"] = curve_df["benchmark_nav"].ffill().bfill()
+    strategy_start_nav = max(float(curve_df["strategy_nav"].iloc[0]), 1e-12)
+    benchmark_start_nav = max(float(curve_df["benchmark_nav"].iloc[0]), 1e-12)
+    curve_df["strategy_index"] = curve_df["strategy_nav"] / strategy_start_nav
+    curve_df["benchmark_index"] = curve_df["benchmark_nav"] / benchmark_start_nav
+    curve_df["excess_index"] = curve_df["strategy_index"] - curve_df["benchmark_index"]
+
+    periods_cfg = report_cfg.get("periods", [5, 20, 60, "YTD", "ALL"])
+    periods = list(periods_cfg) if isinstance(periods_cfg, (list, tuple)) else [periods_cfg]
+    period_comparison = build_period_return_comparison(curve_df, periods=periods)
+    if not period_comparison:
+        period_comparison = build_period_return_comparison(curve_df, periods=["ALL"])
+
+    strategy_nav = curve_df["strategy_nav"].to_numpy(dtype=np.float64)
+    benchmark_nav_array = curve_df["benchmark_nav"].to_numpy(dtype=np.float64)
+    if strategy_nav.size >= 2:
+        strategy_log_returns = np.log(
+            np.maximum(strategy_nav[1:], 1e-12) / np.maximum(strategy_nav[:-1], 1e-12),
+        )
+        benchmark_log_returns = np.log(
+            np.maximum(benchmark_nav_array[1:], 1e-12) / np.maximum(benchmark_nav_array[:-1], 1e-12),
+        )
+    else:
+        strategy_log_returns = np.asarray([], dtype=np.float64)
+        benchmark_log_returns = np.asarray([], dtype=np.float64)
+
+    n_days = int(len(curve_df))
+    initial_nav = float(strategy_frame["nav_before_trade"].iloc[0])
+    final_nav = float(strategy_nav[-1])
+    total_return = final_nav / max(initial_nav, 1e-12) - 1.0
+    benchmark_final_nav = float(benchmark_nav_array[-1])
+    benchmark_total_return = benchmark_final_nav / max(float(curve_df["benchmark_nav"].iloc[0]), 1e-12) - 1.0
+    cagr = float(np.exp(float(strategy_log_returns.sum()) * (252.0 / max(n_days, 1))) - 1.0)
+    annualized_volatility = (
+        float(np.sqrt(252.0) * float(strategy_log_returns.std(ddof=1)))
+        if strategy_log_returns.size >= 2
+        else 0.0
+    )
+    sharpe = _compute_val_sharpe(strategy_log_returns)
+    max_drawdown = _compute_max_drawdown(strategy_nav)
+
+    turnover_ratio = strategy_frame["turnover_ratio"].to_numpy(dtype=np.float64)
+    fee_ratio = strategy_frame["fee_ratio"].to_numpy(dtype=np.float64)
+    total_turnover_dollar = float(strategy_frame["turnover_dollar"].sum())
+    total_fees_dollar = float(strategy_frame["fees_dollar"].sum())
+    avg_turnover_ratio = float(np.mean(turnover_ratio)) if turnover_ratio.size > 0 else 0.0
+    p95_turnover_ratio = float(np.percentile(turnover_ratio, 95)) if turnover_ratio.size > 0 else 0.0
+    avg_fee_bps = float(np.mean(fee_ratio) * 10_000.0) if fee_ratio.size > 0 else 0.0
+    friction_loss_pct_nav = float(total_fees_dollar / max(initial_nav, 1e-12) * 100.0)
+    execution_drag_dollar = float(benchmark_final_nav - final_nav)
+    execution_drag_pct = float((benchmark_total_return - total_return) * 100.0)
+
+    turnover_monthly = strategy_frame.copy()
+    turnover_monthly["month"] = turnover_monthly["date"].dt.to_period("M").astype(str)
+    turnover_monthly_summary = (
+        turnover_monthly.groupby("month", as_index=False)
+        .agg(
+            days=("date", "count"),
+            turnover_dollar=("turnover_dollar", "sum"),
+            fees_dollar=("fees_dollar", "sum"),
+            avg_turnover_ratio=("turnover_ratio", "mean"),
+            avg_fee_bps=("fee_ratio", lambda s: float(np.mean(s) * 10_000.0)),
+        )
+        .sort_values("month", kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_cfg.get("output_dir", "runs/reports")) / run_id
+    if not run_dir.is_absolute():
+        run_dir = PROJECT_ROOT / run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    equity_curve_csv = run_dir / "production_equity_curve.csv"
+    curve_output = curve_df.copy()
+    curve_output["date"] = curve_output["date"].dt.strftime("%Y-%m-%d")
+    curve_output.to_csv(equity_curve_csv, index=False)
+
+    period_csv = run_dir / "production_period_comparison.csv"
+    pd.DataFrame(period_comparison).to_csv(period_csv, index=False)
+
+    turnover_csv = run_dir / "production_turnover_summary.csv"
+    turnover_monthly_summary.to_csv(turnover_csv, index=False)
+
+    equity_curve_svg = run_dir / "equity_curve.svg"
+    x_labels = curve_df["date"].dt.strftime("%Y-%m-%d").tolist()
+    _write_line_chart_svg(
+        path=equity_curve_svg,
+        title="Production Equity Curve (Strategy vs Benchmark)",
+        x_labels=x_labels,
+        series_payload=[
+            ("Strategy", curve_df["strategy_index"].to_numpy(dtype=np.float64), "#1f77b4"),
+            ("Benchmark", curve_df["benchmark_index"].to_numpy(dtype=np.float64), "#ff7f0e"),
+        ],
+    )
+
+    period_svg = run_dir / "period_benchmark_comparison.svg"
+    labels = [str(item["period"]) for item in period_comparison]
+    strategy_vals = np.asarray([float(item["strategy_return"]) * 100.0 for item in period_comparison])
+    benchmark_vals = np.asarray([float(item["benchmark_return"]) * 100.0 for item in period_comparison])
+    _write_grouped_bar_chart_svg(
+        path=period_svg,
+        title="Period Return Comparison (%)",
+        labels=labels,
+        strategy_values=strategy_vals,
+        benchmark_values=benchmark_vals,
+    )
+
+    source_manifest = phase_b_payload.get("manifest", {})
+    data_version = str(
+        run_cfg.get("data_version", source_manifest.get("data_version", "sp100_phase_b_raw_v1")),
+    )
+    fee_schedule_id = str(
+        run_cfg.get("fee_schedule_id", source_manifest.get("fee_schedule_id", "Moomoo_US_2025_08")),
+    )
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase4_production_report",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+    )
+
+    summary_metrics = {
+        "n_days": n_days,
+        "initial_nav": float(initial_nav),
+        "final_nav": float(final_nav),
+        "total_return": float(total_return),
+        "benchmark_total_return": float(benchmark_total_return),
+        "excess_return": float(total_return - benchmark_total_return),
+        "cagr": float(cagr),
+        "annualized_volatility": float(annualized_volatility),
+        "sharpe": float(sharpe),
+        "max_drawdown": float(max_drawdown),
+    }
+
+    turnover_stats = {
+        "total_turnover_dollar": float(total_turnover_dollar),
+        "total_fees_dollar": float(total_fees_dollar),
+        "avg_turnover_ratio": float(avg_turnover_ratio),
+        "p95_turnover_ratio": float(p95_turnover_ratio),
+        "avg_daily_fee_bps": float(avg_fee_bps),
+        "friction_loss_pct_nav": float(friction_loss_pct_nav),
+        "execution_drag_dollar": float(execution_drag_dollar),
+        "execution_drag_pct": float(execution_drag_pct),
+    }
+
+    report_payload = {
+        "manifest": manifest,
+        "dry_run": bool(dry_run),
+        "source_phase_b_report": str(phase_b_report_path),
+        "source_track_report": str(track_report_path),
+        "source_lean_ledger": str(lean_ledger_path),
+        "source_local_ledger": str(local_ledger_path),
+        "source_lean_result_json": None if lean_result_path is None else str(lean_result_path),
+        "strategy_source": strategy_source,
+        "benchmark_mode": benchmark_mode,
+        "benchmark_source": benchmark_source,
+        "summary_metrics": summary_metrics,
+        "turnover_stats": turnover_stats,
+        "period_comparison": period_comparison,
+        "artifacts": {
+            "equity_curve_csv": str(equity_curve_csv),
+            "period_comparison_csv": str(period_csv),
+            "turnover_summary_csv": str(turnover_csv),
+            "equity_curve_svg": str(equity_curve_svg),
+            "period_comparison_svg": str(period_svg),
+        },
+        "phase_b_metrics": phase_b_payload.get("paper_metrics", {}),
+        "track_metrics": track_payload.get("metrics", {}),
+        "lean_chart_points": {
+            "strategy": int(len(optional_lean_strategy)),
+            "benchmark": int(len(optional_lean_benchmark)),
+        },
+    }
+
+    report_path = run_dir / "production_report.json"
+    with report_path.open("w", encoding="utf-8") as fp:
+        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
+
+    manifest_path = run_dir / "run_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fp:
+        json.dump(manifest, fp, ensure_ascii=True, indent=2)
+
+    markdown_path = run_dir / "production_report.md"
+    markdown_lines = [
+        "# Production Report",
+        "",
+        f"- source_phase_b_report: `{phase_b_report_path}`",
+        f"- source_track_report: `{track_report_path}`",
+        f"- strategy_source: `{strategy_source}`",
+        f"- benchmark_source: `{benchmark_source}`",
+        "",
+        "## Metrics",
+        "",
+        "| metric | value |",
+        "| --- | ---: |",
+        f"| total_return | {summary_metrics['total_return']:.6f} |",
+        f"| benchmark_total_return | {summary_metrics['benchmark_total_return']:.6f} |",
+        f"| excess_return | {summary_metrics['excess_return']:.6f} |",
+        f"| sharpe | {summary_metrics['sharpe']:.6f} |",
+        f"| max_drawdown | {summary_metrics['max_drawdown']:.6f} |",
+        f"| total_fees_dollar | {turnover_stats['total_fees_dollar']:.6f} |",
+        f"| avg_turnover_ratio | {turnover_stats['avg_turnover_ratio']:.6f} |",
+        "",
+        "## Artifacts",
+        "",
+        f"- equity curve: `{equity_curve_svg}`",
+        f"- period comparison: `{period_svg}`",
+        f"- equity curve csv: `{equity_curve_csv}`",
+        f"- turnover summary csv: `{turnover_csv}`",
+        "",
+    ]
+    markdown_path.write_text("\n".join(markdown_lines), encoding="utf-8")
+
+    print(
+        "PRODUCTION_REPORT "
+        f"n_days={n_days} "
+        f"strategy_total_return={total_return:.6f} "
+        f"benchmark_total_return={benchmark_total_return:.6f} "
+        f"total_fees_dollar={total_fees_dollar:.6f} "
+        f"report={report_path}",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Training entrypoint")
     parser.add_argument(
@@ -4965,6 +5763,9 @@ def main() -> None:
         return
     if runner == "phase_b_paper_trading":
         run_phase_b_paper_trading(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "production_report":
+        run_production_report(config=config, dry_run=bool(args.dry_run))
         return
     raise ValueError(f"Unknown runner: {runner}")
 

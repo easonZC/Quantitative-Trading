@@ -5,7 +5,7 @@
 > 2. **禁止自造任务**：你只负责解决当前的具体目标。当目标达成，立刻停止。严禁为了显示工作量而自己主动发散去检查其他代码！
 
 ## 当前正在攻克的 TODO
-- Phase 4 - 4.5 投产报告提取 (Production Report)
+- Phase 4 - 4.6 成果总结 (Results Conclusion)
 
 ## 工作进度草稿 / Checkpoints
 - 开始新的自动化流程
@@ -24,6 +24,7 @@
 - 2026-03-03: 完成 Phase 4 的 `4.2 物理摩擦参数标定 (K_live 与 rebalance_band)`，在 `src/train.py` 新增 `physical_friction_calibration` 入口与候选聚合评分（订单数+失败率），新增配置 `conf/train/physical_friction_calibration.yaml`（强制 pre-2024 Val 窗口）与测试 `tests/test_friction_calibration.py`；执行 `python -m src.train --config conf/train/physical_friction_calibration.yaml --dry-run`（run: `runs/friction_calibration/20260303-111751`，best=`K_live=8, band_weight=0.005, band_notional=25`，`avg_orders_per_day=0.7125`, `execution_failure_rate=0.028571`）与 `pytest -q` (28 passed, 2 skipped)。
 - 2026-03-03: 完成 Phase 4 的 `4.3 四轨矩阵 LEAN 终极回测`，在 `src/train.py` 新增 `four_track_lean_final_backtest` 入口（从 `best_models_report` 读取 4 强模型，加载 `friction_calibration_report` 锁定 `K_live/band_weight/band_notional`，在 `2024-01-01~2026-02-20` 盲区执行四轨回测并导出每轨战报+总榜），新增配置 `conf/train/four_track_lean_final_backtest.yaml` 与测试 `tests/test_four_track_final_backtest.py`；执行 `python -m src.train --config conf/train/four_track_lean_final_backtest.yaml --dry-run`（run: `runs/reports/20260303-113233`）和 `PYTHONPATH=.venv/lib/python3.11/site-packages:$PYTHONPATH python -m src.train --config conf/train/four_track_lean_final_backtest.yaml`（run: `runs/reports/20260303-113246`，best=`non_diffusion_r1_Mamba-Attn-EntmaxHard_ppo`, `sharpe=0.436015`, `total_return=0.224530`），并通过 `pytest -q` (30 passed, 2 skipped)。
 - 2026-03-03: 完成 Phase 4 的 `4.4 切入实盘模拟模式 (Phase B)`，在 `src/train.py` 新增 `phase_b_paper_trading` 入口（强制校验 `price_mode_bt=raw/price_mode_exec=raw`，切换 `execution_mode=PSEUDO_MOC_FRACTIONAL` 并基于四轨冠军+锁定摩擦参数执行纸盘回放），新增配置 `conf/train/phase_b_paper_trading.yaml` 与测试 `tests/test_phase_b_paper_trading.py`；执行 `python -m src.train --config conf/train/phase_b_paper_trading.yaml --dry-run`（run: `runs/paper_trading/20260303-114114`，model=`non_diffusion_r1_Mamba-Attn-EntmaxHard_ppo`, `sharpe=16.192667`, `total_return=0.106431`）并通过 `pytest -q` (33 passed, 2 skipped)。
+- 2026-03-03: 完成 Phase 4 的 `4.5 投产报告提取 (Production Report)`，在 `src/train.py` 新增 `production_report` 入口（解析 `phase_b_paper_trading_report.json` + `track_report.json` + LEAN Chart JSON，导出 `equity_curve.svg`、`period_benchmark_comparison.svg`、月度换手/摩擦统计 CSV 与 `production_report.json/.md`），新增配置 `conf/train/production_report.yaml` 与测试 `tests/test_production_report.py`；执行 `python -m src.train --config conf/train/production_report.yaml --dry-run`（run: `runs/reports/20260303-115425`，`strategy_total_return=0.104168`, `benchmark_total_return=0.106676`, `total_fees_dollar=12.743018`）并通过 `pytest -q` (36 passed, 2 skipped)。
 
 ## 接下来的任务 (Next Actions)
-- 继续 TODO.md 的下一项：4.5 投产报告提取 (Production Report)
+- 继续 TODO.md 的下一项：4.6 成果总结 (Results Conclusion)
