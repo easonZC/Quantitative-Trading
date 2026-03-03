@@ -13,7 +13,7 @@
 - [x] **1.3 核心 Gymnasium Env 组装**：继承 `gymnasium.Env`。根据传入的 `execution_mode` (EOD/INTRADAY) 组织 `obs` 数据，实现账本逻辑 `NAV_t` (考虑碎股与实盘手续费)，输出标准交互元组。
 
 ## Phase 2: 模型库与首轮贯通 (MVP & Baseline 3x3x2)
-- [ ] **2.1 基础模型类编写**：在 `src/models/` 编写 `BaseTemporalEncoder`, `BaseCrossAssetMixer`, `BasePolicyHead`。记得 `N+1` Cash token 的拼接。
+- [x] **2.1 基础模型类编写**：在 `src/models/` 编写 `BaseTemporalEncoder`, `BaseCrossAssetMixer`, `BasePolicyHead`。记得 `N+1` Cash token 的拼接。
   **[Agent 必读指南]**: 请强行参考查阅 `[docs/CROSS_ASSET_MIXER.md]` 了解具体张量形状与 Mask 传递要求，绝不可自己发明网络接口！
 - [ ] **2.2 环境与大模型打通 Sanity Check (C1)**：跑 `TCN + SAC`，从头到尾完成一次 `env.step` 更新循环，确认无 Shape mismatch 并能打印 loss。
   **[Agent 必读指南]**: 注意结合 `[docs/MODEL_ZOO.md]` 里给出的默认 TCN 推荐结构。
