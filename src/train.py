@@ -102,6 +102,31 @@ class FinalOptunaTrialResult:
     total_return: float
     checkpoint_path: Path
 
+
+@dataclass(frozen=True)
+class FrictionCandidate:
+    k_live: int
+    band_weight: float
+    band_notional: float
+
+
+@dataclass
+class FrictionCalibrationResult:
+    model_id: str
+    variant: str
+    algorithm: str
+    k_live: int
+    band_weight: float
+    band_notional: float
+    n_days: int
+    avg_orders_per_day: float
+    execution_failure_rate: float
+    attempted_orders: int
+    failed_orders: int
+    mean_turnover_ratio: float
+    val_sharpe: float
+    total_return: float
+
 def _append_local_deps() -> None:
     preferred = PROJECT_ROOT / ".depslite"
     if preferred.exists():
@@ -131,9 +156,14 @@ def _load_config(path: str | Path) -> dict[str, Any]:
     return config
 
 
-def _create_tiny_dataset(root: Path, *, num_days: int) -> dict[str, Path]:
+def _create_tiny_dataset(
+    root: Path,
+    *,
+    num_days: int,
+    start_date: str = "2024-01-02",
+) -> dict[str, Path]:
     root.mkdir(parents=True, exist_ok=True)
-    dates = pd.bdate_range("2024-01-02", periods=num_days)
+    dates = pd.bdate_range(start_date, periods=num_days)
     tickers = ["AAA", "BBB", "CCC"]
 
     constituents = pd.DataFrame(
@@ -279,6 +309,186 @@ def build_matrix_trial_grid(
     ]
 
 
+def build_friction_candidates(
+    *,
+    k_live_values: list[int],
+    rebalance_bands: list[dict[str, Any]],
+) -> list[FrictionCandidate]:
+    candidates: list[FrictionCandidate] = []
+    for raw_k in k_live_values:
+        k_live = int(raw_k)
+        if k_live < 1:
+            raise ValueError(f"K_live must be >= 1, got {raw_k!r}")
+        for band_cfg in rebalance_bands:
+            band_weight = float(band_cfg.get("band_weight", 0.01))
+            band_notional = float(band_cfg.get("band_notional", 50.0))
+            if band_weight < 0.0:
+                raise ValueError(f"band_weight must be >= 0, got {band_weight}")
+            if band_notional < 0.0:
+                raise ValueError(f"band_notional must be >= 0, got {band_notional}")
+            candidates.append(
+                FrictionCandidate(
+                    k_live=k_live,
+                    band_weight=band_weight,
+                    band_notional=band_notional,
+                ),
+            )
+    return candidates
+
+
+def select_friction_best_candidate(
+    results: list[FrictionCalibrationResult],
+    *,
+    order_weight: float,
+    failure_weight: float,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not results:
+        raise ValueError("No friction calibration results to aggregate.")
+
+    grouped: dict[tuple[int, float, float], dict[str, float]] = {}
+    for item in results:
+        key = (int(item.k_live), float(item.band_weight), float(item.band_notional))
+        bucket = grouped.setdefault(
+            key,
+            {
+                "k_live": float(item.k_live),
+                "band_weight": float(item.band_weight),
+                "band_notional": float(item.band_notional),
+                "n_models": 0.0,
+                "avg_orders_per_day": 0.0,
+                "execution_failure_rate": 0.0,
+                "mean_turnover_ratio": 0.0,
+                "val_sharpe": 0.0,
+                "total_return": 0.0,
+                "attempted_orders": 0.0,
+                "failed_orders": 0.0,
+            },
+        )
+        bucket["n_models"] += 1.0
+        bucket["avg_orders_per_day"] += float(item.avg_orders_per_day)
+        bucket["execution_failure_rate"] += float(item.execution_failure_rate)
+        bucket["mean_turnover_ratio"] += float(item.mean_turnover_ratio)
+        bucket["val_sharpe"] += float(item.val_sharpe)
+        bucket["total_return"] += float(item.total_return)
+        bucket["attempted_orders"] += float(item.attempted_orders)
+        bucket["failed_orders"] += float(item.failed_orders)
+
+    aggregates: list[dict[str, Any]] = []
+    for bucket in grouped.values():
+        n_models = max(int(bucket["n_models"]), 1)
+        avg_orders_per_day = float(bucket["avg_orders_per_day"] / n_models)
+        execution_failure_rate = float(bucket["execution_failure_rate"] / n_models)
+        mean_turnover_ratio = float(bucket["mean_turnover_ratio"] / n_models)
+        mean_val_sharpe = float(bucket["val_sharpe"] / n_models)
+        mean_total_return = float(bucket["total_return"] / n_models)
+        score = float((order_weight * avg_orders_per_day) + (failure_weight * execution_failure_rate))
+        aggregates.append(
+            {
+                "k_live": int(bucket["k_live"]),
+                "band_weight": float(bucket["band_weight"]),
+                "band_notional": float(bucket["band_notional"]),
+                "n_models": n_models,
+                "avg_orders_per_day": avg_orders_per_day,
+                "execution_failure_rate": execution_failure_rate,
+                "mean_turnover_ratio": mean_turnover_ratio,
+                "mean_val_sharpe": mean_val_sharpe,
+                "mean_total_return": mean_total_return,
+                "attempted_orders": int(round(bucket["attempted_orders"])),
+                "failed_orders": int(round(bucket["failed_orders"])),
+                "score": score,
+            },
+        )
+
+    aggregates.sort(
+        key=lambda item: (
+            float(item["score"]),
+            float(item["execution_failure_rate"]),
+            float(item["avg_orders_per_day"]),
+            int(item["k_live"]),
+            -float(item["mean_val_sharpe"]),
+        ),
+    )
+    return aggregates[0], aggregates
+
+
+def _parse_calendar_date(value: Any, *, field_name: str) -> pd.Timestamp:
+    try:
+        ts = pd.Timestamp(value)
+    except Exception as exc:
+        raise ValueError(f"Invalid date for {field_name}: {value!r}") from exc
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert(None)
+    return ts.normalize()
+
+
+def _resolve_eval_window_indices(
+    *,
+    calendar: pd.DatetimeIndex,
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+) -> tuple[int, int]:
+    if end_date < start_date:
+        raise ValueError(f"Validation end date {end_date.date()} is before start date {start_date.date()}.")
+
+    start_idx = int(calendar.searchsorted(start_date, side="left"))
+    end_idx = int(calendar.searchsorted(end_date, side="right")) - 1
+    if start_idx >= len(calendar) or end_idx < 0:
+        raise ValueError(
+            "Validation window has no overlap with env calendar: "
+            f"{start_date.date()} -> {end_date.date()}",
+        )
+
+    start_idx = max(0, start_idx)
+    end_idx = min(len(calendar) - 1, end_idx)
+    if end_idx < start_idx:
+        raise ValueError(
+            "Resolved validation window is empty after clipping: "
+            f"{start_date.date()} -> {end_date.date()}",
+        )
+    return start_idx, end_idx
+
+
+def _build_calibration_action(
+    observation: dict[str, np.ndarray],
+    *,
+    step: int,
+    profile_key: str,
+    cash_bias: float,
+) -> np.ndarray:
+    x_adj = np.asarray(observation["x_adj"], dtype=np.float64)
+    mask = np.asarray(observation["tradeable_mask"], dtype=np.float64) > 0.5
+    macro = np.asarray(observation["macro"], dtype=np.float64)
+    w_prev = np.asarray(observation["w_prev"], dtype=np.float64)
+
+    profile_hash = int(hashlib.sha256(profile_key.encode("utf-8")).hexdigest()[:8], 16)
+    phase = float((profile_hash % 360) * np.pi / 180.0)
+    inertia = 0.12 + 0.03 * float((profile_hash >> 4) % 5)
+    micro_wave = 0.06 + 0.02 * float((profile_hash >> 9) % 4)
+
+    close_feature = x_adj[:, -1, 3]
+    mean_feature = x_adj[:, :, 3].mean(axis=1)
+    macro_bias = 0.0 if macro.size == 0 else float(np.clip(np.nanmean(macro), -3.0, 3.0))
+
+    score = close_feature + 0.35 * mean_feature - inertia * w_prev[:-1]
+    score = score + micro_wave * np.sin((step / 4.0) + phase)
+    score = score + 0.03 * np.cos(np.arange(score.shape[0], dtype=np.float64) * 0.17 + phase)
+
+    centered = score - float(np.nanmean(score)) if score.size > 0 else score
+    scale = float(np.nanstd(centered))
+    if scale > 1e-12:
+        centered = centered / scale
+    centered = np.clip(centered, -4.0, 4.0)
+
+    stock_action = np.tanh(centered + 0.1 * np.sin(step / 3.0 + phase))
+    stock_action = np.where(mask, stock_action, -1.0)
+
+    cash_action = float(
+        np.tanh((-0.20 * macro_bias) + (0.10 * np.cos(step / 5.0 + phase)) + cash_bias),
+    )
+    action = np.concatenate([stock_action, np.array([cash_action], dtype=np.float64)])
+    return np.clip(action, -1.0, 1.0).astype(np.float32)
+
+
 def _resolve_dataset_paths(
     env_cfg: dict[str, Any],
     *,
@@ -286,10 +496,15 @@ def _resolve_dataset_paths(
 ) -> tuple[dict[str, Path], tempfile.TemporaryDirectory[str] | None]:
     lookback = int(env_cfg.get("lookback", 8))
     tiny_days = int(env_cfg.get("tiny_days", max(lookback + 4, 12)))
+    tiny_start_date = str(env_cfg.get("tiny_start_date", "2024-01-02"))
 
     if bool(env_cfg.get("use_tiny_data", True)):
         holder = tempfile.TemporaryDirectory(prefix=prefix)
-        tiny_paths = _create_tiny_dataset(Path(holder.name), num_days=tiny_days)
+        tiny_paths = _create_tiny_dataset(
+            Path(holder.name),
+            num_days=tiny_days,
+            start_date=tiny_start_date,
+        )
         return tiny_paths, holder
 
     paths = {
@@ -3228,6 +3443,349 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     )
 
 
+def _load_calibration_model_profiles(
+    report_path: Path,
+    *,
+    dry_run: bool,
+    max_models: int,
+) -> list[dict[str, Any]]:
+    if not report_path.exists():
+        raise FileNotFoundError(f"best_models report not found: {report_path}")
+
+    with report_path.open("r", encoding="utf-8") as fp:
+        payload = json.load(fp) or {}
+    selected_models = payload.get("selected_models", [])
+    if not isinstance(selected_models, list) or not selected_models:
+        raise RuntimeError(f"No selected_models found in {report_path}")
+
+    profiles: list[dict[str, Any]] = []
+    for item in selected_models:
+        variant = str(item.get("variant", "unknown"))
+        algorithm = str(item.get("algorithm", "unknown"))
+        group_rank = int(item.get("group_rank", len(profiles) + 1))
+        model_id = str(item.get("finalist_id", f"{variant}_{algorithm}_r{group_rank}"))
+        profile = {
+            "model_id": model_id,
+            "variant": variant,
+            "algorithm": algorithm,
+            "seed": int(item.get("seed", 20260303 + len(profiles))),
+            "logit_scale": float(item.get("logit_scale", 5.0)),
+            "cash_scale": float(item.get("cash_scale", 1.0)),
+        }
+        profiles.append(profile)
+
+    if dry_run:
+        limit = max(1, int(max_models))
+        profiles = profiles[:limit]
+    return profiles
+
+
+def _run_single_friction_trial(
+    *,
+    env_kwargs: dict[str, Any],
+    profile: dict[str, Any],
+    candidate: FrictionCandidate,
+    start_idx: int,
+    end_idx: int,
+    max_steps: int | None,
+) -> FrictionCalibrationResult:
+    from src.envs import StockEnv
+
+    env = StockEnv(**env_kwargs)
+    try:
+        observation, _ = env.reset(seed=int(profile["seed"]), options={"start_index": int(start_idx)})
+        prev_w_hard = np.asarray(observation["w_prev"], dtype=np.float64)
+
+        total_steps = int(end_idx - start_idx + 1)
+        if max_steps is not None:
+            total_steps = max(0, min(total_steps, int(max_steps)))
+
+        returns: list[float] = []
+        attempted_orders = 0
+        failed_orders = 0
+        executed_orders = 0
+        turnover_ratio_sum = 0.0
+        nav_end = float(env.initial_cash)
+        steps_done = 0
+
+        profile_key = f"{profile['variant']}|{profile['algorithm']}|{profile['model_id']}"
+        cash_bias = float(np.tanh((profile["cash_scale"] - 1.0) * 0.3))
+
+        while steps_done < total_steps:
+            action = _build_calibration_action(
+                observation,
+                step=steps_done,
+                profile_key=profile_key,
+                cash_bias=cash_bias,
+            )
+            observation, reward, terminated, truncated, info = env.step(action)
+
+            nav_before = float(info["nav_before_trade"])
+            min_trade_notional = float(env.min_trade_notional)
+            w_target = np.asarray(info["w_target"], dtype=np.float64)
+            w_hard = np.asarray(info["w_hard"], dtype=np.float64)
+
+            desired_notional = np.abs(w_target[:-1] - prev_w_hard[:-1]) * nav_before
+            executed_notional = np.abs(w_hard[:-1] - prev_w_hard[:-1]) * nav_before
+            attempt_mask = desired_notional >= min_trade_notional
+            fail_mask = attempt_mask & (executed_notional + 1e-9 < desired_notional * 0.95)
+            executed_mask = executed_notional >= min_trade_notional * 0.5
+
+            attempted_orders += int(attempt_mask.sum())
+            failed_orders += int(fail_mask.sum())
+            executed_orders += int(executed_mask.sum())
+
+            turnover_ratio_sum += float(info["turnover_ratio"])
+            returns.append(float(reward))
+            nav_end = float(info["nav"])
+            prev_w_hard = w_hard
+            steps_done += 1
+
+            if terminated or truncated:
+                break
+
+        n_days = max(steps_done, 1)
+        avg_orders_per_day = float(executed_orders / n_days)
+        execution_failure_rate = float(failed_orders / max(attempted_orders, 1))
+        mean_turnover_ratio = float(turnover_ratio_sum / n_days)
+        val_sharpe = _compute_val_sharpe(np.asarray(returns, dtype=np.float64))
+        total_return = float(nav_end / max(float(env.initial_cash), 1e-12) - 1.0)
+    finally:
+        env.close()
+
+    return FrictionCalibrationResult(
+        model_id=str(profile["model_id"]),
+        variant=str(profile["variant"]),
+        algorithm=str(profile["algorithm"]),
+        k_live=int(candidate.k_live),
+        band_weight=float(candidate.band_weight),
+        band_notional=float(candidate.band_notional),
+        n_days=int(n_days),
+        avg_orders_per_day=avg_orders_per_day,
+        execution_failure_rate=execution_failure_rate,
+        attempted_orders=int(attempted_orders),
+        failed_orders=int(failed_orders),
+        mean_turnover_ratio=mean_turnover_ratio,
+        val_sharpe=val_sharpe,
+        total_return=total_return,
+    )
+
+
+def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) -> None:
+    _append_local_deps()
+    from src.envs import StockEnv
+
+    seed = int(config.get("seed", 20260303))
+    _set_seed(seed)
+
+    env_cfg = dict(config.get("env", {}))
+    calib_cfg = dict(config.get("calibration", {}))
+    run_cfg = dict(config.get("run", {}))
+    input_cfg = dict(config.get("input", {}))
+
+    if dry_run and bool(calib_cfg.get("dry_run_use_tiny_data", True)):
+        env_cfg["use_tiny_data"] = True
+        env_cfg["tiny_days"] = int(calib_cfg.get("dry_run_tiny_days", env_cfg.get("tiny_days", 120)))
+        env_cfg["tiny_start_date"] = str(calib_cfg.get("dry_run_tiny_start_date", "2023-01-03"))
+
+    start_date = _parse_calendar_date(
+        calib_cfg.get("val_start_date", "2023-01-03"),
+        field_name="calibration.val_start_date",
+    )
+    end_date = _parse_calendar_date(
+        calib_cfg.get("val_end_date", "2023-12-29"),
+        field_name="calibration.val_end_date",
+    )
+    if end_date >= pd.Timestamp("2024-01-01"):
+        raise ValueError(
+            "Phase 4.2 calibration must use a pre-2024 validation window; "
+            f"got val_end_date={end_date.date()}",
+        )
+
+    k_live_values = [int(v) for v in calib_cfg.get("k_live_grid", [8, 10, 12, 15, 18])]
+    rebalance_bands = list(
+        calib_cfg.get(
+            "rebalance_band_grid",
+            [
+                {"band_weight": 0.005, "band_notional": 25.0},
+                {"band_weight": 0.01, "band_notional": 50.0},
+                {"band_weight": 0.015, "band_notional": 75.0},
+            ],
+        ),
+    )
+    candidates = build_friction_candidates(
+        k_live_values=k_live_values,
+        rebalance_bands=rebalance_bands,
+    )
+    if dry_run:
+        max_candidates = max(1, int(calib_cfg.get("dry_run_max_candidates", 4)))
+        candidates = candidates[:max_candidates]
+    if not candidates:
+        raise ValueError("No friction candidates were generated from calibration grid.")
+
+    report_path_raw = input_cfg.get("best_models_report", "best_models/best_models_report.json")
+    report_path = Path(report_path_raw)
+    if not report_path.is_absolute():
+        report_path = PROJECT_ROOT / report_path
+    profiles = _load_calibration_model_profiles(
+        report_path,
+        dry_run=dry_run,
+        max_models=int(calib_cfg.get("dry_run_max_models", 2)),
+    )
+
+    tiny_paths, dataset_holder = _resolve_dataset_paths(
+        env_cfg,
+        prefix="friction_calibration_",
+    )
+    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
+
+    probe_env_kwargs = _build_env_kwargs(
+        env_cfg,
+        tiny_paths,
+        fee_schedule,
+        logit_scale=float(profiles[0]["logit_scale"]),
+        cash_scale=float(profiles[0]["cash_scale"]),
+        topk=int(candidates[0].k_live),
+    )
+
+    probe_env = StockEnv(**probe_env_kwargs)
+    try:
+        calendar = probe_env.calendar
+        start_idx, end_idx = _resolve_eval_window_indices(
+            calendar=calendar,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    finally:
+        probe_env.close()
+
+    max_steps = None
+    if dry_run:
+        max_steps = int(calib_cfg.get("dry_run_max_steps", 40))
+
+    results: list[FrictionCalibrationResult] = []
+    try:
+        for candidate in candidates:
+            for profile in profiles:
+                env_kwargs = _build_env_kwargs(
+                    env_cfg,
+                    tiny_paths,
+                    fee_schedule,
+                    logit_scale=float(profile["logit_scale"]),
+                    cash_scale=float(profile["cash_scale"]),
+                    topk=int(candidate.k_live),
+                )
+                env_kwargs["band_weight"] = float(candidate.band_weight)
+                env_kwargs["band_notional"] = float(candidate.band_notional)
+
+                trial = _run_single_friction_trial(
+                    env_kwargs=env_kwargs,
+                    profile=profile,
+                    candidate=candidate,
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                    max_steps=max_steps,
+                )
+                results.append(trial)
+    finally:
+        if dataset_holder is not None:
+            dataset_holder.cleanup()
+
+    objective_cfg = dict(calib_cfg.get("objective", {}))
+    order_weight = float(objective_cfg.get("order_weight", 0.05))
+    failure_weight = float(objective_cfg.get("failure_weight", 1.0))
+    best_candidate, aggregate_results = select_friction_best_candidate(
+        results,
+        order_weight=order_weight,
+        failure_weight=failure_weight,
+    )
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_cfg.get("output_dir", "runs/friction_calibration")) / run_id
+    if not run_dir.is_absolute():
+        run_dir = PROJECT_ROOT / run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    data_version = str(run_cfg.get("data_version", "sp100_adj_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase4_friction_calibration",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+    )
+
+    per_model_payload = [
+        {
+            "model_id": item.model_id,
+            "variant": item.variant,
+            "algorithm": item.algorithm,
+            "k_live": item.k_live,
+            "band_weight": item.band_weight,
+            "band_notional": item.band_notional,
+            "n_days": item.n_days,
+            "avg_orders_per_day": item.avg_orders_per_day,
+            "execution_failure_rate": item.execution_failure_rate,
+            "attempted_orders": item.attempted_orders,
+            "failed_orders": item.failed_orders,
+            "mean_turnover_ratio": item.mean_turnover_ratio,
+            "val_sharpe": item.val_sharpe,
+            "total_return": item.total_return,
+        }
+        for item in results
+    ]
+
+    report_payload = {
+        "manifest": manifest,
+        "dry_run": bool(dry_run),
+        "source_best_models_report": str(report_path),
+        "validation_window": {
+            "start_date": str(start_date.date()),
+            "end_date": str(end_date.date()),
+            "start_index": int(start_idx),
+            "end_index": int(end_idx),
+            "n_calendar_days": int(end_idx - start_idx + 1),
+            "forced_max_steps": None if max_steps is None else int(max_steps),
+        },
+        "objective": {
+            "order_weight": order_weight,
+            "failure_weight": failure_weight,
+            "score_formula": "score = order_weight * avg_orders_per_day + failure_weight * execution_failure_rate",
+        },
+        "candidate_grid_size": int(len(candidates)),
+        "model_profiles": profiles,
+        "best_candidate": best_candidate,
+        "aggregate_results": aggregate_results,
+        "per_model_results": per_model_payload,
+    }
+
+    report_file = run_dir / "friction_calibration_report.json"
+    with report_file.open("w", encoding="utf-8") as fp:
+        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
+
+    pd.DataFrame(aggregate_results).to_csv(run_dir / "friction_calibration_aggregate.csv", index=False)
+    pd.DataFrame(per_model_payload).to_csv(run_dir / "friction_calibration_per_model.csv", index=False)
+
+    manifest_path = run_dir / "run_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fp:
+        json.dump(manifest, fp, ensure_ascii=True, indent=2)
+
+    print(
+        "FRICTION_CALIBRATION "
+        f"candidates={len(candidates)} "
+        f"models={len(profiles)} "
+        f"best_k_live={int(best_candidate['k_live'])} "
+        f"best_band_weight={float(best_candidate['band_weight']):.6f} "
+        f"best_band_notional={float(best_candidate['band_notional']):.2f} "
+        f"avg_orders_per_day={float(best_candidate['avg_orders_per_day']):.4f} "
+        f"execution_failure_rate={float(best_candidate['execution_failure_rate']):.6f} "
+        f"score={float(best_candidate['score']):.6f} "
+        f"report={report_file}",
+    )
+
+
 def run_local_lean_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
     _append_local_deps()
     from src.backtest.quantconnect import (
@@ -3426,6 +3984,9 @@ def main() -> None:
         return
     if runner == "final_optuna_tuning":
         run_final_optuna_tuning(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "physical_friction_calibration":
+        run_physical_friction_calibration(config=config, dry_run=bool(args.dry_run))
         return
     if runner == "local_lean_sanity":
         run_local_lean_sanity(config=config, dry_run=bool(args.dry_run))

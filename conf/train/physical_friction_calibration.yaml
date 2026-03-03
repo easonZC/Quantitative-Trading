@@ -1,0 +1,55 @@
+runner: physical_friction_calibration
+seed: 20260303
+
+input:
+  best_models_report: best_models/best_models_report.json
+
+calibration:
+  val_start_date: "2023-01-03"
+  val_end_date: "2023-12-29"
+  k_live_grid: [8, 10, 12, 15, 18]
+  rebalance_band_grid:
+    - band_weight: 0.005
+      band_notional: 25.0
+    - band_weight: 0.010
+      band_notional: 50.0
+    - band_weight: 0.015
+      band_notional: 75.0
+  objective:
+    order_weight: 0.05
+    failure_weight: 1.00
+  dry_run_use_tiny_data: true
+  dry_run_tiny_start_date: "2023-01-03"
+  dry_run_tiny_days: 280
+  dry_run_max_models: 2
+  dry_run_max_candidates: 4
+  dry_run_max_steps: 40
+
+env:
+  use_tiny_data: false
+  execution_mode: INTRADAY
+  lookback: 20
+  initial_cash: 4000.0
+  constituents_path: data/base/sp100_constituents_history.parquet
+  universe_path: data/base/sp100_superset_cleaned.csv
+  ohlcv_dir: data/base/ohlcv/adj
+  macro_path: data/features/macro/merged_macro_features.parquet
+  intraday_snapshot_path: data/intraday/adj/snapshot_1545_adj.parquet
+  intraday_exec_path: data/intraday/adj/exec_sequence_adj_v2.parquet
+  universe_col: symbol
+  min_weight: 0.01
+  band_weight: 0.01
+  band_notional: 50.0
+  min_trade_notional: 25.0
+  commission_bps: 0.0
+  slippage_bps: 5.0
+  sec_fee_rate: 0.0
+  sec_fee_min: 0.0
+  taf_per_share: 0.000195
+  taf_min: 0.01
+  taf_max: 9.79
+
+run:
+  output_dir: runs/friction_calibration
+  fee_schedule_id: Moomoo_US_2025_08
+  data_version: sp100_adj_v1
