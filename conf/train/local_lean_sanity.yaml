@@ -1,0 +1,37 @@
+runner: local_lean_sanity
+seed: 20260303
+
+lean_sanity:
+  max_steps: 30
+  dry_run_steps: 8
+  logit_scale: 5.0
+  cash_scale: 1.0
+  max_tracking_error_pct: 10.0
+
+env:
+  use_tiny_data: true
+  tiny_days: 24
+  execution_mode: INTRADAY
+  lookback: 8
+  initial_cash: 4000.0
+  universe_col: symbol
+  min_weight: 0.01
+  band_weight: 0.01
+  band_notional: 50.0
+  min_trade_notional: 25.0
+  commission_bps: 0.0
+  slippage_bps: 5.0
+  sec_fee_rate: 0.0
+  sec_fee_min: 0.0
+  taf_per_share: 0.000195
+  taf_min: 0.01
+  taf_max: 9.79
+  topk: 15
+
+lean:
+  root_dir: Lean
+
+run:
+  output_dir: runs/lean_sanity
+  fee_schedule_id: Moomoo_US_2025_08
+  data_version: tiny_synth_v1
