@@ -61,6 +61,47 @@ class AutoIterationTrialResult:
     checkpoint_path: Path
 
 
+@dataclass
+class FinalistCandidate:
+    group: str
+    rank: int
+    variant: MatrixVariant
+    algorithm: str
+    seed: int
+    structural_id: int
+    logit_scale: float
+    cash_scale: float
+    topk: int | None
+    val_sharpe: float
+    total_return: float
+    model_overrides: dict[str, Any]
+    checkpoint_path: Path
+
+    @property
+    def finalist_id(self) -> str:
+        return f"{self.group}_r{self.rank}_{self.variant.signature}_{self.algorithm}"
+
+
+@dataclass
+class FinalOptunaTrialResult:
+    finalist: FinalistCandidate
+    trial_id: int
+    seed: int
+    logit_scale: float
+    cash_scale: float
+    topk: int | None
+    lookback: int
+    band_weight: float
+    band_notional: float
+    min_trade_notional: float
+    min_weight: float
+    rl_overrides: dict[str, Any]
+    temporal_override: dict[str, Any]
+    mixer_override: dict[str, Any]
+    val_sharpe: float
+    total_return: float
+    checkpoint_path: Path
+
 def _append_local_deps() -> None:
     preferred = PROJECT_ROOT / ".depslite"
     if preferred.exists():
@@ -2523,6 +2564,670 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     )
 
 
+def _resolve_auto_iteration_report_path(final_cfg: dict[str, Any]) -> Path:
+    report_cfg = final_cfg.get("auto_iteration_report_path")
+    if report_cfg:
+        report_path = Path(str(report_cfg))
+        if not report_path.is_absolute():
+            report_path = PROJECT_ROOT / report_path
+        if report_path.is_dir():
+            report_path = report_path / "auto_iteration_report.json"
+        if report_path.exists():
+            return report_path
+        raise FileNotFoundError(f"Auto-iteration report does not exist: {report_path}")
+
+    auto_root = Path(final_cfg.get("auto_iteration_root", "runs/auto_iteration"))
+    if not auto_root.is_absolute():
+        auto_root = PROJECT_ROOT / auto_root
+    candidates = sorted(auto_root.glob("*/auto_iteration_report.json"))
+    if not candidates:
+        raise FileNotFoundError(f"No auto_iteration_report.json found under: {auto_root}")
+    return candidates[-1]
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
+def _to_optional_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    return int(value)
+
+
+def _normalize_checkpoint_path(path_like: Any) -> Path:
+    checkpoint_path = Path(str(path_like))
+    if not checkpoint_path.is_absolute():
+        checkpoint_path = PROJECT_ROOT / checkpoint_path
+    return checkpoint_path
+
+
+def select_final_optuna_finalists(
+    auto_report: dict[str, Any],
+    *,
+    top_k_diffusion: int,
+    top_k_non_diffusion: int,
+) -> list[FinalistCandidate]:
+    trials = list(auto_report.get("trials", []))
+    if not trials:
+        raise RuntimeError("Auto-iteration report has empty trials; cannot select final Optuna candidates.")
+
+    trial_index: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+    for trial in trials:
+        key = (
+            str(trial["variant"]),
+            _normalize_algorithm_name(str(trial["algorithm"])),
+            int(trial["seed"]),
+            int(trial["structural_id"]),
+        )
+        trial_index[key] = trial
+
+    champions = dict(auto_report.get("champions", {}))
+    diffusion_raw = list(champions.get("diffusion", []))
+    non_diffusion_raw = list(champions.get("non_diffusion", []))
+
+    if top_k_diffusion > 0 and not diffusion_raw:
+        diffusion_raw = sorted(
+            [item for item in trials if _is_diffusion_algorithm(str(item.get("algorithm", "")))],
+            key=lambda x: float(x.get("val_sharpe", float("-inf"))),
+            reverse=True,
+        )
+    if top_k_non_diffusion > 0 and not non_diffusion_raw:
+        non_diffusion_raw = sorted(
+            [item for item in trials if not _is_diffusion_algorithm(str(item.get("algorithm", "")))],
+            key=lambda x: float(x.get("val_sharpe", float("-inf"))),
+            reverse=True,
+        )
+
+    if len(diffusion_raw) < top_k_diffusion:
+        raise RuntimeError(
+            f"Need {top_k_diffusion} diffusion finalists, found {len(diffusion_raw)}.",
+        )
+    if len(non_diffusion_raw) < top_k_non_diffusion:
+        raise RuntimeError(
+            f"Need {top_k_non_diffusion} non-diffusion finalists, found {len(non_diffusion_raw)}.",
+        )
+
+    def materialize(raw_item: dict[str, Any], *, group: str, rank: int) -> FinalistCandidate:
+        variant_name = str(raw_item["variant"])
+        algorithm = _normalize_algorithm_name(str(raw_item["algorithm"]))
+        seed = int(raw_item["seed"])
+        structural_id = int(raw_item["structural_id"])
+        key = (variant_name, algorithm, seed, structural_id)
+        trial_payload = trial_index.get(key, raw_item)
+
+        temporal, mixer, execution_mapping = _parse_variant_signature(variant_name)
+        model_overrides = copy.deepcopy(dict(trial_payload.get("model_overrides", {})))
+        mapping_override = dict(model_overrides.get("mapping", {}))
+
+        checkpoint_value = raw_item.get("checkpoint_path", trial_payload.get("checkpoint_path"))
+        if checkpoint_value is None:
+            raise RuntimeError(f"Missing checkpoint path for finalist {variant_name}/{algorithm}.")
+        checkpoint_path = _normalize_checkpoint_path(checkpoint_value)
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"Finalist checkpoint does not exist: {checkpoint_path}")
+
+        logit_scale = float(
+            raw_item.get(
+                "logit_scale",
+                trial_payload.get("logit_scale", mapping_override.get("logit_scale", 5.0)),
+            ),
+        )
+        cash_scale = float(
+            raw_item.get(
+                "cash_scale",
+                trial_payload.get("cash_scale", mapping_override.get("cash_scale", 1.0)),
+            ),
+        )
+        topk = _to_optional_int(
+            raw_item.get(
+                "topk",
+                trial_payload.get("topk", mapping_override.get("topk")),
+            ),
+        )
+
+        return FinalistCandidate(
+            group=group,
+            rank=rank,
+            variant=MatrixVariant(
+                temporal=temporal,
+                mixer=mixer,
+                execution_mapping=execution_mapping,
+            ),
+            algorithm=algorithm,
+            seed=seed,
+            structural_id=structural_id,
+            logit_scale=logit_scale,
+            cash_scale=cash_scale,
+            topk=topk,
+            val_sharpe=float(raw_item.get("val_sharpe", trial_payload.get("val_sharpe", 0.0))),
+            total_return=float(raw_item.get("total_return", trial_payload.get("total_return", 0.0))),
+            model_overrides=model_overrides,
+            checkpoint_path=checkpoint_path,
+        )
+
+    finalists: list[FinalistCandidate] = []
+    finalists.extend(
+        materialize(item, group="diffusion", rank=rank)
+        for rank, item in enumerate(diffusion_raw[:top_k_diffusion], start=1)
+    )
+    finalists.extend(
+        materialize(item, group="non_diffusion", rank=rank)
+        for rank, item in enumerate(non_diffusion_raw[:top_k_non_diffusion], start=1)
+    )
+    return finalists
+
+
+def build_final_optuna_trial_specs(
+    finalist: FinalistCandidate,
+    *,
+    model_cfg: dict[str, Any],
+    env_cfg: dict[str, Any],
+    rl_cfg: dict[str, Any],
+    search_cfg: dict[str, Any],
+    dry_run: bool,
+    seed: int,
+) -> list[dict[str, Any]]:
+    frontend_cfg = search_cfg.get("frontend")
+    if isinstance(frontend_cfg, dict) and frontend_cfg:
+        structural_cfg = dict(frontend_cfg)
+    else:
+        structural_cfg = search_cfg
+
+    structural_candidates = build_structural_trial_specs(
+        finalist.variant,
+        model_cfg=model_cfg,
+        search_cfg=structural_cfg,
+        dry_run=dry_run,
+        seed=seed,
+    )
+    default_structural = copy.deepcopy(structural_candidates[0])
+    base_temporal = dict(finalist.model_overrides.get("temporal", {}))
+    base_mixer = dict(finalist.model_overrides.get("mixer", {}))
+
+    if not base_temporal:
+        base_temporal = copy.deepcopy(default_structural["temporal"])
+    if finalist.variant.mixer == "None":
+        base_mixer = {}
+    elif not base_mixer:
+        base_mixer = copy.deepcopy(default_structural["mixer"])
+
+    base_mapping = {
+        "logit_scale": finalist.logit_scale,
+        "cash_scale": finalist.cash_scale,
+        "topk": finalist.topk,
+    }
+    base_env = {
+        "lookback": int(env_cfg.get("lookback", 8)),
+        "band_weight": float(env_cfg.get("band_weight", 0.0)),
+        "band_notional": float(env_cfg.get("band_notional", 0.0)),
+        "min_trade_notional": float(env_cfg.get("min_trade_notional", 0.0)),
+        "min_weight": float(env_cfg.get("min_weight", 0.0)),
+    }
+
+    algo_cfg = dict(rl_cfg.get(finalist.algorithm, {}))
+    base_rl: dict[str, Any] = {}
+    if finalist.algorithm == "sac":
+        for key in ("learning_rate", "batch_size", "gamma", "tau", "train_freq", "gradient_steps"):
+            if key in algo_cfg:
+                base_rl[key] = algo_cfg[key]
+    elif finalist.algorithm == "ppo":
+        for key in (
+            "learning_rate",
+            "n_steps",
+            "batch_size",
+            "n_epochs",
+            "gae_lambda",
+            "ent_coef",
+            "clip_range",
+            "gamma",
+        ):
+            if key in algo_cfg:
+                base_rl[key] = algo_cfg[key]
+    elif finalist.algorithm == "diffusion_ql_proxy":
+        for key in (
+            "learning_rate",
+            "batch_size",
+            "hidden_dim",
+            "diffusion_steps",
+            "reward_weight",
+            "weight_decay",
+        ):
+            if key in algo_cfg:
+                base_rl[key] = algo_cfg[key]
+
+    env_search = dict(search_cfg.get("env", {}))
+    lookback_choices = [int(v) for v in _as_list(env_search.get("lookback"))] or [base_env["lookback"]]
+    band_weight_choices = [float(v) for v in _as_list(env_search.get("band_weight"))] or [base_env["band_weight"]]
+    band_notional_choices = [float(v) for v in _as_list(env_search.get("band_notional"))] or [
+        base_env["band_notional"]
+    ]
+    min_trade_notional_choices = [
+        float(v) for v in _as_list(env_search.get("min_trade_notional"))
+    ] or [base_env["min_trade_notional"]]
+    min_weight_choices = [float(v) for v in _as_list(env_search.get("min_weight"))] or [
+        base_env["min_weight"]
+    ]
+
+    algo_search = dict(dict(search_cfg.get("rl", {})).get(finalist.algorithm, {}))
+    rl_choices: dict[str, list[Any]] = {}
+    for key, value in algo_search.items():
+        values = _as_list(value)
+        if values:
+            rl_choices[key] = values
+
+    max_key = "dry_run_max_trials_per_model" if dry_run else "max_trials_per_model"
+    max_trials = int(search_cfg.get(max_key, 1 if dry_run else 6))
+    if max_trials < 1:
+        max_trials = 1
+
+    specs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add_spec(spec: dict[str, Any]) -> None:
+        serialized = json.dumps(spec, sort_keys=True, ensure_ascii=True)
+        if serialized in seen:
+            return
+        seen.add(serialized)
+        specs.append(spec)
+
+    add_spec(
+        {
+            "temporal": copy.deepcopy(base_temporal),
+            "mixer": copy.deepcopy(base_mixer),
+            "mapping": copy.deepcopy(base_mapping),
+            "env": copy.deepcopy(base_env),
+            "rl": copy.deepcopy(base_rl),
+        },
+    )
+
+    rng = random.Random(seed)
+    max_attempts = max_trials * 60
+    attempts = 0
+    while len(specs) < max_trials and attempts < max_attempts:
+        attempts += 1
+        structural = copy.deepcopy(rng.choice(structural_candidates))
+        mapping = dict(structural.get("mapping", {}))
+        mapping.setdefault("logit_scale", base_mapping["logit_scale"])
+        mapping.setdefault("cash_scale", base_mapping["cash_scale"])
+        mapping.setdefault("topk", base_mapping["topk"])
+
+        env_override = {
+            "lookback": int(rng.choice(lookback_choices)),
+            "band_weight": float(rng.choice(band_weight_choices)),
+            "band_notional": float(rng.choice(band_notional_choices)),
+            "min_trade_notional": float(rng.choice(min_trade_notional_choices)),
+            "min_weight": float(rng.choice(min_weight_choices)),
+        }
+
+        rl_override = copy.deepcopy(base_rl)
+        for key, candidates in rl_choices.items():
+            value = rng.choice(candidates)
+            if key in {
+                "batch_size",
+                "n_steps",
+                "n_epochs",
+                "train_freq",
+                "gradient_steps",
+                "hidden_dim",
+                "diffusion_steps",
+            }:
+                rl_override[key] = int(value)
+            else:
+                rl_override[key] = float(value)
+
+        add_spec(
+            {
+                "temporal": copy.deepcopy(structural.get("temporal", base_temporal)),
+                "mixer": copy.deepcopy(structural.get("mixer", base_mixer)),
+                "mapping": mapping,
+                "env": env_override,
+                "rl": rl_override,
+            },
+        )
+
+    return specs[:max_trials]
+
+
+def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
+    seed = int(config.get("seed", 20260303))
+    _set_seed(seed)
+
+    env_cfg = dict(config.get("env", {}))
+    model_cfg = dict(config.get("model", {}))
+    rl_cfg = dict(config.get("rl", {}))
+    search_cfg = dict(config.get("search", {}))
+    final_cfg = dict(config.get("final_optuna", {}))
+    run_cfg = dict(config.get("run", {}))
+
+    report_path = _resolve_auto_iteration_report_path(final_cfg)
+    with report_path.open("r", encoding="utf-8") as fp:
+        auto_report = json.load(fp)
+
+    top_k_diffusion = int(final_cfg.get("top_k_diffusion", 2))
+    top_k_non_diffusion = int(final_cfg.get("top_k_non_diffusion", 2))
+    finalists = select_final_optuna_finalists(
+        auto_report,
+        top_k_diffusion=top_k_diffusion,
+        top_k_non_diffusion=top_k_non_diffusion,
+    )
+    if not finalists:
+        raise RuntimeError("No finalists selected for final Optuna tuning.")
+
+    trial_plan: list[tuple[int, int, FinalistCandidate, dict[str, Any]]] = []
+    max_lookback = int(env_cfg.get("lookback", 8))
+    for finalist_idx, finalist in enumerate(finalists, start=1):
+        specs = build_final_optuna_trial_specs(
+            finalist,
+            model_cfg=model_cfg,
+            env_cfg=env_cfg,
+            rl_cfg=rl_cfg,
+            search_cfg=search_cfg,
+            dry_run=dry_run,
+            seed=seed + finalist_idx * 97,
+        )
+        for trial_id, spec in enumerate(specs, start=1):
+            trial_plan.append((finalist_idx, trial_id, finalist, spec))
+            max_lookback = max(max_lookback, int(spec["env"]["lookback"]))
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_cfg.get("output_dir", "runs/final_optuna")) / run_id
+    if not run_dir.is_absolute():
+        run_dir = PROJECT_ROOT / run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    data_version = str(run_cfg.get("data_version", "tiny_synth_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase3_final_optuna_tuning",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+    )
+
+    env_cfg_for_dataset = copy.deepcopy(env_cfg)
+    env_cfg_for_dataset["lookback"] = max_lookback
+    if bool(env_cfg_for_dataset.get("use_tiny_data", True)):
+        tiny_days = int(env_cfg_for_dataset.get("tiny_days", max_lookback + 4))
+        env_cfg_for_dataset["tiny_days"] = max(tiny_days, max_lookback + 4)
+
+    tiny_paths, dataset_holder = _resolve_dataset_paths(
+        env_cfg_for_dataset,
+        prefix="final_optuna_tuning_",
+    )
+
+    results: list[FinalOptunaTrialResult] = []
+    algo_offset = {"sac": 1, "ppo": 2, "diffusion_ql_proxy": 3}
+    try:
+        for finalist_idx, trial_id, finalist, spec in trial_plan:
+            trial_seed = (
+                seed
+                + finalist_idx * 10_000
+                + trial_id * 131
+                + algo_offset.get(finalist.algorithm, 19)
+            )
+
+            trial_model_cfg = _apply_structural_overrides(
+                base_model_cfg=model_cfg,
+                variant=finalist.variant,
+                temporal_override=dict(spec["temporal"]),
+                mixer_override=dict(spec["mixer"]),
+            )
+            mapping_cfg = dict(spec["mapping"])
+            logit_scale = float(mapping_cfg["logit_scale"])
+            cash_scale = float(mapping_cfg["cash_scale"])
+            topk = _to_optional_int(mapping_cfg.get("topk"))
+
+            trial_env_cfg = copy.deepcopy(env_cfg)
+            trial_env_cfg.update(
+                {
+                    "lookback": int(spec["env"]["lookback"]),
+                    "band_weight": float(spec["env"]["band_weight"]),
+                    "band_notional": float(spec["env"]["band_notional"]),
+                    "min_trade_notional": float(spec["env"]["min_trade_notional"]),
+                    "min_weight": float(spec["env"]["min_weight"]),
+                },
+            )
+            if bool(trial_env_cfg.get("use_tiny_data", True)):
+                trial_env_cfg["tiny_days"] = int(env_cfg_for_dataset["tiny_days"])
+
+            trial_rl_cfg = copy.deepcopy(rl_cfg)
+            algo_cfg = dict(trial_rl_cfg.get(finalist.algorithm, {}))
+            algo_cfg.update(dict(spec["rl"]))
+            trial_rl_cfg[finalist.algorithm] = algo_cfg
+
+            if _is_diffusion_algorithm(finalist.algorithm):
+                val_sharpe, total_return, checkpoint_path = _run_single_diffusion_proxy_trial(
+                    variant=finalist.variant,
+                    seed=trial_seed,
+                    structural_id=trial_id,
+                    logit_scale=logit_scale,
+                    cash_scale=cash_scale,
+                    topk=topk,
+                    env_cfg=trial_env_cfg,
+                    model_cfg=trial_model_cfg,
+                    rl_cfg=trial_rl_cfg,
+                    tiny_paths=tiny_paths,
+                    run_dir=run_dir,
+                    dry_run=dry_run,
+                )
+            else:
+                val_sharpe, total_return, checkpoint_path = _run_single_structural_sb3_trial(
+                    variant=finalist.variant,
+                    algorithm=finalist.algorithm,
+                    seed=trial_seed,
+                    structural_id=trial_id,
+                    logit_scale=logit_scale,
+                    cash_scale=cash_scale,
+                    topk=topk,
+                    env_cfg=trial_env_cfg,
+                    model_cfg=trial_model_cfg,
+                    rl_cfg=trial_rl_cfg,
+                    tiny_paths=tiny_paths,
+                    run_dir=run_dir,
+                    dry_run=dry_run,
+                )
+
+            result = FinalOptunaTrialResult(
+                finalist=finalist,
+                trial_id=trial_id,
+                seed=trial_seed,
+                logit_scale=logit_scale,
+                cash_scale=cash_scale,
+                topk=topk,
+                lookback=int(spec["env"]["lookback"]),
+                band_weight=float(spec["env"]["band_weight"]),
+                band_notional=float(spec["env"]["band_notional"]),
+                min_trade_notional=float(spec["env"]["min_trade_notional"]),
+                min_weight=float(spec["env"]["min_weight"]),
+                rl_overrides=dict(spec["rl"]),
+                temporal_override=copy.deepcopy(dict(spec["temporal"])),
+                mixer_override=copy.deepcopy(dict(spec["mixer"])),
+                val_sharpe=val_sharpe,
+                total_return=total_return,
+                checkpoint_path=checkpoint_path,
+            )
+            results.append(result)
+
+            print(
+                "FINAL_OPTUNA_TRIAL "
+                f"finalist={finalist.finalist_id} "
+                f"trial_id={trial_id} "
+                f"logit_scale={logit_scale:.2f} "
+                f"cash_scale={cash_scale:.2f} "
+                f"topk={topk} "
+                f"lookback={result.lookback} "
+                f"val_sharpe={val_sharpe:.6f} "
+                f"total_return={total_return:.6f}",
+            )
+    finally:
+        if dataset_holder is not None:
+            dataset_holder.cleanup()
+
+    if not results:
+        raise RuntimeError("Final Optuna tuning produced zero trials.")
+
+    best_by_finalist: dict[str, FinalOptunaTrialResult] = {}
+    for item in results:
+        key = item.finalist.finalist_id
+        current = best_by_finalist.get(key)
+        if current is None or item.val_sharpe > current.val_sharpe:
+            best_by_finalist[key] = item
+    if len(best_by_finalist) != len(finalists):
+        missing = [item.finalist_id for item in finalists if item.finalist_id not in best_by_finalist]
+        raise RuntimeError(f"Missing tuned result for finalists: {missing}")
+
+    best_overall = max(results, key=lambda x: x.val_sharpe)
+
+    best_models_dir = Path(final_cfg.get("best_models_dir", "best_models"))
+    if not best_models_dir.is_absolute():
+        best_models_dir = PROJECT_ROOT / best_models_dir
+    best_models_dir.mkdir(parents=True, exist_ok=True)
+
+    name_counter: dict[str, int] = {}
+    promoted_models: list[dict[str, Any]] = []
+    for finalist in finalists:
+        best_item = best_by_finalist[finalist.finalist_id]
+        name_stem = (
+            f"{finalist.variant.temporal}_{finalist.variant.mixer}_"
+            f"{finalist.variant.execution_mapping}_{finalist.algorithm}_final"
+        )
+        occurrence = name_counter.get(name_stem, 0) + 1
+        name_counter[name_stem] = occurrence
+        suffix = "" if occurrence == 1 else f"_r{occurrence}"
+        destination = best_models_dir / f"{name_stem}{suffix}.pth"
+        shutil.copy2(best_item.checkpoint_path, destination)
+
+        record = {
+            "finalist_id": finalist.finalist_id,
+            "group": finalist.group,
+            "group_rank": finalist.rank,
+            "variant": finalist.variant.signature,
+            "algorithm": finalist.algorithm,
+            "seed": best_item.seed,
+            "trial_id": best_item.trial_id,
+            "val_sharpe": best_item.val_sharpe,
+            "total_return": best_item.total_return,
+            "logit_scale": best_item.logit_scale,
+            "cash_scale": best_item.cash_scale,
+            "topk": best_item.topk,
+            "lookback": best_item.lookback,
+            "band_weight": best_item.band_weight,
+            "band_notional": best_item.band_notional,
+            "min_trade_notional": best_item.min_trade_notional,
+            "min_weight": best_item.min_weight,
+            "rl_overrides": best_item.rl_overrides,
+            "source_checkpoint_path": str(best_item.checkpoint_path),
+            "best_model_path": str(destination),
+        }
+        promoted_models.append(record)
+        print(
+            "BEST_MODEL_PROMOTE "
+            f"finalist={finalist.finalist_id} "
+            f"variant={finalist.variant.signature} "
+            f"algorithm={finalist.algorithm} "
+            f"val_sharpe={best_item.val_sharpe:.6f} "
+            f"dst={destination}",
+        )
+
+    report_trials = [
+        {
+            "finalist_id": item.finalist.finalist_id,
+            "group": item.finalist.group,
+            "variant": item.finalist.variant.signature,
+            "algorithm": item.finalist.algorithm,
+            "trial_id": item.trial_id,
+            "seed": item.seed,
+            "logit_scale": item.logit_scale,
+            "cash_scale": item.cash_scale,
+            "topk": item.topk,
+            "lookback": item.lookback,
+            "band_weight": item.band_weight,
+            "band_notional": item.band_notional,
+            "min_trade_notional": item.min_trade_notional,
+            "min_weight": item.min_weight,
+            "rl_overrides": item.rl_overrides,
+            "temporal_override": item.temporal_override,
+            "mixer_override": item.mixer_override,
+            "val_sharpe": item.val_sharpe,
+            "total_return": item.total_return,
+            "checkpoint_path": str(item.checkpoint_path),
+        }
+        for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True)
+    ]
+    report_payload = {
+        "manifest": manifest,
+        "dry_run": bool(dry_run),
+        "source_auto_iteration_report": str(report_path),
+        "selection_rule": {
+            "top_k_diffusion": top_k_diffusion,
+            "top_k_non_diffusion": top_k_non_diffusion,
+        },
+        "finalists": [
+            {
+                "finalist_id": finalist.finalist_id,
+                "group": finalist.group,
+                "group_rank": finalist.rank,
+                "variant": finalist.variant.signature,
+                "algorithm": finalist.algorithm,
+                "seed": finalist.seed,
+                "structural_id": finalist.structural_id,
+                "source_val_sharpe": finalist.val_sharpe,
+                "source_total_return": finalist.total_return,
+                "source_checkpoint_path": str(finalist.checkpoint_path),
+            }
+            for finalist in finalists
+        ],
+        "n_trials": len(results),
+        "best_overall": {
+            "finalist_id": best_overall.finalist.finalist_id,
+            "variant": best_overall.finalist.variant.signature,
+            "algorithm": best_overall.finalist.algorithm,
+            "trial_id": best_overall.trial_id,
+            "seed": best_overall.seed,
+            "val_sharpe": best_overall.val_sharpe,
+            "total_return": best_overall.total_return,
+            "checkpoint_path": str(best_overall.checkpoint_path),
+        },
+        "best_by_finalist": promoted_models,
+        "trials": report_trials,
+    }
+
+    report_path = run_dir / "final_optuna_report.json"
+    with report_path.open("w", encoding="utf-8") as fp:
+        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
+    manifest_path = run_dir / "run_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fp:
+        json.dump(manifest, fp, ensure_ascii=True, indent=2)
+
+    best_models_report = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "dry_run": bool(dry_run),
+        "source_final_optuna_report": str(report_path),
+        "selected_models": promoted_models,
+    }
+    best_models_report_path = best_models_dir / "best_models_report.json"
+    with best_models_report_path.open("w", encoding="utf-8") as fp:
+        json.dump(best_models_report, fp, ensure_ascii=True, indent=2)
+
+    print(
+        "FINAL_OPTUNA_DONE "
+        f"finalists={len(finalists)} "
+        f"trials={len(results)} "
+        f"best_variant={best_overall.finalist.variant.signature} "
+        f"best_algorithm={best_overall.finalist.algorithm} "
+        f"val_sharpe={best_overall.val_sharpe:.6f} "
+        f"report={report_path} "
+        f"best_models_report={best_models_report_path}",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Training entrypoint")
     parser.add_argument(
@@ -2557,6 +3262,9 @@ def main() -> None:
         return
     if runner == "structural_auto_iteration":
         run_structural_auto_iteration(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "final_optuna_tuning":
+        run_final_optuna_tuning(config=config, dry_run=bool(args.dry_run))
         return
     raise ValueError(f"Unknown runner: {runner}")
 

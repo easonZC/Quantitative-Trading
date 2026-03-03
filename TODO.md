@@ -24,7 +24,7 @@
 - [x] **3.1 提取冠军大基座**：结合 Val 表现筛去劣势项，提取各架构分类下的 Top 权重并存入 `baseline_models/`。
 - [x] **3.2 自驱型循环迭代 (Structural Auto-Iteration)**：对 Top 架构主动开启 Optuna/网格 扫掠拓扑参数，并尝试解绑 SAC 接入更高阶生成式 RL（Diffusion-QL/PPO 等）。
   **[Agent 必读指南]**: 设置参数边界时，必须强行参照 `[docs/MODEL_ZOO.md]`，切忌按默认经验盲搜。
-- [ ] **3.3 终极炼丹执行 (Final Optuna Tuning)**：选拔 4 强阵容（2个扩散类 + 2个基础类），全面联调前/后端细节超参，最优模型归档至 `best_models/`。
+- [x] **3.3 终极炼丹执行 (Final Optuna Tuning)**：选拔 4 强阵容（2个扩散类 + 2个基础类），全面联调前/后端细节超参，最优模型归档至 `best_models/`。
 
 ## Phase 4: LEAN 部署与实盘对账 (Deployment & Live Prep)
 - [ ] **4.1 本地与 LEAN 深度对账 (Sanity Check)**：将推演结果灌入 `QuantConnect LEAN,即/Lean下(You should determine which to use, there is a lot of scripts under /Lean, check their readme and official docs for guidance)`，验证纯本地与 LEAN 官方账本的跟踪误差。
