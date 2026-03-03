@@ -1,38 +1,14 @@
 # AGENT_STATE
 
-## Current phase
-- Phase: 1.1 completed (Env & Normalization)
+> 🚨 **【系统指令：防止过度工程与死循环的铁律】**
+> 1. **拒绝完美主义**：若编写的某项检查、冲突验证或测试用例触发了关联报错，修补超 3 轮未果，**立刻回退或删除该边缘校验功能**，只保留主流程通过即可。
+> 2. **禁止自造任务**：你只负责解决当前的具体目标。当目标达成，立刻停止。严禁为了显示工作量而自己主动发散去检查其他代码！
 
-## Objective (1 sentence)
-- 已完成 Phase 0 脚手架与 Phase 1.1 掩码骨架，下一步进入 Phase 1.2 的 TS-only 标准化实现。
+## 当前正在攻克的 TODO
+- (由脚本传入，你在执行什么就记什么)
 
-## Next task (single-task)
-- Task: 在 `src/envs/` 实现滚动 TS-only 标准化算子（覆盖 OHLCV 与 macro），并补齐防未来信息泄漏的单元测试。
+## 工作进度草稿 / Checkpoints
+- 开始新的自动化流程
 
-## Allowed files (whitelist)
-- AGENT_STATE.md
-- requirements.txt
-- src/envs/masks.py
-- tests/test_masks.py
-
-## Commands (must pass)
-- pytest tests/test_masks.py -q
-
-## What changed
-- 已确认并补齐目录：`src/`, `conf/`（含 data/env/model/train/bt/exec 子目录）, `tests/`, `runs/`。
-- 新建 `requirements.txt`，写入 Phase 0/1 所需核心依赖。
-- 新建 `src/envs/masks.py`：实现 PIT 成分加载入口（CSV/Parquet）、OHLCV 有效日期加载、`availability_mask`/`data_valid_mask`/`min_history_mask` 与 `tradeable_mask` 组合骨架。
-- 新建 `tests/test_masks.py`：覆盖成分解析去重标准化与三层掩码联立逻辑。
-
-## How to reproduce
-- `pytest tests/test_masks.py -q`
-- `pytest -q`
-
-## Last failure
-- Date/Run: N/A
-- Error: N/A
-- Pointer: 当前任务首轮完成并通过测试。
-
-## Stop conditions
-- Max iterations: 500
-- Stop if: repeated same failure 5x OR no improvement 5x OR costs exceed budget
+## 接下来的任务 (Next Actions)
+- 按照 TODO.md 执行

@@ -1,6 +1,6 @@
 ﻿# 美股/ETF 实盘自营交易｜端到端深度强化学习研究与回测架构（ARCHITECTURE.md）
 
-> 版本目标：以 **端到端（End-to-End）** 为主线：主输入来自 **OHLCV 窗口序列**；添加少量全市场 context（如 VIX/T10Y2Y/OEX动量）。不把“技术指标/Alpha因子库堆叠”作为输入；策略为 **long-only + 可持有现金** 的权重分配，深度学习部分要使用GPU模式榨干显卡性能。
+> 版本目标：以 **端到端（End-to-End）** 为主线：主输入来自 **OHLCV 窗口序列**，但允许最小、可复现、防泄漏的通道级变换（如 log-return、log(1+V)）与 TS-only rolling 标准化；添加少量全市场 context（如 VIX/T10Y2Y/OEX动量）。避免把“技术指标/Alpha因子库堆叠”作为主输入；策略为 **long-only + 可持有现金** 的权重分配。
 
 ---
 
@@ -782,15 +782,14 @@
 
 ```text
 project_root/
-  ARCHITECTURE.md        # 战略宪法、数学模型与架构总纲
-  AGENT_STATE.md         # Agent 的进度断点、任务栈与状态日志
-  README.md              # 供使用者阅读，快速理解项目逻辑及当前进度
+  ARCHITECTURE.md        # [推荐] 战略宪法、数学模型与架构总纲
+  TODO.md                # [推荐] 核心开发任务路线图与 Agent 阶段性 Checklist
+  AGENT_STATE.md         # [推荐] Agent 的进度断点、短期任务栈与状态日志
   docs/                  # 文档与研究笔记（各模块开发指南/口径宪法）
     LEAN_GUIDE.md        # LEAN 执行/仿真/实盘口径（Phase 4 必读）
     MODEL_ZOO.md         # 模型清单与 Optuna 调参靶点（Phase 3 必读）
     CROSS_ASSET_MIXER.md # 截面 Mixer 与 mask 契约（必读）
     CODEX_AUTOPILOT_RUNBOOK.md # Codex 无人值守：Context Pack + Loop + Stop/Kill switch
-  Lean/                  # Lean开源库，作为重要回测引擎,具体使用方式查看https://github.com/QuantConnect/Lean及 project_root/docs/LEAN_GUIDE.md
   conf/                  # Hydra/OmegaConf 配置簇
     data/                # 数据集路径、标准化窗口、价格提取口径
     env/                 # 交易成本、滑点模型、环境交互
@@ -962,7 +961,8 @@ project_root/
 
 ## 14. Agent 核心执行手册与里程碑 (Agent Execution Manual & Master Checklist)
 
-> **Agent 构建指南**：每次开启新会话，建议首先读取 `AGENT_STATE.md` 获取当前进度，然后按顺位执行下一个未完成的 Task。建议有序推进开发与测试，写完一个 Python 文件建议配套一个单元测试并跑通！
+> **🚨【给 Agent 的全局指令】**：此文件为只读宪法，严禁擅自修改！具体的待办任务流转、状态推进，请一律前往项目根目录的 `TODO.md` 读取。
+> **Agent 构建指南**：每次开启新会话，请去读取 `TODO.md` 获取当前进度，按顺位执行下一个状态为 `[ ]` 的任务。完成后将其改为 `[x]`。写完一个核心文件建议配套跑通即可，切忌发散写过度边缘用例。
 
 ### Phase 0: 基础设施搭建 (Scaffolding & Init)
 - [ ] **0.1 目录结构与 Git**：根据第 10 节在 `project_root` 一次性建立所有的 `src/`, `conf/`, `tests/`, `runs/` 目录树。立即执行 `git init` 并做 Initial Commit。**【Git 纪律】**：服务器已配好免密环境，Agent 若需提交代码，直接执行最极简的 `git add .`, `git commit -m "..."`，然后 `git push`（或 `git push -u origin branch`）即可，**绝对不要**试图去配置仓库地址、密码或 token。
