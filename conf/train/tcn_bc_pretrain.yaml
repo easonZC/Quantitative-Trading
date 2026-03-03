@@ -1,0 +1,39 @@
+runner: tcn_bc_pretrain
+seed: 20260303
+
+env:
+  use_tiny_data: true
+  tiny_days: 24
+  execution_mode: EOD
+  lookback: 8
+  initial_cash: 4000.0
+  universe_col: symbol
+  logit_scale: 5.0
+  topk: null
+  min_weight: 0.0
+  band_weight: 0.0
+  band_notional: 0.0
+  min_trade_notional: 0.0
+  commission_bps: 0.0
+  slippage_bps: 5.0
+  sec_fee_rate: 0.0
+  sec_fee_min: 0.0
+  taf_per_share: 0.0
+  taf_min: 0.0
+  taf_max: 0.0
+
+model:
+  tcn:
+    channels: [32, 32, 32, 32]
+    kernel_size: 2
+    dropout: 0.2
+    bc_hidden_dim: 64
+
+bc:
+  dry_run_epochs: 12
+  epochs: 300
+  batch_size: 8
+  learning_rate: 0.001
+  weight_decay: 0.0
+  stock_logit_scale: 5.0
+  checkpoint_path: runs/checkpoints/tcn_bc_pretrain.pt
