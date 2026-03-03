@@ -5,7 +5,7 @@
 > 2. **禁止自造任务**：你只负责解决当前的具体目标。当目标达成，立刻停止。严禁为了显示工作量而自己主动发散去检查其他代码！
 
 ## 当前正在攻克的 TODO
-- Phase 4 - 4.3 四轨矩阵 LEAN 终极回测
+- Phase 4 - 4.4 切入实盘模拟模式 (Phase B)
 
 ## 工作进度草稿 / Checkpoints
 - 开始新的自动化流程
@@ -22,6 +22,7 @@
 - 2026-03-03: 完成 Phase 3 的 `3.3 终极炼丹执行 (Final Optuna Tuning)`，在 `src/train.py` 新增 `final_optuna_tuning` 入口（自动从 `auto_iteration_report` 选拔 2 扩散 + 2 基础四强，执行结构/执行映射/算法细节联合调优并将各路最优权重落库至 `best_models/`），新增配置 `conf/train/final_optuna_tuning.yaml` 与测试 `tests/test_final_optuna_tuning.py`；执行 `python -m src.train --config conf/train/final_optuna_tuning.yaml --dry-run`（run: `runs/final_optuna/20260303-105330`，best=`PatchTST-None-EntmaxHard + diffusion_ql_proxy`, `val_sharpe=8.496715`）与 `pytest -q` (25 passed, 1 skipped)。
 - 2026-03-03: 完成 Phase 4 的 `4.1 本地与 LEAN 深度对账 (Sanity Check)`，新增 `src/backtest/quantconnect/sanity.py`（本地账本 rollout + LEAN 口径卖先买后 replay + tracking error 指标与 bridge 导出）、`conf/train/local_lean_sanity.yaml` 与 `tests/test_lean_sanity.py`，并在 `src/train.py` 新增 `local_lean_sanity` 入口；执行 `python -m src.train --config conf/train/local_lean_sanity.yaml --dry-run`（run: `runs/lean_sanity/20260303-110500`，`max_tracking_error_pct=0.000000`，检测到 `Lean/Launcher/config.json` 但当前环境 `dotnet/launcher_dll` 缺失，记录为 `proxy_ledger_replay`）与 `pytest -q` (26 passed, 2 skipped)。
 - 2026-03-03: 完成 Phase 4 的 `4.2 物理摩擦参数标定 (K_live 与 rebalance_band)`，在 `src/train.py` 新增 `physical_friction_calibration` 入口与候选聚合评分（订单数+失败率），新增配置 `conf/train/physical_friction_calibration.yaml`（强制 pre-2024 Val 窗口）与测试 `tests/test_friction_calibration.py`；执行 `python -m src.train --config conf/train/physical_friction_calibration.yaml --dry-run`（run: `runs/friction_calibration/20260303-111751`，best=`K_live=8, band_weight=0.005, band_notional=25`，`avg_orders_per_day=0.7125`, `execution_failure_rate=0.028571`）与 `pytest -q` (28 passed, 2 skipped)。
+- 2026-03-03: 完成 Phase 4 的 `4.3 四轨矩阵 LEAN 终极回测`，在 `src/train.py` 新增 `four_track_lean_final_backtest` 入口（从 `best_models_report` 读取 4 强模型，加载 `friction_calibration_report` 锁定 `K_live/band_weight/band_notional`，在 `2024-01-01~2026-02-20` 盲区执行四轨回测并导出每轨战报+总榜），新增配置 `conf/train/four_track_lean_final_backtest.yaml` 与测试 `tests/test_four_track_final_backtest.py`；执行 `python -m src.train --config conf/train/four_track_lean_final_backtest.yaml --dry-run`（run: `runs/reports/20260303-113233`）和 `PYTHONPATH=.venv/lib/python3.11/site-packages:$PYTHONPATH python -m src.train --config conf/train/four_track_lean_final_backtest.yaml`（run: `runs/reports/20260303-113246`，best=`non_diffusion_r1_Mamba-Attn-EntmaxHard_ppo`, `sharpe=0.436015`, `total_return=0.224530`），并通过 `pytest -q` (30 passed, 2 skipped)。
 
 ## 接下来的任务 (Next Actions)
-- 继续 TODO.md 的下一项：4.3 四轨矩阵 LEAN 终极回测
+- 继续 TODO.md 的下一项：4.4 切入实盘模拟模式 (Phase B)

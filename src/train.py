@@ -127,6 +127,36 @@ class FrictionCalibrationResult:
     val_sharpe: float
     total_return: float
 
+
+@dataclass
+class FinalBacktestTrackResult:
+    track_id: str
+    model_id: str
+    variant: str
+    algorithm: str
+    seed: int
+    logit_scale: float
+    cash_scale: float
+    profile_topk: int | None
+    k_live: int
+    band_weight: float
+    band_notional: float
+    n_days: int
+    total_return: float
+    cagr: float
+    annualized_volatility: float
+    sharpe: float
+    max_drawdown: float
+    avg_turnover_ratio: float
+    avg_orders_per_day: float
+    execution_failure_rate: float
+    attempted_orders: int
+    failed_orders: int
+    tracking_error_pct: float
+    tracking_passed: bool
+    report_path: Path
+
+
 def _append_local_deps() -> None:
     preferred = PROJECT_ROOT / ".depslite"
     if preferred.exists():
@@ -409,6 +439,56 @@ def select_friction_best_candidate(
         ),
     )
     return aggregates[0], aggregates
+
+
+def extract_locked_friction_candidate(report_payload: dict[str, Any]) -> dict[str, Any]:
+    candidate_raw = report_payload.get("best_candidate")
+    if isinstance(candidate_raw, dict) and candidate_raw:
+        candidate = candidate_raw
+    else:
+        aggregate = report_payload.get("aggregate_results", [])
+        if not isinstance(aggregate, list) or not aggregate:
+            raise ValueError("Friction calibration report does not contain best_candidate.")
+        candidate = aggregate[0]
+
+    required = ("k_live", "band_weight", "band_notional")
+    missing = [key for key in required if key not in candidate]
+    if missing:
+        raise ValueError(
+            "Friction calibration candidate is missing required fields: "
+            f"{', '.join(missing)}",
+        )
+
+    return {
+        "k_live": int(candidate["k_live"]),
+        "band_weight": float(candidate["band_weight"]),
+        "band_notional": float(candidate["band_notional"]),
+        "avg_orders_per_day": float(candidate.get("avg_orders_per_day", float("nan"))),
+        "execution_failure_rate": float(candidate.get("execution_failure_rate", float("nan"))),
+        "score": float(candidate.get("score", float("nan"))),
+    }
+
+
+def rank_four_track_results(results: list[FinalBacktestTrackResult]) -> list[FinalBacktestTrackResult]:
+    if not results:
+        raise ValueError("No final backtest results available for ranking.")
+    return sorted(
+        results,
+        key=lambda item: (
+            float(item.sharpe),
+            float(item.total_return),
+            -float(item.max_drawdown),
+            -float(item.execution_failure_rate),
+        ),
+        reverse=True,
+    )
+
+
+def select_final_backtest_winner(
+    results: list[FinalBacktestTrackResult],
+) -> tuple[FinalBacktestTrackResult, list[FinalBacktestTrackResult]]:
+    leaderboard = rank_four_track_results(results)
+    return leaderboard[0], leaderboard
 
 
 def _parse_calendar_date(value: Any, *, field_name: str) -> pd.Timestamp:
@@ -3480,6 +3560,292 @@ def _load_calibration_model_profiles(
     return profiles
 
 
+def _load_final_backtest_model_profiles(
+    report_path: Path,
+    *,
+    dry_run: bool,
+    max_tracks: int,
+) -> list[dict[str, Any]]:
+    if not report_path.exists():
+        raise FileNotFoundError(f"best_models report not found: {report_path}")
+
+    with report_path.open("r", encoding="utf-8") as fp:
+        payload = json.load(fp) or {}
+    selected_models = payload.get("selected_models", [])
+    if not isinstance(selected_models, list) or not selected_models:
+        raise RuntimeError(f"No selected_models found in {report_path}")
+
+    profiles: list[dict[str, Any]] = []
+    for item in selected_models:
+        variant = str(item.get("variant", "unknown"))
+        algorithm = str(item.get("algorithm", "unknown"))
+        group_rank = int(item.get("group_rank", len(profiles) + 1))
+        model_id = str(item.get("finalist_id", f"{variant}_{algorithm}_r{group_rank}"))
+
+        best_model_path_raw = item.get("best_model_path")
+        best_model_path = None
+        if best_model_path_raw:
+            best_model_path = Path(str(best_model_path_raw))
+            if not best_model_path.is_absolute():
+                best_model_path = PROJECT_ROOT / best_model_path
+
+        source_checkpoint_raw = item.get("source_checkpoint_path")
+        source_checkpoint_path = None
+        if source_checkpoint_raw:
+            source_checkpoint_path = Path(str(source_checkpoint_raw))
+            if not source_checkpoint_path.is_absolute():
+                source_checkpoint_path = PROJECT_ROOT / source_checkpoint_path
+
+        profiles.append(
+            {
+                "model_id": model_id,
+                "variant": variant,
+                "algorithm": algorithm,
+                "seed": int(item.get("seed", 20260303 + len(profiles))),
+                "logit_scale": float(item.get("logit_scale", 5.0)),
+                "cash_scale": float(item.get("cash_scale", 1.0)),
+                "profile_topk": None if item.get("topk") is None else int(item.get("topk")),
+                "best_model_path": None if best_model_path is None else str(best_model_path),
+                "source_checkpoint_path": (
+                    None if source_checkpoint_path is None else str(source_checkpoint_path)
+                ),
+            },
+        )
+
+    if dry_run:
+        limit = max(1, int(max_tracks))
+        profiles = profiles[:limit]
+    return profiles
+
+
+def _resolve_friction_report_path(input_cfg: dict[str, Any]) -> Path:
+    report_cfg = input_cfg.get("friction_report")
+    if report_cfg:
+        report_path = Path(str(report_cfg))
+        if not report_path.is_absolute():
+            report_path = PROJECT_ROOT / report_path
+        if report_path.is_dir():
+            report_path = report_path / "friction_calibration_report.json"
+        if not report_path.exists():
+            raise FileNotFoundError(f"Friction calibration report does not exist: {report_path}")
+        return report_path
+
+    root_cfg = input_cfg.get("friction_root", "runs/friction_calibration")
+    root = Path(str(root_cfg))
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    candidates = sorted(root.glob("*/friction_calibration_report.json"))
+    if not candidates:
+        raise FileNotFoundError(f"No friction_calibration_report.json found under: {root}")
+    return candidates[-1]
+
+
+def _compute_max_drawdown(nav_series: np.ndarray) -> float:
+    series = np.asarray(nav_series, dtype=np.float64)
+    if series.size == 0:
+        return 0.0
+    running_max = np.maximum.accumulate(series)
+    running_max = np.maximum(running_max, 1e-12)
+    drawdown = 1.0 - (series / running_max)
+    return float(np.nanmax(np.clip(drawdown, 0.0, 1.0)))
+
+
+def _sanitize_track_token(value: str) -> str:
+    sanitized = "".join(ch if ch.isalnum() else "_" for ch in str(value))
+    sanitized = sanitized.strip("_")
+    return sanitized or "track"
+
+
+def _run_single_final_backtest_track(
+    *,
+    track_id: str,
+    profile: dict[str, Any],
+    env_kwargs: dict[str, Any],
+    fee_schedule: Any,
+    start_idx: int,
+    end_idx: int,
+    max_steps: int | None,
+    tracking_threshold_pct: float,
+    track_dir: Path,
+) -> FinalBacktestTrackResult:
+    from src.backtest.quantconnect import (
+        LedgerStep,
+        compute_tracking_metrics,
+        export_reconciliation_artifacts,
+        replay_lean_ledger,
+    )
+    from src.envs import StockEnv
+
+    env = StockEnv(**env_kwargs)
+    try:
+        observation, _ = env.reset(seed=int(profile["seed"]), options={"start_index": int(start_idx)})
+        prev_w_hard = np.asarray(observation["w_prev"], dtype=np.float64)
+
+        total_steps = int(end_idx - start_idx + 1)
+        if max_steps is not None:
+            total_steps = max(0, min(total_steps, int(max_steps)))
+
+        local_steps: list[LedgerStep] = []
+        returns: list[float] = []
+        nav_series: list[float] = []
+        turnover_ratios: list[float] = []
+        attempted_orders = 0
+        failed_orders = 0
+        executed_orders = 0
+        steps_done = 0
+
+        profile_key = f"{profile['variant']}|{profile['algorithm']}|{profile['model_id']}"
+        cash_bias = float(np.tanh((profile["cash_scale"] - 1.0) * 0.3))
+
+        while steps_done < total_steps:
+            action = _build_calibration_action(
+                observation,
+                step=steps_done,
+                profile_key=profile_key,
+                cash_bias=cash_bias,
+            )
+            next_obs, reward, terminated, truncated, info = env.step(action)
+
+            nav_before = float(info["nav_before_trade"])
+            min_trade_notional = float(env.min_trade_notional)
+            w_target = np.asarray(info["w_target"], dtype=np.float64)
+            w_hard = np.asarray(info["w_hard"], dtype=np.float64)
+
+            desired_notional = np.abs(w_target[:-1] - prev_w_hard[:-1]) * nav_before
+            executed_notional = np.abs(w_hard[:-1] - prev_w_hard[:-1]) * nav_before
+            attempt_mask = desired_notional >= min_trade_notional
+            fail_mask = attempt_mask & (executed_notional + 1e-9 < desired_notional * 0.95)
+            executed_mask = executed_notional >= min_trade_notional * 0.5
+
+            attempted_orders += int(attempt_mask.sum())
+            failed_orders += int(fail_mask.sum())
+            executed_orders += int(executed_mask.sum())
+
+            local_steps.append(
+                LedgerStep(
+                    step=steps_done,
+                    date=str(pd.Timestamp(info["date"]).date()),
+                    nav_before_trade=float(info["nav_before_trade"]),
+                    nav_after_trade=float(info["nav"]),
+                    turnover_dollar=float(info["turnover_dollar"]),
+                    fees_dollar=float(info["fees_dollar"]),
+                    w_target=np.asarray(info["w_target"], dtype=np.float64),
+                    w_hard=np.asarray(info["w_hard"], dtype=np.float64),
+                    fill_prices=np.asarray(info["fill_prices"], dtype=np.float64),
+                    tradeable_mask=np.asarray(info["tradeable_mask"], dtype=bool),
+                    action=np.asarray(action, dtype=np.float64),
+                ),
+            )
+
+            returns.append(float(reward))
+            nav_series.append(float(info["nav"]))
+            turnover_ratios.append(float(info["turnover_ratio"]))
+
+            steps_done += 1
+            prev_w_hard = w_hard
+            observation = next_obs
+            if terminated or truncated:
+                break
+
+        if not local_steps:
+            raise RuntimeError(f"Final backtest track {track_id} generated no ledger rows.")
+
+        lean_rows = replay_lean_ledger(
+            local_steps,
+            initial_cash=float(env.initial_cash),
+            fee_schedule=fee_schedule,
+            min_trade_notional=float(env.min_trade_notional),
+            num_assets=int(env.num_assets),
+        )
+        tracking_metrics = compute_tracking_metrics(local_steps, lean_rows)
+        artifacts = export_reconciliation_artifacts(
+            run_dir=track_dir,
+            tickers=env.tickers,
+            local_steps=local_steps,
+            lean_rows=lean_rows,
+            metrics=tracking_metrics,
+        )
+
+        log_returns = np.asarray(returns, dtype=np.float64)
+        n_days = max(int(len(local_steps)), 1)
+        total_return = float(nav_series[-1] / max(float(env.initial_cash), 1e-12) - 1.0)
+        annualized_volatility = (
+            float(np.sqrt(252.0) * float(log_returns.std(ddof=1))) if log_returns.size >= 2 else 0.0
+        )
+        cagr = float(np.exp(float(log_returns.sum()) * (252.0 / n_days)) - 1.0)
+        sharpe = _compute_val_sharpe(log_returns)
+        max_drawdown = _compute_max_drawdown(np.asarray(nav_series, dtype=np.float64))
+        avg_turnover_ratio = float(np.mean(turnover_ratios)) if turnover_ratios else 0.0
+        avg_orders_per_day = float(executed_orders / n_days)
+        execution_failure_rate = float(failed_orders / max(attempted_orders, 1))
+        tracking_error_pct = float(tracking_metrics["max_abs_tracking_error_pct"])
+        tracking_passed = tracking_error_pct <= float(tracking_threshold_pct)
+    finally:
+        env.close()
+
+    track_report = {
+        "track_id": track_id,
+        "profile": profile,
+        "execution": {
+            "k_live": int(env_kwargs.get("topk")) if env_kwargs.get("topk") is not None else None,
+            "band_weight": float(env_kwargs.get("band_weight", 0.0)),
+            "band_notional": float(env_kwargs.get("band_notional", 0.0)),
+            "min_trade_notional": float(env_kwargs.get("min_trade_notional", 0.0)),
+            "execution_mode": str(env_kwargs.get("execution_mode", "EOD")),
+        },
+        "metrics": {
+            "n_days": n_days,
+            "total_return": total_return,
+            "cagr": cagr,
+            "annualized_volatility": annualized_volatility,
+            "sharpe": sharpe,
+            "max_drawdown": max_drawdown,
+            "avg_turnover_ratio": avg_turnover_ratio,
+            "avg_orders_per_day": avg_orders_per_day,
+            "execution_failure_rate": execution_failure_rate,
+            "attempted_orders": int(attempted_orders),
+            "failed_orders": int(failed_orders),
+        },
+        "tracking": {
+            "threshold_pct": float(tracking_threshold_pct),
+            "passed": bool(tracking_passed),
+            "metrics": tracking_metrics,
+        },
+        "artifacts": artifacts,
+    }
+    report_path = track_dir / "track_report.json"
+    with report_path.open("w", encoding="utf-8") as fp:
+        json.dump(track_report, fp, ensure_ascii=True, indent=2)
+
+    return FinalBacktestTrackResult(
+        track_id=track_id,
+        model_id=str(profile["model_id"]),
+        variant=str(profile["variant"]),
+        algorithm=str(profile["algorithm"]),
+        seed=int(profile["seed"]),
+        logit_scale=float(profile["logit_scale"]),
+        cash_scale=float(profile["cash_scale"]),
+        profile_topk=None if profile.get("profile_topk") is None else int(profile["profile_topk"]),
+        k_live=int(env_kwargs.get("topk")) if env_kwargs.get("topk") is not None else -1,
+        band_weight=float(env_kwargs.get("band_weight", 0.0)),
+        band_notional=float(env_kwargs.get("band_notional", 0.0)),
+        n_days=n_days,
+        total_return=total_return,
+        cagr=cagr,
+        annualized_volatility=annualized_volatility,
+        sharpe=sharpe,
+        max_drawdown=max_drawdown,
+        avg_turnover_ratio=avg_turnover_ratio,
+        avg_orders_per_day=avg_orders_per_day,
+        execution_failure_rate=execution_failure_rate,
+        attempted_orders=int(attempted_orders),
+        failed_orders=int(failed_orders),
+        tracking_error_pct=tracking_error_pct,
+        tracking_passed=bool(tracking_passed),
+        report_path=report_path,
+    )
+
+
 def _run_single_friction_trial(
     *,
     env_kwargs: dict[str, Any],
@@ -3947,6 +4313,277 @@ def run_local_lean_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
         )
 
 
+def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool) -> None:
+    _append_local_deps()
+    from src.envs import StockEnv
+
+    seed = int(config.get("seed", 20260303))
+    _set_seed(seed)
+
+    input_cfg = dict(config.get("input", {}))
+    backtest_cfg = dict(config.get("backtest", {}))
+    env_cfg = dict(config.get("env", {}))
+    lean_cfg = dict(config.get("lean", {}))
+    run_cfg = dict(config.get("run", {}))
+
+    if dry_run and bool(backtest_cfg.get("dry_run_use_tiny_data", True)):
+        env_cfg["use_tiny_data"] = True
+        env_cfg["tiny_start_date"] = str(
+            backtest_cfg.get("dry_run_tiny_start_date", env_cfg.get("tiny_start_date", "2023-01-03")),
+        )
+        env_cfg["tiny_days"] = int(backtest_cfg.get("dry_run_tiny_days", env_cfg.get("tiny_days", 320)))
+
+    start_date = _parse_calendar_date(
+        backtest_cfg.get("test_start_date", "2024-01-01"),
+        field_name="backtest.test_start_date",
+    )
+    end_date = _parse_calendar_date(
+        backtest_cfg.get("test_end_date", "2026-02-20"),
+        field_name="backtest.test_end_date",
+    )
+
+    best_models_report_raw = input_cfg.get("best_models_report", "best_models/best_models_report.json")
+    best_models_report = Path(str(best_models_report_raw))
+    if not best_models_report.is_absolute():
+        best_models_report = PROJECT_ROOT / best_models_report
+    profiles = _load_final_backtest_model_profiles(
+        best_models_report,
+        dry_run=dry_run,
+        max_tracks=int(backtest_cfg.get("dry_run_max_tracks", 2)),
+    )
+    if not dry_run and len(profiles) > 4:
+        profiles = profiles[:4]
+    if not dry_run and len(profiles) < 4:
+        raise RuntimeError(
+            "Phase 4.3 requires four finalist models; "
+            f"got {len(profiles)} model(s) from {best_models_report}",
+        )
+
+    friction_report_path = _resolve_friction_report_path(input_cfg)
+    with friction_report_path.open("r", encoding="utf-8") as fp:
+        friction_payload = json.load(fp) or {}
+    locked_candidate = extract_locked_friction_candidate(friction_payload)
+    k_live = int(locked_candidate["k_live"])
+    band_weight = float(locked_candidate["band_weight"])
+    band_notional = float(locked_candidate["band_notional"])
+
+    threshold_raw = float(backtest_cfg.get("max_tracking_error_pct", 10.0))
+    tracking_threshold_pct = threshold_raw * 100.0 if threshold_raw <= 1.0 else threshold_raw
+
+    max_steps = backtest_cfg.get("max_steps")
+    if dry_run:
+        max_steps = int(backtest_cfg.get("dry_run_max_steps", 40))
+    elif max_steps is not None:
+        max_steps = int(max_steps)
+
+    tiny_paths, dataset_holder = _resolve_dataset_paths(
+        env_cfg,
+        prefix="four_track_lean_final_",
+    )
+    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
+
+    probe_env_kwargs = _build_env_kwargs(
+        env_cfg,
+        tiny_paths,
+        fee_schedule,
+        logit_scale=float(profiles[0]["logit_scale"]),
+        cash_scale=float(profiles[0]["cash_scale"]),
+        topk=k_live,
+    )
+    probe_env_kwargs["band_weight"] = band_weight
+    probe_env_kwargs["band_notional"] = band_notional
+
+    probe_env = StockEnv(**probe_env_kwargs)
+    try:
+        calendar = probe_env.calendar
+        start_idx, end_idx = _resolve_eval_window_indices(
+            calendar=calendar,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        resolved_start_date = pd.Timestamp(calendar[start_idx]).date()
+        resolved_end_date = pd.Timestamp(calendar[end_idx]).date()
+    finally:
+        probe_env.close()
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_cfg.get("output_dir", "runs/reports")) / run_id
+    if not run_dir.is_absolute():
+        run_dir = PROJECT_ROOT / run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    results: list[FinalBacktestTrackResult] = []
+    try:
+        for idx, profile in enumerate(profiles, start=1):
+            env_kwargs = _build_env_kwargs(
+                env_cfg,
+                tiny_paths,
+                fee_schedule,
+                logit_scale=float(profile["logit_scale"]),
+                cash_scale=float(profile["cash_scale"]),
+                topk=k_live,
+            )
+            env_kwargs["band_weight"] = band_weight
+            env_kwargs["band_notional"] = band_notional
+
+            track_id = f"track_{idx:02d}"
+            track_slug = _sanitize_track_token(profile["model_id"])
+            track_dir = run_dir / f"{track_id}_{track_slug}"
+            track_dir.mkdir(parents=True, exist_ok=True)
+
+            result = _run_single_final_backtest_track(
+                track_id=track_id,
+                profile=profile,
+                env_kwargs=env_kwargs,
+                fee_schedule=fee_schedule,
+                start_idx=start_idx,
+                end_idx=end_idx,
+                max_steps=max_steps,
+                tracking_threshold_pct=float(tracking_threshold_pct),
+                track_dir=track_dir,
+            )
+            results.append(result)
+            print(
+                "FOUR_TRACK_TRIAL "
+                f"track={result.track_id} "
+                f"model={result.model_id} "
+                f"variant={result.variant} "
+                f"algorithm={result.algorithm} "
+                f"sharpe={result.sharpe:.6f} "
+                f"total_return={result.total_return:.6f} "
+                f"tracking_error_pct={result.tracking_error_pct:.6f} "
+                f"report={result.report_path}",
+            )
+    finally:
+        if dataset_holder is not None:
+            dataset_holder.cleanup()
+
+    best_track, leaderboard = select_final_backtest_winner(results)
+
+    lean_root = Path(lean_cfg.get("root_dir", "Lean"))
+    if not lean_root.is_absolute():
+        lean_root = PROJECT_ROOT / lean_root
+    launcher_config = lean_root / "Launcher" / "config.json"
+    launcher_dll = lean_root / "Launcher" / "bin" / "Release" / "QuantConnect.Lean.Launcher.dll"
+    runtime_state = {
+        "lean_root": str(lean_root),
+        "launcher_config": str(launcher_config),
+        "launcher_config_exists": bool(launcher_config.exists()),
+        "launcher_dll": str(launcher_dll),
+        "launcher_dll_exists": bool(launcher_dll.exists()),
+        "dotnet_available": bool(shutil.which("dotnet")),
+        "execution_mode": "proxy_ledger_replay",
+    }
+
+    data_version = str(run_cfg.get("data_version", "sp100_adj_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase4_four_track_lean_final_backtest",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+    )
+
+    tracks_payload = [
+        {
+            "track_id": item.track_id,
+            "model_id": item.model_id,
+            "variant": item.variant,
+            "algorithm": item.algorithm,
+            "seed": item.seed,
+            "logit_scale": item.logit_scale,
+            "cash_scale": item.cash_scale,
+            "profile_topk": item.profile_topk,
+            "k_live": item.k_live,
+            "band_weight": item.band_weight,
+            "band_notional": item.band_notional,
+            "n_days": item.n_days,
+            "total_return": item.total_return,
+            "cagr": item.cagr,
+            "annualized_volatility": item.annualized_volatility,
+            "sharpe": item.sharpe,
+            "max_drawdown": item.max_drawdown,
+            "avg_turnover_ratio": item.avg_turnover_ratio,
+            "avg_orders_per_day": item.avg_orders_per_day,
+            "execution_failure_rate": item.execution_failure_rate,
+            "attempted_orders": item.attempted_orders,
+            "failed_orders": item.failed_orders,
+            "tracking_error_pct": item.tracking_error_pct,
+            "tracking_passed": item.tracking_passed,
+            "track_report_path": str(item.report_path),
+        }
+        for item in results
+    ]
+
+    leaderboard_payload = [
+        {
+            "rank": rank,
+            "track_id": item.track_id,
+            "model_id": item.model_id,
+            "variant": item.variant,
+            "algorithm": item.algorithm,
+            "sharpe": item.sharpe,
+            "total_return": item.total_return,
+            "max_drawdown": item.max_drawdown,
+            "tracking_error_pct": item.tracking_error_pct,
+            "track_report_path": str(item.report_path),
+        }
+        for rank, item in enumerate(leaderboard, start=1)
+    ]
+
+    report_payload = {
+        "manifest": manifest,
+        "dry_run": bool(dry_run),
+        "source_best_models_report": str(best_models_report),
+        "source_friction_report": str(friction_report_path),
+        "blind_window": {
+            "requested_start_date": str(start_date.date()),
+            "requested_end_date": str(end_date.date()),
+            "resolved_start_date": str(resolved_start_date),
+            "resolved_end_date": str(resolved_end_date),
+            "start_index": int(start_idx),
+            "end_index": int(end_idx),
+            "n_calendar_days": int(end_idx - start_idx + 1),
+            "forced_max_steps": None if max_steps is None else int(max_steps),
+        },
+        "locked_execution_params": locked_candidate,
+        "tracking_threshold_pct": float(tracking_threshold_pct),
+        "lean_runtime": runtime_state,
+        "tracks": tracks_payload,
+        "leaderboard": leaderboard_payload,
+        "best_track": leaderboard_payload[0],
+    }
+
+    report_path = run_dir / "four_track_final_backtest_report.json"
+    with report_path.open("w", encoding="utf-8") as fp:
+        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
+
+    pd.DataFrame(leaderboard_payload).to_csv(run_dir / "four_track_leaderboard.csv", index=False)
+    manifest_path = run_dir / "run_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fp:
+        json.dump(manifest, fp, ensure_ascii=True, indent=2)
+
+    failed_tracking = [item for item in results if not item.tracking_passed]
+    print(
+        "FOUR_TRACK_DONE "
+        f"tracks={len(results)} "
+        f"best_track={best_track.track_id} "
+        f"best_model={best_track.model_id} "
+        f"best_sharpe={best_track.sharpe:.6f} "
+        f"best_total_return={best_track.total_return:.6f} "
+        f"report={report_path}",
+    )
+
+    if failed_tracking:
+        failed_ids = ", ".join(item.track_id for item in failed_tracking)
+        raise RuntimeError(
+            "Final four-track backtest tracking check failed for: "
+            f"{failed_ids} (threshold_pct={tracking_threshold_pct:.6f})",
+        )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Training entrypoint")
     parser.add_argument(
@@ -3990,6 +4627,9 @@ def main() -> None:
         return
     if runner == "local_lean_sanity":
         run_local_lean_sanity(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "four_track_lean_final_backtest":
+        run_four_track_lean_final_backtest(config=config, dry_run=bool(args.dry_run))
         return
     raise ValueError(f"Unknown runner: {runner}")
 
