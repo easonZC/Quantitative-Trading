@@ -790,6 +790,7 @@ project_root/
     MODEL_ZOO.md         # 模型清单与 Optuna 调参靶点（Phase 3 必读）
     CROSS_ASSET_MIXER.md # 截面 Mixer 与 mask 契约（必读）
     CODEX_AUTOPILOT_RUNBOOK.md # Codex 无人值守：Context Pack + Loop + Stop/Kill switch
+  Lean/                  # Lean开源库，作为重要回测引擎,具体使用方式查看https://github.com/QuantConnect/Lean及 project_root/docs/LEAN_GUIDE.md
   conf/                  # Hydra/OmegaConf 配置簇
     data/                # 数据集路径、标准化窗口、价格提取口径
     env/                 # 交易成本、滑点模型、环境交互
@@ -829,7 +830,6 @@ project_root/
         checkpoints/     # 属于本次 run 的模型权重存储器 (Best & Periodic)
     loop_sessions/       # 外层守护进程 (run_agent_loop) 多次运行按 Session 分组存放的追踪日志
     _last_*.log          # 最新系统级快照 (如 _last_pytest.log)
-Lean/                    # Lean开源库，作为重要回测引擎,具体使用方式查看https://github.com/QuantConnect/Lean及 project_root/docs/LEAN_GUIDE.md
 ```
 
 ### 10.1 Config 设置规范（必须）

@@ -1,13 +1,13 @@
 # AGENT_STATE
 
 ## Current phase
-- Phase: 0 (Scaffolding) & Phase 1.1 (Env & Normalization)
+- Phase: 1.1 completed (Env & Normalization)
 
 ## Objective (1 sentence)
-- 校验项目基础目录结构，生成并安装核心依赖 (requirements.txt)，并开始基于离线数据预计算 PIT 成分掩码。
+- 已完成 Phase 0 脚手架与 Phase 1.1 掩码骨架，下一步进入 Phase 1.2 的 TS-only 标准化实现。
 
 ## Next task (single-task)
-- Task: (在写代码前，请你静默、完整地查阅 ARCHITECTURE.md 中的“第 10 节 工程物理目录结构”与“第 14 节 Phase 0/Phase 1 里程碑”，确保对系统全貌有全局观) 你的任务是：1. 确认或补齐 `src/`, `conf/`, `tests/`, `runs/` 目录结构；2. 在根目录创建并写入项目所需的 `requirements.txt`；3. 在 `src/envs/masks.py` 中编写 Phase 1.1 的历史成分解析与掩码生成逻辑（只构建骨架和数据加载入口即可），并提供对应的 `tests/test_masks.py` 测试。
+- Task: 在 `src/envs/` 实现滚动 TS-only 标准化算子（覆盖 OHLCV 与 macro），并补齐防未来信息泄漏的单元测试。
 
 ## Allowed files (whitelist)
 - AGENT_STATE.md
@@ -18,10 +18,20 @@
 ## Commands (must pass)
 - pytest tests/test_masks.py -q
 
+## What changed
+- 已确认并补齐目录：`src/`, `conf/`（含 data/env/model/train/bt/exec 子目录）, `tests/`, `runs/`。
+- 新建 `requirements.txt`，写入 Phase 0/1 所需核心依赖。
+- 新建 `src/envs/masks.py`：实现 PIT 成分加载入口（CSV/Parquet）、OHLCV 有效日期加载、`availability_mask`/`data_valid_mask`/`min_history_mask` 与 `tradeable_mask` 组合骨架。
+- 新建 `tests/test_masks.py`：覆盖成分解析去重标准化与三层掩码联立逻辑。
+
+## How to reproduce
+- `pytest tests/test_masks.py -q`
+- `pytest -q`
+
 ## Last failure
 - Date/Run: N/A
 - Error: N/A
-- Pointer: 刚刚启动 Phase 1，无报错历史。
+- Pointer: 当前任务首轮完成并通过测试。
 
 ## Stop conditions
 - Max iterations: 500
