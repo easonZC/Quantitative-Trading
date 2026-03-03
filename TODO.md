@@ -18,7 +18,7 @@
 - [x] **2.2 环境与大模型打通 Sanity Check (C1)**：跑 `TCN + SAC`，从头到尾完成一次 `env.step` 更新循环，确认无 Shape mismatch 并能打印 loss。
   **[Agent 必读指南]**: 注意结合 `[docs/MODEL_ZOO.md]` 里给出的默认 TCN 推荐结构。
 - [x] **2.3 BC 预训练 (行为克隆)**：使用 MSE loss 拟合 `1/N` 等权基准，让模型预热。
-- [ ] **2.4 执行 18 组矩阵对比实验 (Matrix Run)**：循环执行定义好的 18 组骨干变体（3x3x2），验证集 checkpoint 为 `val_sharpe`，并粗筛 `logit_scale` 等温度参数。
+- [x] **2.4 执行 18 组矩阵对比实验 (Matrix Run)**：循环执行定义好的 18 组骨干变体（3x3x2），验证集 checkpoint 为 `val_sharpe`，并粗筛 `logit_scale` 等温度参数。
 
 ## Phase 3: 优胜劣汰与大超参时代 (Top-N & Optuna)
 - [ ] **3.1 提取冠军大基座**：结合 Val 表现筛去劣势项，提取各架构分类下的 Top 权重并存入 `baseline_models/`。

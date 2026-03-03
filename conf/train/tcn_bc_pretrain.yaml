@@ -9,6 +9,7 @@ env:
   initial_cash: 4000.0
   universe_col: symbol
   logit_scale: 5.0
+  cash_scale: 1.0
   topk: null
   min_weight: 0.0
   band_weight: 0.0

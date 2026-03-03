@@ -65,6 +65,7 @@ class StockEnv(_EnvBase):
         normalizer: RollingTSNormalizer | None = None,
         fee_schedule: FeeSchedule | None = None,
         logit_scale: float = 5.0,
+        cash_scale: float = 1.0,
         topk: int | None = 15,
         min_weight: float = 0.01,
         band_weight: float = 0.01,
@@ -97,6 +98,7 @@ class StockEnv(_EnvBase):
         self._fee_schedule = fee_schedule or FeeSchedule()
 
         self.logit_scale = float(logit_scale)
+        self.cash_scale = float(cash_scale)
         self.topk = None if topk is None else int(topk)
         self.min_weight = float(min_weight)
         self.band_weight = float(band_weight)
@@ -472,7 +474,8 @@ class StockEnv(_EnvBase):
         clipped = np.clip(action.astype(np.float64), -1.0, 1.0)
         stock_logits = clipped[:-1] * self.logit_scale
         stock_logits = np.where(tradeable_mask, stock_logits, -1e9)
-        logits = np.concatenate([stock_logits, clipped[-1:]])
+        cash_logit = clipped[-1] * self.cash_scale
+        logits = np.concatenate([stock_logits, [cash_logit]])
 
         w_soft = _sparse_simplex(logits)
         stock_soft = np.where(tradeable_mask, w_soft[:-1], 0.0)

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import random
+import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +19,28 @@ import yaml
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class MatrixVariant:
+    temporal: str
+    mixer: str
+    execution_mapping: str
+
+    @property
+    def signature(self) -> str:
+        return f"{self.temporal}-{self.mixer}-{self.execution_mapping}"
+
+
+@dataclass
+class MatrixTrialResult:
+    variant: MatrixVariant
+    seed: int
+    logit_scale: float
+    cash_scale: float
+    val_sharpe: float
+    total_return: float
+    checkpoint_path: Path
 
 
 def _append_local_deps() -> None:
@@ -165,6 +192,160 @@ def build_equal_weight_target(tradeable_mask: np.ndarray) -> np.ndarray:
     return target
 
 
+def build_matrix_variants() -> list[MatrixVariant]:
+    temporal_backbones = ("TCN", "Mamba", "PatchTST")
+    cross_asset_mixers = ("None", "Attn", "DeepSets")
+    execution_mappings = ("EntmaxOnly", "EntmaxHard")
+    return [
+        MatrixVariant(temporal=temporal, mixer=mixer, execution_mapping=execution_mapping)
+        for temporal in temporal_backbones
+        for mixer in cross_asset_mixers
+        for execution_mapping in execution_mappings
+    ]
+
+
+def build_matrix_trial_grid(
+    variants: list[MatrixVariant],
+    *,
+    seeds: list[int],
+    logit_scales: list[float],
+    cash_scales: list[float],
+) -> list[tuple[MatrixVariant, int, float, float]]:
+    return [
+        (variant, int(seed), float(logit_scale), float(cash_scale))
+        for variant in variants
+        for seed in seeds
+        for logit_scale in logit_scales
+        for cash_scale in cash_scales
+    ]
+
+
+def _resolve_dataset_paths(
+    env_cfg: dict[str, Any],
+    *,
+    prefix: str,
+) -> tuple[dict[str, Path], tempfile.TemporaryDirectory[str] | None]:
+    lookback = int(env_cfg.get("lookback", 8))
+    tiny_days = int(env_cfg.get("tiny_days", max(lookback + 4, 12)))
+
+    if bool(env_cfg.get("use_tiny_data", True)):
+        holder = tempfile.TemporaryDirectory(prefix=prefix)
+        tiny_paths = _create_tiny_dataset(Path(holder.name), num_days=tiny_days)
+        return tiny_paths, holder
+
+    paths = {
+        "constituents_path": Path(env_cfg["constituents_path"]),
+        "universe_path": Path(env_cfg["universe_path"]),
+        "ohlcv_dir": Path(env_cfg["ohlcv_dir"]),
+        "macro_path": Path(env_cfg["macro_path"]),
+        "snapshot_path": Path(env_cfg["intraday_snapshot_path"]),
+        "exec_path": Path(env_cfg["intraday_exec_path"]),
+    }
+    return paths, None
+
+
+def _build_fee_schedule_from_env_cfg(env_cfg: dict[str, Any]) -> Any:
+    from src.envs import FeeSchedule
+
+    return FeeSchedule(
+        commission_bps=float(env_cfg.get("commission_bps", 0.0)),
+        slippage_bps=float(env_cfg.get("slippage_bps", 5.0)),
+        sec_fee_rate=float(env_cfg.get("sec_fee_rate", 0.0)),
+        sec_fee_min=float(env_cfg.get("sec_fee_min", 0.0)),
+        taf_per_share=float(env_cfg.get("taf_per_share", 0.0)),
+        taf_min=float(env_cfg.get("taf_min", 0.0)),
+        taf_max=float(env_cfg.get("taf_max", 0.0)),
+    )
+
+
+def _build_env_kwargs(
+    env_cfg: dict[str, Any],
+    tiny_paths: dict[str, Path],
+    fee_schedule: Any,
+    *,
+    logit_scale: float,
+    cash_scale: float,
+    topk: int | None,
+) -> dict[str, Any]:
+    return {
+        "execution_mode": env_cfg.get("execution_mode", "EOD"),
+        "lookback": int(env_cfg.get("lookback", 8)),
+        "initial_cash": float(env_cfg.get("initial_cash", 4_000.0)),
+        "ohlcv_dir": tiny_paths["ohlcv_dir"],
+        "intraday_snapshot_path": tiny_paths["snapshot_path"],
+        "intraday_exec_path": tiny_paths["exec_path"],
+        "macro_path": tiny_paths["macro_path"],
+        "constituents_path": tiny_paths["constituents_path"],
+        "universe_path": tiny_paths["universe_path"],
+        "universe_col": env_cfg.get("universe_col", "symbol"),
+        "fee_schedule": fee_schedule,
+        "logit_scale": float(logit_scale),
+        "cash_scale": float(cash_scale),
+        "topk": topk,
+        "min_weight": float(env_cfg.get("min_weight", 0.0)),
+        "band_weight": float(env_cfg.get("band_weight", 0.0)),
+        "band_notional": float(env_cfg.get("band_notional", 0.0)),
+        "min_trade_notional": float(env_cfg.get("min_trade_notional", 0.0)),
+    }
+
+
+def _build_run_manifest(
+    *,
+    run_id: str,
+    seed: int,
+    data_version: str,
+    model_signature: str,
+    fee_schedule_id: str,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        git_hash = (
+            subprocess.check_output(
+                ["git", "rev-parse", "HEAD"],
+                cwd=PROJECT_ROOT,
+                text=True,
+            )
+            .strip()
+        )
+    except Exception:
+        git_hash = "unknown"
+
+    config_blob = json.dumps(config, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    config_hash = hashlib.sha256(config_blob).hexdigest()[:16]
+    return {
+        "run_id": run_id,
+        "seed": int(seed),
+        "git_hash": git_hash,
+        "data_version": data_version,
+        "config_hash": config_hash,
+        "model_signature": model_signature,
+        "fee_schedule_id": fee_schedule_id,
+    }
+
+
+def _compute_val_sharpe(log_returns: np.ndarray) -> float:
+    if log_returns.size < 2:
+        return 0.0
+    sigma = float(log_returns.std(ddof=1))
+    if sigma <= 1e-12:
+        return 0.0
+    return float(np.sqrt(252.0) * float(log_returns.mean()) / sigma)
+
+
+def _resolve_execution_topk(
+    execution_mapping: str,
+    env_cfg: dict[str, Any],
+) -> int | None:
+    if execution_mapping == "EntmaxOnly":
+        return None
+    if execution_mapping == "EntmaxHard":
+        topk = env_cfg.get("topk")
+        if topk is None:
+            return 15
+        return int(topk)
+    raise ValueError(f"Unsupported execution_mapping: {execution_mapping}")
+
+
 def run_tcn_sac_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
@@ -224,6 +405,7 @@ def run_tcn_sac_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
         "universe_col": env_cfg.get("universe_col", "symbol"),
         "fee_schedule": fee_schedule,
         "logit_scale": float(env_cfg.get("logit_scale", 5.0)),
+        "cash_scale": float(env_cfg.get("cash_scale", 1.0)),
         "topk": env_cfg.get("topk", 2),
         "min_weight": float(env_cfg.get("min_weight", 0.0)),
         "band_weight": float(env_cfg.get("band_weight", 0.0)),
@@ -405,6 +587,7 @@ def run_tcn_bc_pretrain(config: dict[str, Any], *, dry_run: bool) -> None:
         universe_col=env_cfg.get("universe_col", "symbol"),
         fee_schedule=fee_schedule,
         logit_scale=float(env_cfg.get("logit_scale", 5.0)),
+        cash_scale=float(env_cfg.get("cash_scale", 1.0)),
         topk=env_cfg.get("topk"),
         min_weight=float(env_cfg.get("min_weight", 0.0)),
         band_weight=float(env_cfg.get("band_weight", 0.0)),
@@ -584,6 +767,419 @@ def run_tcn_bc_pretrain(config: dict[str, Any], *, dry_run: bool) -> None:
         print(f"BC_CHECKPOINT path={checkpoint_path}")
 
 
+def _build_temporal_encoder(
+    temporal_name: str,
+    *,
+    input_features: int,
+    model_cfg: dict[str, Any],
+) -> Any:
+    from src.models.encoders import (
+        MambaTemporalEncoder,
+        PatchTSTTemporalEncoder,
+        TCNTemporalEncoder,
+    )
+
+    if temporal_name == "TCN":
+        tcn_cfg = dict(model_cfg.get("tcn", {}))
+        return TCNTemporalEncoder(
+            input_features=input_features,
+            channels=tuple(int(v) for v in tcn_cfg.get("channels", [32, 32, 32, 32])),
+            kernel_size=int(tcn_cfg.get("kernel_size", 2)),
+            dropout=float(tcn_cfg.get("dropout", 0.2)),
+        )
+    if temporal_name == "Mamba":
+        mamba_cfg = dict(model_cfg.get("mamba", {}))
+        return MambaTemporalEncoder(
+            input_features=input_features,
+            d_model=int(mamba_cfg.get("d_model", 64)),
+            d_conv=int(mamba_cfg.get("d_conv", 4)),
+            n_layers=int(mamba_cfg.get("n_layers", 2)),
+            dropout=float(mamba_cfg.get("dropout", 0.1)),
+        )
+    if temporal_name == "PatchTST":
+        patch_cfg = dict(model_cfg.get("patchtst", {}))
+        return PatchTSTTemporalEncoder(
+            input_features=input_features,
+            d_model=int(patch_cfg.get("d_model", 64)),
+            patch_len=int(patch_cfg.get("patch_len", 4)),
+            stride=int(patch_cfg.get("stride", 4)),
+            n_heads=int(patch_cfg.get("n_heads", 4)),
+            num_layers=int(patch_cfg.get("num_layers", 2)),
+            dropout=float(patch_cfg.get("dropout", 0.1)),
+            max_patches=int(patch_cfg.get("max_patches", 64)),
+        )
+    raise ValueError(f"Unsupported temporal encoder: {temporal_name}")
+
+
+def _build_cross_asset_mixer(
+    mixer_name: str,
+    *,
+    d_model: int,
+    model_cfg: dict[str, Any],
+) -> Any:
+    from src.models.mixers import (
+        CrossAssetAttentionMixer,
+        DeepSetsMixer,
+        IdentityCrossAssetMixer,
+    )
+
+    if mixer_name == "None":
+        return IdentityCrossAssetMixer()
+    if mixer_name == "Attn":
+        mixer_cfg = dict(model_cfg.get("mixer_attn", {}))
+        return CrossAssetAttentionMixer(
+            d_model=d_model,
+            n_heads=int(mixer_cfg.get("n_heads", 4)),
+            dropout=float(mixer_cfg.get("dropout", 0.0)),
+        )
+    if mixer_name == "DeepSets":
+        mixer_cfg = dict(model_cfg.get("mixer_deepsets", {}))
+        return DeepSetsMixer(
+            d_model=d_model,
+            hidden_dim=int(mixer_cfg.get("hidden_dim", d_model)),
+            dropout=float(mixer_cfg.get("dropout", 0.0)),
+        )
+    raise ValueError(f"Unsupported cross-asset mixer: {mixer_name}")
+
+
+def _evaluate_matrix_policy(
+    model: Any,
+    *,
+    env_kwargs: dict[str, Any],
+    seed: int,
+) -> tuple[float, float]:
+    from src.envs import StockEnv
+
+    eval_env = StockEnv(**env_kwargs)
+    try:
+        obs, _ = eval_env.reset(seed=seed)
+        returns: list[float] = []
+        nav_start = float(eval_env.initial_cash)
+        nav_end = nav_start
+
+        while True:
+            action, _ = model.predict(obs, deterministic=True)
+            obs, reward, terminated, truncated, info = eval_env.step(action)
+            returns.append(float(reward))
+            nav_end = float(info["nav"])
+            if terminated or truncated:
+                break
+    finally:
+        eval_env.close()
+
+    val_sharpe = _compute_val_sharpe(np.asarray(returns, dtype=np.float64))
+    total_return = float(nav_end / max(nav_start, 1e-12) - 1.0)
+    return val_sharpe, total_return
+
+
+def _run_single_matrix_trial(
+    *,
+    variant: MatrixVariant,
+    seed: int,
+    logit_scale: float,
+    cash_scale: float,
+    env_cfg: dict[str, Any],
+    model_cfg: dict[str, Any],
+    rl_cfg: dict[str, Any],
+    tiny_paths: dict[str, Path],
+    run_dir: Path,
+    dry_run: bool,
+) -> MatrixTrialResult:
+    _append_local_deps()
+    os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+    Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
+
+    import torch
+    from gymnasium import spaces
+    from stable_baselines3 import SAC
+    from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
+    from stable_baselines3.common.vec_env import DummyVecEnv
+
+    from src.envs import StockEnv
+
+    _set_seed(seed)
+    torch.manual_seed(seed)
+
+    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
+    topk = _resolve_execution_topk(variant.execution_mapping, env_cfg)
+    env_kwargs = _build_env_kwargs(
+        env_cfg=env_cfg,
+        tiny_paths=tiny_paths,
+        fee_schedule=fee_schedule,
+        logit_scale=logit_scale,
+        cash_scale=cash_scale,
+        topk=topk,
+    )
+
+    probe_env = StockEnv(**env_kwargs)
+    try:
+        obs_space = probe_env.observation_space
+        input_features = int(obs_space.spaces["x_adj"].shape[-1])
+    finally:
+        probe_env.close()
+
+    class MatrixFeatureExtractor(BaseFeaturesExtractor):
+        def __init__(
+            self,
+            observation_space: spaces.Dict,
+            *,
+            temporal_name: str,
+            mixer_name: str,
+            model_cfg_local: dict[str, Any],
+        ) -> None:
+            macro_dim = int(observation_space.spaces["macro"].shape[0])
+            w_prev_dim = int(observation_space.spaces["w_prev"].shape[0])
+            temporal = _build_temporal_encoder(
+                temporal_name=temporal_name,
+                input_features=input_features,
+                model_cfg=model_cfg_local,
+            )
+            d_model = int(temporal.output_dim)
+            features_dim = int((2 * d_model) + macro_dim + w_prev_dim + w_prev_dim)
+            super().__init__(observation_space, features_dim=features_dim)
+            self.temporal = temporal
+            self.mixer = _build_cross_asset_mixer(
+                mixer_name=mixer_name,
+                d_model=d_model,
+                model_cfg=model_cfg_local,
+            )
+
+        def forward(self, observations: dict[str, torch.Tensor]) -> torch.Tensor:
+            x_adj = observations["x_adj"]
+            tradeable_mask = observations["tradeable_mask"] > 0.5
+            macro = observations["macro"]
+            w_prev = observations["w_prev"]
+            delta_exec = observations["delta_exec"]
+
+            h_stock = self.temporal(x_adj)
+            h_mixed = self.mixer(h_stock, tradeable_mask)
+            h_final = torch.cat([h_stock, h_mixed], dim=-1)
+            mask_expanded = tradeable_mask.unsqueeze(-1).to(dtype=h_final.dtype)
+            pooled = (h_final * mask_expanded).sum(dim=1) / mask_expanded.sum(dim=1).clamp(min=1.0)
+            return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
+
+    policy_kwargs = {
+        "features_extractor_class": MatrixFeatureExtractor,
+        "features_extractor_kwargs": {
+            "temporal_name": variant.temporal,
+            "mixer_name": variant.mixer,
+            "model_cfg_local": model_cfg,
+        },
+        "net_arch": [int(v) for v in rl_cfg.get("net_arch", [128, 128])],
+    }
+
+    total_timesteps = int(
+        rl_cfg.get("dry_run_timesteps", 48) if dry_run else rl_cfg.get("total_timesteps", 20_000),
+    )
+
+    def make_env() -> StockEnv:
+        return StockEnv(**env_kwargs)
+
+    vec_env = DummyVecEnv([make_env])
+    model = SAC(
+        policy="MultiInputPolicy",
+        env=vec_env,
+        learning_rate=float(rl_cfg.get("learning_rate", 3e-4)),
+        buffer_size=int(rl_cfg.get("buffer_size", 512)),
+        learning_starts=int(rl_cfg.get("learning_starts", 4)),
+        batch_size=int(rl_cfg.get("batch_size", 8)),
+        tau=float(rl_cfg.get("tau", 0.005)),
+        gamma=float(rl_cfg.get("gamma", 0.99)),
+        train_freq=(int(rl_cfg.get("train_freq", 1)), "step"),
+        gradient_steps=int(rl_cfg.get("gradient_steps", 1)),
+        policy_kwargs=policy_kwargs,
+        seed=seed,
+        device="cpu",
+        verbose=0,
+    )
+
+    try:
+        model.learn(total_timesteps=total_timesteps, progress_bar=False)
+    finally:
+        vec_env.close()
+
+    val_sharpe, total_return = _evaluate_matrix_policy(
+        model,
+        env_kwargs=env_kwargs,
+        seed=seed + 17,
+    )
+
+    checkpoint_path = run_dir / "checkpoints" / f"{variant.signature}_seed{seed}_ls{logit_scale:g}_cs{cash_scale:g}.pt"
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "policy_state_dict": model.policy.state_dict(),
+            "seed": seed,
+            "variant": variant.signature,
+            "logit_scale": logit_scale,
+            "cash_scale": cash_scale,
+            "val_sharpe": val_sharpe,
+            "total_return": total_return,
+        },
+        checkpoint_path,
+    )
+    return MatrixTrialResult(
+        variant=variant,
+        seed=seed,
+        logit_scale=logit_scale,
+        cash_scale=cash_scale,
+        val_sharpe=val_sharpe,
+        total_return=total_return,
+        checkpoint_path=checkpoint_path,
+    )
+
+
+def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
+    _append_local_deps()
+    os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+    Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
+
+    seed = int(config.get("seed", 20260303))
+    _set_seed(seed)
+
+    env_cfg = dict(config.get("env", {}))
+    model_cfg = dict(config.get("model", {}))
+    rl_cfg = dict(config.get("rl", {}))
+    matrix_cfg = dict(config.get("matrix", {}))
+    run_cfg = dict(config.get("run", {}))
+
+    variants = build_matrix_variants()
+    seed_grid = [seed] if dry_run else [int(v) for v in matrix_cfg.get("seeds", [seed])]
+    logit_scales = [float(v) for v in matrix_cfg.get("logit_scales", [1.0, 5.0, 15.0])]
+    cash_scales = [float(v) for v in matrix_cfg.get("cash_scales", [1.0])]
+    trial_grid = build_matrix_trial_grid(
+        variants,
+        seeds=seed_grid,
+        logit_scales=logit_scales,
+        cash_scales=cash_scales,
+    )
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_cfg.get("output_dir", "runs/matrix")) / run_id
+    if not run_dir.is_absolute():
+        run_dir = PROJECT_ROOT / run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    data_version = str(run_cfg.get("data_version", "tiny_synth_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="matrix_3x3x2_sac",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+    )
+
+    tiny_paths, dataset_holder = _resolve_dataset_paths(
+        env_cfg,
+        prefix="matrix_18_sac_",
+    )
+
+    results: list[MatrixTrialResult] = []
+    try:
+        for index, (variant, trial_seed, logit_scale, cash_scale) in enumerate(trial_grid, start=1):
+            result = _run_single_matrix_trial(
+                variant=variant,
+                seed=trial_seed,
+                logit_scale=logit_scale,
+                cash_scale=cash_scale,
+                env_cfg=env_cfg,
+                model_cfg=model_cfg,
+                rl_cfg=rl_cfg,
+                tiny_paths=tiny_paths,
+                run_dir=run_dir,
+                dry_run=dry_run,
+            )
+            results.append(result)
+            print(
+                "MATRIX_TRIAL "
+                f"idx={index}/{len(trial_grid)} "
+                f"variant={result.variant.signature} "
+                f"seed={result.seed} "
+                f"logit_scale={result.logit_scale:.2f} "
+                f"cash_scale={result.cash_scale:.2f} "
+                f"val_sharpe={result.val_sharpe:.6f} "
+                f"total_return={result.total_return:.6f}",
+            )
+    finally:
+        if dataset_holder is not None:
+            dataset_holder.cleanup()
+
+    if not results:
+        raise RuntimeError("Matrix run did not produce any trial results.")
+
+    by_variant: dict[str, MatrixTrialResult] = {}
+    for result in results:
+        signature = result.variant.signature
+        current = by_variant.get(signature)
+        if current is None or result.val_sharpe > current.val_sharpe:
+            by_variant[signature] = result
+
+    best_overall = max(results, key=lambda x: x.val_sharpe)
+    leaderboard = [
+        {
+            "variant": item.variant.signature,
+            "seed": item.seed,
+            "logit_scale": item.logit_scale,
+            "cash_scale": item.cash_scale,
+            "val_sharpe": item.val_sharpe,
+            "total_return": item.total_return,
+            "checkpoint_path": str(item.checkpoint_path),
+        }
+        for item in sorted(by_variant.values(), key=lambda x: x.val_sharpe, reverse=True)
+    ]
+
+    report_payload = {
+        "manifest": manifest,
+        "dry_run": bool(dry_run),
+        "n_variants": len(variants),
+        "n_trials": len(results),
+        "trial_grid": {
+            "seeds": seed_grid,
+            "logit_scales": logit_scales,
+            "cash_scales": cash_scales,
+        },
+        "checkpoint_metric": "val_sharpe",
+        "best_overall": {
+            "variant": best_overall.variant.signature,
+            "seed": best_overall.seed,
+            "logit_scale": best_overall.logit_scale,
+            "cash_scale": best_overall.cash_scale,
+            "val_sharpe": best_overall.val_sharpe,
+            "total_return": best_overall.total_return,
+            "checkpoint_path": str(best_overall.checkpoint_path),
+        },
+        "leaderboard": leaderboard,
+    }
+
+    report_path = run_dir / "matrix_report.json"
+    with report_path.open("w", encoding="utf-8") as fp:
+        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
+
+    manifest_path = run_dir / "run_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fp:
+        json.dump(manifest, fp, ensure_ascii=True, indent=2)
+
+    for signature in sorted(by_variant):
+        item = by_variant[signature]
+        print(
+            "MATRIX_BEST "
+            f"variant={signature} "
+            f"seed={item.seed} "
+            f"logit_scale={item.logit_scale:.2f} "
+            f"cash_scale={item.cash_scale:.2f} "
+            f"val_sharpe={item.val_sharpe:.6f}",
+        )
+    print(
+        "MATRIX_DONE "
+        f"trials={len(results)} "
+        f"best_variant={best_overall.variant.signature} "
+        f"val_sharpe={best_overall.val_sharpe:.6f} "
+        f"report={report_path}",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Training entrypoint")
     parser.add_argument(
@@ -609,6 +1205,9 @@ def main() -> None:
         return
     if runner == "tcn_bc_pretrain":
         run_tcn_bc_pretrain(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "matrix_18_sac":
+        run_matrix_18_sac(config=config, dry_run=bool(args.dry_run))
         return
     raise ValueError(f"Unknown runner: {runner}")
 

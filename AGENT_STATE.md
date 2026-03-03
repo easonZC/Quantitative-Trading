@@ -5,7 +5,7 @@
 > 2. **禁止自造任务**：你只负责解决当前的具体目标。当目标达成，立刻停止。严禁为了显示工作量而自己主动发散去检查其他代码！
 
 ## 当前正在攻克的 TODO
-- Phase 2 - 2.4 执行 18 组矩阵对比实验 (Matrix Run)
+- Phase 3 - 3.1 提取冠军大基座
 
 ## 工作进度草稿 / Checkpoints
 - 开始新的自动化流程
@@ -16,6 +16,7 @@
 - 2026-03-03: 完成 Phase 2 的 `2.1 基础模型类编写`，新增 `src/models/encoders/base_temporal_encoder.py`、`src/models/mixers/base_cross_asset_mixer.py`、`src/models/heads/base_policy_head.py`，并补充 `tests/test_models_base.py` 覆盖维度契约、掩码屏蔽与 `N+1` 输出；执行 `pytest -q` (12 passed, 1 skipped)。
 - 2026-03-03: 完成 Phase 2 的 `2.2 环境与大模型打通 Sanity Check (C1)`，新增 `src/models/encoders/tcn_encoder.py`（按 `docs/MODEL_ZOO.md` 默认 `kernel_size=2/dropout=0.2/dilation=2^i`）、`src/train.py` 与 `conf/train/tcn_sac_sanity.yaml`，通过 `python -m src.train --config conf/train/tcn_sac_sanity.yaml --dry-run` 打通 `TCN + SAC`，输出 `SANITY_ENV_STEP` 与 `SANITY_LOSS`（actor/critic loss 均为有限值）；并执行 `pytest -q` (14 passed, 1 skipped)。
 - 2026-03-03: 完成 Phase 2 的 `2.3 BC 预训练 (行为克隆)`，在 `src/train.py` 新增 `tcn_bc_pretrain` 训练入口（MSE 拟合 `1/N` 等权目标，包含 `tradeable_mask` 屏蔽与 `N+1` 现金维），新增配置 `conf/train/tcn_bc_pretrain.yaml` 与测试 `tests/test_bc_pretrain.py`；执行 `python -m src.train --config conf/train/tcn_bc_pretrain.yaml --dry-run` 输出 `BC_PRETRAIN samples=24 init_mse=0.028478 final_mse=0.001985`，并通过 `pytest -q` (16 passed, 1 skipped)。
+- 2026-03-03: 完成 Phase 2 的 `2.4 执行 18 组矩阵对比实验 (Matrix Run)`，新增 `matrix_18_sac` 训练入口与配置 `conf/train/matrix_18_sac.yaml`，实现 `TCN/Mamba/PatchTST × None/Attn/DeepSets × EntmaxOnly/EntmaxHard` 的 18 组循环、`val_sharpe` 作为 checkpoint metric、`logit_scale` 粗筛；执行 `python -m src.train --config conf/train/matrix_18_sac.yaml --dry-run` 产出 54 个 trial（run: `runs/matrix/20260303-102015`，best=`TCN-DeepSets-EntmaxHard`, `val_sharpe=11.862250`），并通过 `pytest -q` (20 passed, 1 skipped)。
 
 ## 接下来的任务 (Next Actions)
-- 继续 TODO.md 的下一项：2.4 执行 18 组矩阵对比实验 (Matrix Run)
+- 继续 TODO.md 的下一项：3.1 提取冠军大基座
