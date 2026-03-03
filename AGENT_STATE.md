@@ -5,7 +5,7 @@
 > 2. **禁止自造任务**：你只负责解决当前的具体目标。当目标达成，立刻停止。严禁为了显示工作量而自己主动发散去检查其他代码！
 
 ## 当前正在攻克的 TODO
-- Phase 2 - 2.2 环境与大模型打通 Sanity Check (C1)
+- Phase 2 - 2.3 BC 预训练 (行为克隆)
 
 ## 工作进度草稿 / Checkpoints
 - 开始新的自动化流程
@@ -14,6 +14,7 @@
 - 2026-03-03: 完成 Phase 1 的 `1.2 特征转换器 (TS Normalizer)`，新增 `src/envs/ts_normalizer.py` 实现 rolling TS-only 标准化（OHLCV 与 macro 分路，严格 `shift(1)` 防泄漏），补充 `tests/test_ts_normalizer.py`，执行 `PYTHONPATH=. .venv/bin/pytest -q` (5 passed)。
 - 2026-03-03: 完成 Phase 1 的 `1.3 核心 Gymnasium Env 组装`，新增 `src/envs/stock_env.py` 实现 EOD/INTRADAY 双执行模式的观测组装、Tradeable Mask 屏蔽、logits->稀疏权重映射、含碎股与手续费的 NAV 账本递推，并补充 `tests/test_env_core.py`；执行 `pytest -q` (5 passed, 1 skipped)。
 - 2026-03-03: 完成 Phase 2 的 `2.1 基础模型类编写`，新增 `src/models/encoders/base_temporal_encoder.py`、`src/models/mixers/base_cross_asset_mixer.py`、`src/models/heads/base_policy_head.py`，并补充 `tests/test_models_base.py` 覆盖维度契约、掩码屏蔽与 `N+1` 输出；执行 `pytest -q` (12 passed, 1 skipped)。
+- 2026-03-03: 完成 Phase 2 的 `2.2 环境与大模型打通 Sanity Check (C1)`，新增 `src/models/encoders/tcn_encoder.py`（按 `docs/MODEL_ZOO.md` 默认 `kernel_size=2/dropout=0.2/dilation=2^i`）、`src/train.py` 与 `conf/train/tcn_sac_sanity.yaml`，通过 `python -m src.train --config conf/train/tcn_sac_sanity.yaml --dry-run` 打通 `TCN + SAC`，输出 `SANITY_ENV_STEP` 与 `SANITY_LOSS`（actor/critic loss 均为有限值）；并执行 `pytest -q` (14 passed, 1 skipped)。
 
 ## 接下来的任务 (Next Actions)
-- 继续 TODO.md 的下一项：2.2 环境与大模型打通 Sanity Check (C1)
+- 继续 TODO.md 的下一项：2.3 BC 预训练 (行为克隆)

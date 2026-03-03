@@ -15,7 +15,7 @@
 ## Phase 2: 模型库与首轮贯通 (MVP & Baseline 3x3x2)
 - [x] **2.1 基础模型类编写**：在 `src/models/` 编写 `BaseTemporalEncoder`, `BaseCrossAssetMixer`, `BasePolicyHead`。记得 `N+1` Cash token 的拼接。
   **[Agent 必读指南]**: 请强行参考查阅 `[docs/CROSS_ASSET_MIXER.md]` 了解具体张量形状与 Mask 传递要求，绝不可自己发明网络接口！
-- [ ] **2.2 环境与大模型打通 Sanity Check (C1)**：跑 `TCN + SAC`，从头到尾完成一次 `env.step` 更新循环，确认无 Shape mismatch 并能打印 loss。
+- [x] **2.2 环境与大模型打通 Sanity Check (C1)**：跑 `TCN + SAC`，从头到尾完成一次 `env.step` 更新循环，确认无 Shape mismatch 并能打印 loss。
   **[Agent 必读指南]**: 注意结合 `[docs/MODEL_ZOO.md]` 里给出的默认 TCN 推荐结构。
 - [ ] **2.3 BC 预训练 (行为克隆)**：使用 MSE loss 拟合 `1/N` 等权基准，让模型预热。
 - [ ] **2.4 执行 18 组矩阵对比实验 (Matrix Run)**：循环执行定义好的 18 组骨干变体（3x3x2），验证集 checkpoint 为 `val_sharpe`，并粗筛 `logit_scale` 等温度参数。
