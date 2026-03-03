@@ -3,7 +3,7 @@
 > 此文件基于 `ARCHITECTURE.md` 的 Part V 提取。供自动化 Agent (Orchestrator 或半自动脚本) 逐项认领执行，完成后将 `[ ]` 修改为 `[x]`。每次只提取第一个状态为 `[ ]` 的任务。
 
 ## Phase 0: 基础设施搭建 (Scaffolding & Init)
-- [ ] **0.1 目录结构与 Git**：根据第 10 节在 `project_root` 一次性建立所有的 `src/`, `conf/`, `tests/`, `runs/` 目录树。立即执行 `git init` 并做 Initial Commit。
+- [x] **0.1 目录结构与 Git**：根据第 10 节在 `project_root` 一次性建立所有的 `src/`, `conf/`, `tests/`, `runs/` 目录树。立即执行 `git init` 并做 Initial Commit。
 - [x] **0.2 依赖与环境梳理**：建立 `requirements.txt` (包含 `gymnasium`, `stable-baselines3`, `torch`, `hydra-core`, `pandas`, `entmax` 等)，并安装验证环境。
 - [x] **0.3 状态注册**：在根目录创建 `AGENT_STATE.md`。
 
