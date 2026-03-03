@@ -469,6 +469,93 @@ def extract_locked_friction_candidate(report_payload: dict[str, Any]) -> dict[st
     }
 
 
+def validate_phase_b_price_table(price_cfg: dict[str, Any]) -> dict[str, str]:
+    price_mode_train = str(price_cfg.get("price_mode_train", "adjusted")).strip().lower()
+    price_mode_bt = str(price_cfg.get("price_mode_bt", "raw")).strip().lower()
+    price_mode_exec = str(price_cfg.get("price_mode_exec", "raw")).strip().lower()
+    price_regime = str(price_cfg.get("price_regime", "phase_b")).strip().lower()
+    lean_norm_mode = str(
+        price_cfg.get("lean_data_normalization_mode", price_mode_exec),
+    ).strip().lower()
+
+    if price_mode_bt != "raw":
+        raise ValueError(
+            "Phase 4.4 requires price_mode_bt=raw; "
+            f"got price_mode_bt={price_mode_bt!r}",
+        )
+    if price_mode_exec != "raw":
+        raise ValueError(
+            "Phase 4.4 requires price_mode_exec=raw; "
+            f"got price_mode_exec={price_mode_exec!r}",
+        )
+
+    return {
+        "price_regime": price_regime,
+        "price_mode_train": price_mode_train,
+        "price_mode_bt": price_mode_bt,
+        "price_mode_exec": price_mode_exec,
+        "lean_data_normalization_mode": lean_norm_mode,
+    }
+
+
+def resolve_phase_b_execution_mode(mode: Any) -> str:
+    normalized = str(mode if mode is not None else "PSEUDO_MOC_FRACTIONAL").strip().upper()
+    if normalized in {"INTRADAY", "INTRADAY_1545_MOC"}:
+        return "INTRADAY"
+    if normalized in {"PSEUDO_MOC_FRACTIONAL", "PSEUDO_MOC_LIMIT_FRACTIONAL"}:
+        return "PSEUDO_MOC_FRACTIONAL"
+    raise ValueError(
+        "Phase 4.4 execution_mode must be INTRADAY or PSEUDO_MOC_FRACTIONAL; "
+        f"got {mode!r}",
+    )
+
+
+def extract_phase_b_paper_profile(report_payload: dict[str, Any]) -> dict[str, Any]:
+    tracks_raw = report_payload.get("tracks", [])
+    if not isinstance(tracks_raw, list) or not tracks_raw:
+        raise ValueError("Four-track report does not contain tracks.")
+
+    best_track = report_payload.get("best_track")
+    best_track_id = None
+    if isinstance(best_track, dict):
+        best_track_id = best_track.get("track_id")
+
+    if not best_track_id:
+        leaderboard = report_payload.get("leaderboard", [])
+        if isinstance(leaderboard, list) and leaderboard and isinstance(leaderboard[0], dict):
+            best_track_id = leaderboard[0].get("track_id")
+
+    selected_track = None
+    if best_track_id:
+        for track in tracks_raw:
+            if str(track.get("track_id", "")) == str(best_track_id):
+                selected_track = track
+                break
+    if selected_track is None:
+        selected_track = tracks_raw[0]
+
+    required = ("model_id", "variant", "algorithm")
+    missing = [field for field in required if field not in selected_track]
+    if missing:
+        raise ValueError(
+            "Selected track is missing required profile fields: "
+            f"{', '.join(missing)}",
+        )
+
+    return {
+        "track_id": str(selected_track.get("track_id", "track_01")),
+        "model_id": str(selected_track["model_id"]),
+        "variant": str(selected_track["variant"]),
+        "algorithm": str(selected_track["algorithm"]),
+        "seed": int(selected_track.get("seed", 20260303)),
+        "logit_scale": float(selected_track.get("logit_scale", 5.0)),
+        "cash_scale": float(selected_track.get("cash_scale", 1.0)),
+        "profile_topk": (
+            None if selected_track.get("profile_topk") is None else int(selected_track["profile_topk"])
+        ),
+    }
+
+
 def rank_four_track_results(results: list[FinalBacktestTrackResult]) -> list[FinalBacktestTrackResult]:
     if not results:
         raise ValueError("No final backtest results available for ranking.")
@@ -3640,6 +3727,28 @@ def _resolve_friction_report_path(input_cfg: dict[str, Any]) -> Path:
     return candidates[-1]
 
 
+def _resolve_four_track_report_path(input_cfg: dict[str, Any]) -> Path:
+    report_cfg = input_cfg.get("four_track_report")
+    if report_cfg:
+        report_path = Path(str(report_cfg))
+        if not report_path.is_absolute():
+            report_path = PROJECT_ROOT / report_path
+        if report_path.is_dir():
+            report_path = report_path / "four_track_final_backtest_report.json"
+        if not report_path.exists():
+            raise FileNotFoundError(f"Four-track report does not exist: {report_path}")
+        return report_path
+
+    root_cfg = input_cfg.get("four_track_root", "runs/reports")
+    root = Path(str(root_cfg))
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    candidates = sorted(root.glob("*/four_track_final_backtest_report.json"))
+    if not candidates:
+        raise FileNotFoundError(f"No four_track_final_backtest_report.json found under: {root}")
+    return candidates[-1]
+
+
 def _compute_max_drawdown(nav_series: np.ndarray) -> float:
     series = np.asarray(nav_series, dtype=np.float64)
     if series.size == 0:
@@ -4584,6 +4693,229 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
         )
 
 
+def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
+    _append_local_deps()
+    from src.envs import StockEnv
+
+    seed = int(config.get("seed", 20260303))
+    _set_seed(seed)
+
+    input_cfg = dict(config.get("input", {}))
+    paper_cfg = dict(config.get("paper", {}))
+    env_cfg = dict(config.get("env", {}))
+    price_cfg = dict(config.get("price", {}))
+    lean_cfg = dict(config.get("lean", {}))
+    run_cfg = dict(config.get("run", {}))
+
+    phase_b_price_table = validate_phase_b_price_table(price_cfg)
+    env_cfg["execution_mode"] = resolve_phase_b_execution_mode(
+        env_cfg.get("execution_mode", "PSEUDO_MOC_FRACTIONAL"),
+    )
+
+    if dry_run and bool(paper_cfg.get("dry_run_use_tiny_data", True)):
+        env_cfg["use_tiny_data"] = True
+        env_cfg["tiny_start_date"] = str(
+            paper_cfg.get("dry_run_tiny_start_date", env_cfg.get("tiny_start_date", "2023-01-03")),
+        )
+        env_cfg["tiny_days"] = int(paper_cfg.get("dry_run_tiny_days", env_cfg.get("tiny_days", 320)))
+
+    start_key = "dry_run_start_date" if dry_run else "start_date"
+    end_key = "dry_run_end_date" if dry_run else "end_date"
+    start_date = _parse_calendar_date(
+        paper_cfg.get(start_key, paper_cfg.get("start_date", "2025-01-02")),
+        field_name=f"paper.{start_key}",
+    )
+    end_date = _parse_calendar_date(
+        paper_cfg.get(end_key, paper_cfg.get("end_date", "2026-02-20")),
+        field_name=f"paper.{end_key}",
+    )
+
+    max_steps_key = "dry_run_max_steps" if dry_run else "max_steps"
+    max_steps_raw = paper_cfg.get(max_steps_key, paper_cfg.get("max_steps"))
+    max_steps = None if max_steps_raw is None else int(max_steps_raw)
+
+    threshold_raw = float(paper_cfg.get("max_tracking_error_pct", 10.0))
+    tracking_threshold_pct = threshold_raw * 100.0 if threshold_raw <= 1.0 else threshold_raw
+
+    four_track_report = _resolve_four_track_report_path(input_cfg)
+    with four_track_report.open("r", encoding="utf-8") as fp:
+        four_track_payload = json.load(fp) or {}
+    profile = extract_phase_b_paper_profile(four_track_payload)
+
+    friction_report_path = _resolve_friction_report_path(input_cfg)
+    with friction_report_path.open("r", encoding="utf-8") as fp:
+        friction_payload = json.load(fp) or {}
+    locked_candidate = extract_locked_friction_candidate(friction_payload)
+    k_live = int(locked_candidate["k_live"])
+    band_weight = float(locked_candidate["band_weight"])
+    band_notional = float(locked_candidate["band_notional"])
+
+    tiny_paths, dataset_holder = _resolve_dataset_paths(
+        env_cfg,
+        prefix="phase_b_paper_",
+    )
+    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
+
+    env_kwargs = _build_env_kwargs(
+        env_cfg,
+        tiny_paths,
+        fee_schedule,
+        logit_scale=float(profile["logit_scale"]),
+        cash_scale=float(profile["cash_scale"]),
+        topk=k_live,
+    )
+    env_kwargs["band_weight"] = band_weight
+    env_kwargs["band_notional"] = band_notional
+
+    probe_env = StockEnv(**env_kwargs)
+    try:
+        calendar = probe_env.calendar
+        start_idx, end_idx = _resolve_eval_window_indices(
+            calendar=calendar,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        resolved_start_date = pd.Timestamp(calendar[start_idx]).date()
+        resolved_end_date = pd.Timestamp(calendar[end_idx]).date()
+    finally:
+        probe_env.close()
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_cfg.get("output_dir", "runs/paper_trading")) / run_id
+    if not run_dir.is_absolute():
+        run_dir = PROJECT_ROOT / run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    paper_track_dir = run_dir / "paper_track"
+    paper_track_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        paper_result = _run_single_final_backtest_track(
+            track_id="paper_track",
+            profile=profile,
+            env_kwargs=env_kwargs,
+            fee_schedule=fee_schedule,
+            start_idx=start_idx,
+            end_idx=end_idx,
+            max_steps=max_steps,
+            tracking_threshold_pct=float(tracking_threshold_pct),
+            track_dir=paper_track_dir,
+        )
+    finally:
+        if dataset_holder is not None:
+            dataset_holder.cleanup()
+
+    lean_root = Path(lean_cfg.get("root_dir", "Lean"))
+    if not lean_root.is_absolute():
+        lean_root = PROJECT_ROOT / lean_root
+    launcher_config = lean_root / "Launcher" / "config.json"
+    launcher_dll = lean_root / "Launcher" / "bin" / "Release" / "QuantConnect.Lean.Launcher.dll"
+    runtime_state = {
+        "lean_root": str(lean_root),
+        "launcher_config": str(launcher_config),
+        "launcher_config_exists": bool(launcher_config.exists()),
+        "launcher_dll": str(launcher_dll),
+        "launcher_dll_exists": bool(launcher_dll.exists()),
+        "dotnet_available": bool(shutil.which("dotnet")),
+        "execution_mode": str(env_cfg["execution_mode"]),
+        "exec_mode": (
+            "PSEUDO_MOC_LIMIT_FRACTIONAL"
+            if str(env_cfg["execution_mode"]).upper().startswith("PSEUDO_MOC")
+            else "INTRADAY"
+        ),
+    }
+
+    data_version = str(run_cfg.get("data_version", "sp100_phase_b_raw_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase4_phase_b_paper_trading",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+    )
+    manifest.update(phase_b_price_table)
+
+    report_payload = {
+        "manifest": manifest,
+        "dry_run": bool(dry_run),
+        "phase_b_price_table": phase_b_price_table,
+        "source_four_track_report": str(four_track_report),
+        "source_friction_report": str(friction_report_path),
+        "selected_profile": profile,
+        "locked_execution_params": {
+            "k_live": k_live,
+            "band_weight": band_weight,
+            "band_notional": band_notional,
+        },
+        "paper_window": {
+            "requested_start_date": str(start_date.date()),
+            "requested_end_date": str(end_date.date()),
+            "resolved_start_date": str(resolved_start_date),
+            "resolved_end_date": str(resolved_end_date),
+            "start_index": int(start_idx),
+            "end_index": int(end_idx),
+            "n_calendar_days": int(end_idx - start_idx + 1),
+            "forced_max_steps": None if max_steps is None else int(max_steps),
+        },
+        "tracking_threshold_pct": float(tracking_threshold_pct),
+        "paper_metrics": {
+            "n_days": int(paper_result.n_days),
+            "total_return": float(paper_result.total_return),
+            "cagr": float(paper_result.cagr),
+            "annualized_volatility": float(paper_result.annualized_volatility),
+            "sharpe": float(paper_result.sharpe),
+            "max_drawdown": float(paper_result.max_drawdown),
+            "avg_turnover_ratio": float(paper_result.avg_turnover_ratio),
+            "avg_orders_per_day": float(paper_result.avg_orders_per_day),
+            "execution_failure_rate": float(paper_result.execution_failure_rate),
+            "attempted_orders": int(paper_result.attempted_orders),
+            "failed_orders": int(paper_result.failed_orders),
+            "tracking_error_pct": float(paper_result.tracking_error_pct),
+            "tracking_passed": bool(paper_result.tracking_passed),
+        },
+        "track_report_path": str(paper_result.report_path),
+        "lean_runtime": runtime_state,
+    }
+
+    report_path = run_dir / "phase_b_paper_trading_report.json"
+    with report_path.open("w", encoding="utf-8") as fp:
+        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
+
+    manifest_path = run_dir / "run_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fp:
+        json.dump(manifest, fp, ensure_ascii=True, indent=2)
+
+    instructions_path = run_dir / "paper_trading_instructions.txt"
+    instructions_path.write_text(
+        "\n".join(
+            [
+                "Phase B paper-trading package generated.",
+                "price_mode_bt=raw, price_mode_exec=raw, DataNormalizationMode=Raw.",
+                f"execution_mode={env_cfg['execution_mode']} (LEAN exec_mode={runtime_state['exec_mode']}).",
+                f"Use the selected profile {profile['model_id']} and keep locked K_live={k_live}.",
+                "Replay paper_track/weights_bridge.csv in LEAN Algorithm.Python for pseudo-MOC fractional paper runs.",
+            ],
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    print(
+        "PHASE_B_PAPER "
+        f"model={profile['model_id']} "
+        f"exec_mode={runtime_state['exec_mode']} "
+        f"price_mode_bt={phase_b_price_table['price_mode_bt']} "
+        f"price_mode_exec={phase_b_price_table['price_mode_exec']} "
+        f"n_days={paper_result.n_days} "
+        f"sharpe={paper_result.sharpe:.6f} "
+        f"total_return={paper_result.total_return:.6f} "
+        f"tracking_error_pct={paper_result.tracking_error_pct:.6f} "
+        f"report={report_path}",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Training entrypoint")
     parser.add_argument(
@@ -4630,6 +4962,9 @@ def main() -> None:
         return
     if runner == "four_track_lean_final_backtest":
         run_four_track_lean_final_backtest(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "phase_b_paper_trading":
+        run_phase_b_paper_trading(config=config, dry_run=bool(args.dry_run))
         return
     raise ValueError(f"Unknown runner: {runner}")
 

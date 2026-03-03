@@ -30,7 +30,7 @@
 - [x] **4.1 本地与 LEAN 深度对账 (Sanity Check)**：将推演结果灌入 `QuantConnect LEAN,即/Lean下(You should determine which to use, there is a lot of scripts under /Lean, check their readme and official docs for guidance)`，验证纯本地与 LEAN 官方账本的跟踪误差。
 - [x] **4.2 物理摩擦参数标定 (K_live 与 rebalance_band)**：在 2024 年前 Val 集标定执行门限参数，权衡单日订单数与执行失败率。
 - [x] **4.3 四轨矩阵 LEAN 终极回测**：使用 4 强模型在 2024-01-01 到 2026-02-20 的大后期盲区进行高保真最终回测，产出战报。
-- [ ] **4.4 切入实盘模拟模式 (Phase B)**：修改配置表 `price_mode_bt = raw`，切为 `INTRADAY / PSEUDO_MOC_FRACTIONAL` 碎股指令，跑纸盘（Paper Trading）。
+- [x] **4.4 切入实盘模拟模式 (Phase B)**：修改配置表 `price_mode_bt = raw`，切为 `INTRADAY / PSEUDO_MOC_FRACTIONAL` 碎股指令，跑纸盘（Paper Trading）。
   **[Agent 必读指南]**: 请务必参考 `[docs/LEAN_GUIDE.md]` 以贯彻 LEAN API 细则。
 - [ ] **4.5 投产报告提取 (Production Report)**：解析 LEAN 输出，生成曲线图、换手统计和 Metric 综合战报交付审阅。
 - [ ] **4.6 成果总结 (Results Conclusion)**：回顾整个做好的project，修改README.md做一个完备的脉络解析
