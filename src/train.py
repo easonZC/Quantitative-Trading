@@ -591,6 +591,17 @@ def extract_phase_b_paper_profile(report_payload: dict[str, Any]) -> dict[str, A
         "profile_topk": (
             None if selected_track.get("profile_topk") is None else int(selected_track["profile_topk"])
         ),
+        "best_model_path": (
+            None if selected_track.get("best_model_path") in (None, "") else str(selected_track["best_model_path"])
+        ),
+        "source_checkpoint_path": (
+            None
+            if selected_track.get("source_checkpoint_path") in (None, "")
+            else str(selected_track["source_checkpoint_path"])
+        ),
+        "track_report_path": (
+            None if selected_track.get("track_report_path") in (None, "") else str(selected_track["track_report_path"])
+        ),
     }
 
 
@@ -692,6 +703,285 @@ def _build_calibration_action(
     )
     action = np.concatenate([stock_action, np.array([cash_action], dtype=np.float64)])
     return np.clip(action, -1.0, 1.0).astype(np.float32)
+
+
+def _resolve_profile_best_model_path(profile: dict[str, Any]) -> Path:
+    best_model_path_raw = profile.get("best_model_path")
+    if best_model_path_raw in (None, ""):
+        raise ValueError(
+            "Formal Phase4/PhaseB chain requires profile.best_model_path for model inference.",
+        )
+
+    best_model_path = Path(str(best_model_path_raw))
+    if not best_model_path.is_absolute():
+        best_model_path = PROJECT_ROOT / best_model_path
+    if not best_model_path.exists():
+        raise FileNotFoundError(f"best_model_path does not exist: {best_model_path}")
+    return best_model_path
+
+
+def _hydrate_phase_b_profile_paths(
+    profile: dict[str, Any],
+    *,
+    report_base_dir: Path,
+) -> dict[str, Any]:
+    hydrated = dict(profile)
+    if hydrated.get("best_model_path") not in (None, ""):
+        return hydrated
+
+    track_report_raw = hydrated.get("track_report_path")
+    if track_report_raw in (None, ""):
+        raise ValueError(
+            "Selected Phase-B track is missing best_model_path and track_report_path; "
+            "cannot load model checkpoint.",
+        )
+
+    track_report_path = Path(str(track_report_raw))
+    if not track_report_path.is_absolute():
+        track_report_path = report_base_dir / track_report_path
+    if not track_report_path.exists():
+        raise FileNotFoundError(f"Phase-B track report does not exist: {track_report_path}")
+
+    with track_report_path.open("r", encoding="utf-8") as fp:
+        track_payload = json.load(fp) or {}
+    track_profile = track_payload.get("profile", {})
+    if not isinstance(track_profile, dict):
+        track_profile = {}
+
+    for field in ("best_model_path", "source_checkpoint_path"):
+        if hydrated.get(field) in (None, "") and track_profile.get(field) not in (None, ""):
+            hydrated[field] = str(track_profile[field])
+
+    return hydrated
+
+
+def _build_structural_sb3_policy_from_checkpoint(
+    *,
+    algorithm: str,
+    checkpoint_path: Path,
+    profile: dict[str, Any],
+    env: Any,
+) -> Any:
+    _append_local_deps()
+    import torch
+    from gymnasium import spaces
+    from stable_baselines3 import PPO, SAC
+    from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
+
+    from src.policies import load_policy
+
+    payload = torch.load(checkpoint_path, map_location="cpu")
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"Invalid checkpoint payload at {checkpoint_path}: expected dict.")
+
+    state_dict = payload.get("policy_state_dict")
+    if not isinstance(state_dict, dict):
+        raise RuntimeError(f"Checkpoint does not contain policy_state_dict: {checkpoint_path}")
+
+    variant_signature = str(payload.get("variant", profile.get("variant", ""))).strip()
+    temporal_name, mixer_name, _ = _parse_variant_signature(variant_signature)
+    model_cfg = payload.get("model_cfg", {})
+    if not isinstance(model_cfg, dict):
+        model_cfg = {}
+
+    input_features = int(env.observation_space.spaces["x_adj"].shape[-1])
+
+    class _CheckpointFeatureExtractor(BaseFeaturesExtractor):
+        def __init__(
+            self,
+            observation_space: spaces.Dict,
+            *,
+            temporal_name_local: str,
+            mixer_name_local: str,
+            model_cfg_local: dict[str, Any],
+        ) -> None:
+            macro_dim = int(observation_space.spaces["macro"].shape[0])
+            w_prev_dim = int(observation_space.spaces["w_prev"].shape[0])
+            temporal = _build_temporal_encoder(
+                temporal_name=temporal_name_local,
+                input_features=input_features,
+                model_cfg=model_cfg_local,
+            )
+            d_model = int(temporal.output_dim)
+            features_dim = int((2 * d_model) + macro_dim + w_prev_dim + w_prev_dim)
+            super().__init__(observation_space, features_dim=features_dim)
+            self.temporal = temporal
+            self.mixer = _build_cross_asset_mixer(
+                mixer_name=mixer_name_local,
+                d_model=d_model,
+                model_cfg=model_cfg_local,
+            )
+
+        def forward(self, observations: dict[str, torch.Tensor]) -> torch.Tensor:
+            x_adj = observations["x_adj"]
+            tradeable_mask = observations["tradeable_mask"] > 0.5
+            macro = observations["macro"]
+            w_prev = observations["w_prev"]
+            delta_exec = observations["delta_exec"]
+
+            h_stock = self.temporal(x_adj)
+            h_mixed = self.mixer(h_stock, tradeable_mask)
+            h_final = torch.cat([h_stock, h_mixed], dim=-1)
+            mask_expanded = tradeable_mask.unsqueeze(-1).to(dtype=h_final.dtype)
+            pooled = (h_final * mask_expanded).sum(dim=1) / mask_expanded.sum(dim=1).clamp(min=1.0)
+            return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
+
+    policy_kwargs = {
+        "features_extractor_class": _CheckpointFeatureExtractor,
+        "features_extractor_kwargs": {
+            "temporal_name_local": temporal_name,
+            "mixer_name_local": mixer_name,
+            "model_cfg_local": model_cfg,
+        },
+        "net_arch": [128, 128],
+    }
+
+    seed = int(payload.get("seed", profile.get("seed", 0)))
+    if algorithm == "sac":
+        model = SAC(
+            policy="MultiInputPolicy",
+            env=env,
+            learning_rate=3e-4,
+            buffer_size=32,
+            learning_starts=0,
+            batch_size=1,
+            tau=0.005,
+            gamma=0.99,
+            train_freq=(1, "step"),
+            gradient_steps=1,
+            policy_kwargs=policy_kwargs,
+            seed=seed,
+            device="cpu",
+            verbose=0,
+        )
+    elif algorithm == "ppo":
+        model = PPO(
+            policy="MultiInputPolicy",
+            env=env,
+            learning_rate=3e-4,
+            n_steps=8,
+            batch_size=8,
+            n_epochs=1,
+            gamma=0.99,
+            gae_lambda=0.95,
+            ent_coef=0.0,
+            clip_range=0.2,
+            policy_kwargs=policy_kwargs,
+            seed=seed,
+            device="cpu",
+            verbose=0,
+        )
+    else:
+        raise ValueError(f"Unsupported SB3 algorithm for checkpoint restore: {algorithm}")
+
+    model.policy.load_state_dict(state_dict, strict=True)
+    return load_policy(algorithm, checkpoint_path=None, meta={"model": model})
+
+
+def _build_diffusion_proxy_policy_from_checkpoint(
+    *,
+    checkpoint_path: Path,
+    profile: dict[str, Any],
+    env: Any,
+) -> Any:
+    import torch
+
+    from src.rl_agents import DiffusionQLProxyAgent
+
+    payload = torch.load(checkpoint_path, map_location="cpu")
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"Invalid checkpoint payload at {checkpoint_path}: expected dict.")
+
+    state_dict = payload.get("model_state_dict")
+    if not isinstance(state_dict, dict):
+        raise RuntimeError(f"Checkpoint does not contain model_state_dict: {checkpoint_path}")
+
+    variant_signature = str(payload.get("variant", profile.get("variant", ""))).strip()
+    temporal_name, mixer_name, _ = _parse_variant_signature(variant_signature)
+    model_cfg = payload.get("model_cfg", {})
+    if not isinstance(model_cfg, dict):
+        model_cfg = {}
+
+    input_features = int(env.observation_space.spaces["x_adj"].shape[-1])
+    macro_dim = int(env.observation_space.spaces["macro"].shape[0])
+    w_prev_dim = int(env.observation_space.spaces["w_prev"].shape[0])
+    action_dim = int(env.action_space.shape[0])
+
+    hidden_shape = state_dict.get("obs_proj.0.weight")
+    if hidden_shape is None or hidden_shape.ndim != 2:
+        raise RuntimeError(
+            "Diffusion checkpoint is missing obs_proj.0.weight; cannot infer hidden_dim.",
+        )
+    hidden_dim = int(hidden_shape.shape[0])
+
+    timestep_embed = state_dict.get("timestep_embed.weight")
+    if timestep_embed is None or timestep_embed.ndim != 2:
+        raise RuntimeError(
+            "Diffusion checkpoint is missing timestep_embed.weight; cannot infer diffusion_steps.",
+        )
+    diffusion_steps = int(timestep_embed.shape[0] - 1)
+
+    temporal = _build_temporal_encoder(
+        temporal_name=temporal_name,
+        input_features=input_features,
+        model_cfg=model_cfg,
+    )
+    mixer = _build_cross_asset_mixer(
+        mixer_name=mixer_name,
+        d_model=int(temporal.output_dim),
+        model_cfg=model_cfg,
+    )
+    agent = DiffusionQLProxyAgent(
+        temporal=temporal,
+        mixer=mixer,
+        macro_dim=macro_dim,
+        w_prev_dim=w_prev_dim,
+        action_dim=action_dim,
+        hidden_dim=hidden_dim,
+        diffusion_steps=diffusion_steps,
+        reward_weight=1.0,
+        learning_rate=1e-3,
+        weight_decay=0.0,
+        device="cpu",
+    )
+    agent.network.load_state_dict(state_dict, strict=True)
+    return agent
+
+
+def _load_phase4_track_policy(
+    profile: dict[str, Any],
+    *,
+    env: Any,
+) -> tuple[Any, Path]:
+    from src.policies import load_policy
+
+    checkpoint_path = _resolve_profile_best_model_path(profile)
+    algorithm = _normalize_algorithm_name(str(profile.get("algorithm", "")))
+    meta = {
+        "env": env,
+        "device": "cpu",
+    }
+    try:
+        return load_policy(algorithm, checkpoint_path=checkpoint_path, meta=meta), checkpoint_path
+    except Exception as exc:
+        if algorithm in {"sac", "ppo"}:
+            policy = _build_structural_sb3_policy_from_checkpoint(
+                algorithm=algorithm,
+                checkpoint_path=checkpoint_path,
+                profile=profile,
+                env=env,
+            )
+            return policy, checkpoint_path
+        if algorithm == "diffusion_ql_proxy":
+            policy = _build_diffusion_proxy_policy_from_checkpoint(
+                checkpoint_path=checkpoint_path,
+                profile=profile,
+                env=env,
+            )
+            return policy, checkpoint_path
+        raise RuntimeError(
+            f"Failed to load policy for algorithm={algorithm!r} checkpoint={checkpoint_path}",
+        ) from exc
 
 
 def _resolve_dataset_paths(
@@ -4395,8 +4685,10 @@ def _run_single_final_backtest_track(
 
     env = StockEnv(**env_kwargs)
     try:
+        policy, checkpoint_path = _load_phase4_track_policy(profile, env=env)
         observation, _ = env.reset(seed=int(profile["seed"]), options={"start_index": int(start_idx)})
         prev_w_hard = np.asarray(observation["w_prev"], dtype=np.float64)
+        expected_action_dim = int(np.prod(env.action_space.shape))
 
         total_steps = int(end_idx - start_idx + 1)
         if max_steps is not None:
@@ -4411,16 +4703,17 @@ def _run_single_final_backtest_track(
         executed_orders = 0
         steps_done = 0
 
-        profile_key = f"{profile['variant']}|{profile['algorithm']}|{profile['model_id']}"
-        cash_bias = float(np.tanh((profile["cash_scale"] - 1.0) * 0.3))
-
         while steps_done < total_steps:
-            action = _build_calibration_action(
-                observation,
-                step=steps_done,
-                profile_key=profile_key,
-                cash_bias=cash_bias,
-            )
+            action_raw, _ = policy.predict(observation, deterministic=True)
+            action = np.asarray(action_raw, dtype=np.float32).reshape(-1)
+            if action.shape[0] != expected_action_dim:
+                raise RuntimeError(
+                    "Policy action dimension mismatch: "
+                    f"expected {expected_action_dim}, got {action.shape[0]} "
+                    f"(track_id={track_id}, model_id={profile.get('model_id')})",
+                )
+            action = np.clip(action, -1.0, 1.0).astype(np.float32)
+
             next_obs, reward, terminated, truncated, info = env.step(action)
 
             nav_before = float(info["nav_before_trade"])
@@ -4504,6 +4797,10 @@ def _run_single_final_backtest_track(
         "manifest": manifest,
         "track_id": track_id,
         "profile": profile,
+        "policy": {
+            "loader": "PolicyLoader",
+            "checkpoint_path": str(checkpoint_path),
+        },
         "execution": {
             "k_live": int(env_kwargs.get("topk")) if env_kwargs.get("topk") is not None else None,
             "band_weight": float(env_kwargs.get("band_weight", 0.0)),
@@ -5151,6 +5448,7 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
     )
 
     results: list[FinalBacktestTrackResult] = []
+    track_profiles: dict[str, dict[str, Any]] = {}
     try:
         for idx, profile in enumerate(profiles, start=1):
             env_kwargs = _build_env_kwargs(
@@ -5182,6 +5480,7 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
                 manifest=manifest,
             )
             results.append(result)
+            track_profiles[result.track_id] = dict(profile)
             print(
                 "FOUR_TRACK_TRIAL "
                 f"track={result.track_id} "
@@ -5214,36 +5513,40 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
         "execution_mode": "proxy_ledger_replay",
     }
 
-    tracks_payload = [
-        {
-            "track_id": item.track_id,
-            "model_id": item.model_id,
-            "variant": item.variant,
-            "algorithm": item.algorithm,
-            "seed": item.seed,
-            "logit_scale": item.logit_scale,
-            "cash_scale": item.cash_scale,
-            "profile_topk": item.profile_topk,
-            "k_live": item.k_live,
-            "band_weight": item.band_weight,
-            "band_notional": item.band_notional,
-            "n_days": item.n_days,
-            "total_return": item.total_return,
-            "cagr": item.cagr,
-            "annualized_volatility": item.annualized_volatility,
-            "sharpe": item.sharpe,
-            "max_drawdown": item.max_drawdown,
-            "avg_turnover_ratio": item.avg_turnover_ratio,
-            "avg_orders_per_day": item.avg_orders_per_day,
-            "execution_failure_rate": item.execution_failure_rate,
-            "attempted_orders": item.attempted_orders,
-            "failed_orders": item.failed_orders,
-            "tracking_error_pct": item.tracking_error_pct,
-            "tracking_passed": item.tracking_passed,
-            "track_report_path": str(item.report_path),
-        }
-        for item in results
-    ]
+    tracks_payload = []
+    for item in results:
+        profile = track_profiles.get(item.track_id, {})
+        tracks_payload.append(
+            {
+                "track_id": item.track_id,
+                "model_id": item.model_id,
+                "variant": item.variant,
+                "algorithm": item.algorithm,
+                "seed": item.seed,
+                "logit_scale": item.logit_scale,
+                "cash_scale": item.cash_scale,
+                "profile_topk": item.profile_topk,
+                "best_model_path": profile.get("best_model_path"),
+                "source_checkpoint_path": profile.get("source_checkpoint_path"),
+                "k_live": item.k_live,
+                "band_weight": item.band_weight,
+                "band_notional": item.band_notional,
+                "n_days": item.n_days,
+                "total_return": item.total_return,
+                "cagr": item.cagr,
+                "annualized_volatility": item.annualized_volatility,
+                "sharpe": item.sharpe,
+                "max_drawdown": item.max_drawdown,
+                "avg_turnover_ratio": item.avg_turnover_ratio,
+                "avg_orders_per_day": item.avg_orders_per_day,
+                "execution_failure_rate": item.execution_failure_rate,
+                "attempted_orders": item.attempted_orders,
+                "failed_orders": item.failed_orders,
+                "tracking_error_pct": item.tracking_error_pct,
+                "tracking_passed": item.tracking_passed,
+                "track_report_path": str(item.report_path),
+            },
+        )
 
     leaderboard_payload = [
         {
@@ -5360,6 +5663,7 @@ def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
     with four_track_report.open("r", encoding="utf-8") as fp:
         four_track_payload = json.load(fp) or {}
     profile = extract_phase_b_paper_profile(four_track_payload)
+    profile = _hydrate_phase_b_profile_paths(profile, report_base_dir=four_track_report.parent)
 
     friction_report_path = _resolve_friction_report_path(input_cfg)
     with friction_report_path.open("r", encoding="utf-8") as fp:

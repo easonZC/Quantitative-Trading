@@ -71,7 +71,7 @@
     - `src/policies/registry.py`：`load_policy(algorithm, checkpoint_path, meta)->Policy`
     - `src/policies/sb3_sac.py`, `src/policies/sb3_ppo.py`：SB3 模型加载与推理封装
   - **DoD**：任何 runner 不得直接 import SB3；必须通过 `PolicyLoader`。
-- [ ] **5.1.2 禁止 heuristic/calibration action 进入正式链路**
+- [x] **5.1.2 禁止 heuristic/calibration action 进入正式链路**
   - Phase4/PhaseB/Production runners：
     - 禁止调用 `_build_calibration_action` / `_deterministic_policy_action` / 任何 heuristic action 生成函数
     - 若必须保留：只能放 `src/policies/calibration_policy.py`，且只允许 `run_mode==SMOKE` 或 “摩擦标定专用流程”使用
