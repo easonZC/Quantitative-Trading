@@ -11,10 +11,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -276,6 +277,190 @@ def _append_local_deps() -> None:
         fallback_str = str(fallback)
         if fallback_str not in sys.path:
             sys.path.insert(0, fallback_str)
+
+
+def _resolve_torch_device(
+    *,
+    runtime_mode: str,
+    rl_cfg: dict[str, Any] | None = None,
+    stage_name: str,
+) -> str:
+    import torch
+
+    cfg = rl_cfg or {}
+    raw = cfg.get("device", cfg.get("torch_device", "auto"))
+    token = "auto" if raw is None else str(raw).strip().lower()
+    if token == "":
+        token = "auto"
+
+    cuda_available = bool(torch.cuda.is_available())
+    if token in {"auto", "default"}:
+        return "cuda" if cuda_available else "cpu"
+    if token in {"cpu"}:
+        return "cpu"
+    if token in {"cuda", "gpu"} or token.startswith("cuda:"):
+        if not cuda_available:
+            raise RuntimeError(
+                f"{stage_name} requested device={raw!r}, but CUDA is unavailable "
+                f"(run_mode={runtime_mode}).",
+            )
+        return "cuda" if token in {"cuda", "gpu"} else str(raw)
+    return str(raw)
+
+
+def _preferred_torch_device() -> str:
+    import torch
+
+    return "cuda" if bool(torch.cuda.is_available()) else "cpu"
+
+
+def _resolve_sb3_n_envs(
+    *,
+    rl_cfg: dict[str, Any] | None = None,
+    algo_cfg: dict[str, Any] | None = None,
+    stage_name: str,
+) -> int:
+    shared_cfg = rl_cfg or {}
+    local_cfg = algo_cfg or {}
+    raw = local_cfg.get("n_envs", local_cfg.get("num_envs", shared_cfg.get("n_envs", shared_cfg.get("num_envs", 1))))
+    try:
+        n_envs = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{stage_name} requires integer n_envs, got {raw!r}") from exc
+    if n_envs < 1:
+        raise ValueError(f"{stage_name} requires n_envs >= 1, got {n_envs}")
+    return n_envs
+
+
+def _resolve_sb3_vec_env_backend(
+    *,
+    rl_cfg: dict[str, Any] | None = None,
+    algo_cfg: dict[str, Any] | None = None,
+    stage_name: str,
+) -> str:
+    shared_cfg = rl_cfg or {}
+    local_cfg = algo_cfg or {}
+    raw = local_cfg.get("vec_env", shared_cfg.get("vec_env", "auto"))
+    token = "auto" if raw is None else str(raw).strip().lower()
+    if token == "":
+        token = "auto"
+    if token not in {"auto", "dummy", "subproc"}:
+        raise ValueError(
+            f"{stage_name} vec_env must be one of auto/dummy/subproc, got {raw!r}",
+        )
+    return token
+
+
+def _resolve_sb3_vec_env_start_method(
+    *,
+    rl_cfg: dict[str, Any] | None = None,
+    algo_cfg: dict[str, Any] | None = None,
+    stage_name: str,
+) -> str | None:
+    shared_cfg = rl_cfg or {}
+    local_cfg = algo_cfg or {}
+    raw = local_cfg.get("vec_env_start_method", shared_cfg.get("vec_env_start_method"))
+    if raw is None:
+        return None
+    token = str(raw).strip().lower()
+    if token in {"", "none"}:
+        return None
+    if token not in {"fork", "forkserver", "spawn"}:
+        raise ValueError(
+            f"{stage_name} vec_env_start_method must be one of fork/forkserver/spawn, got {raw!r}",
+        )
+    return token
+
+
+def _build_sb3_vec_env(
+    *,
+    make_env: Callable[[], Any],
+    n_envs: int,
+    backend: str,
+    start_method: str | None = None,
+) -> Any:
+    from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+
+    if n_envs <= 1:
+        return DummyVecEnv([make_env])
+
+    resolved_backend = "subproc" if backend == "auto" else backend
+    if resolved_backend == "dummy":
+        return DummyVecEnv([make_env for _ in range(n_envs)])
+    if resolved_backend != "subproc":
+        raise ValueError(f"Unsupported vec env backend: {resolved_backend!r}")
+
+    def _env_fn_factory() -> Callable[[], Any]:
+        def _thunk() -> Any:
+            return make_env()
+
+        return _thunk
+
+    env_fns = [_env_fn_factory() for _ in range(n_envs)]
+    if start_method is None:
+        return SubprocVecEnv(env_fns)
+    return SubprocVecEnv(env_fns, start_method=start_method)
+
+
+def _resolve_bool_flag(
+    raw: Any,
+    *,
+    stage_name: str,
+    field_name: str,
+    default: bool = False,
+) -> bool:
+    if raw is None:
+        return bool(default)
+    if isinstance(raw, bool):
+        return raw
+    token = str(raw).strip().lower()
+    if token in {"1", "true", "yes", "y", "on"}:
+        return True
+    if token in {"0", "false", "no", "n", "off", ""}:
+        return False
+    raise ValueError(f"{stage_name} field '{field_name}' expects bool-like value, got {raw!r}")
+
+
+def _resolve_optional_positive_int(
+    raw: Any,
+    *,
+    stage_name: str,
+    field_name: str,
+) -> int | None:
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{stage_name} field '{field_name}' expects integer, got {raw!r}") from exc
+    if value < 1:
+        raise ValueError(f"{stage_name} field '{field_name}' expects >= 1, got {value}")
+    return value
+
+
+def _build_training_env_kwargs(
+    *,
+    env_kwargs: dict[str, Any],
+    rl_cfg: dict[str, Any],
+    stage_name: str,
+) -> tuple[dict[str, Any], bool, int | None]:
+    training_kwargs = dict(env_kwargs)
+    random_reset_start = _resolve_bool_flag(
+        rl_cfg.get("random_reset_start", False),
+        stage_name=stage_name,
+        field_name="random_reset_start",
+        default=False,
+    )
+    min_episode_steps = _resolve_optional_positive_int(
+        rl_cfg.get("min_episode_steps"),
+        stage_name=stage_name,
+        field_name="min_episode_steps",
+    )
+    if random_reset_start:
+        training_kwargs["random_reset_start"] = True
+        if min_episode_steps is not None:
+            training_kwargs["min_episode_steps"] = int(min_episode_steps)
+    return training_kwargs, random_reset_start, min_episode_steps
 
 
 def _deep_merge_mappings(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -1120,7 +1305,7 @@ def _build_structural_sb3_policy_from_checkpoint(
 
     from src.policies import load_policy
 
-    payload = torch.load(checkpoint_path, map_location="cpu")
+    payload = torch.load(checkpoint_path, map_location=_preferred_torch_device())
     if not isinstance(payload, dict):
         raise RuntimeError(f"Invalid checkpoint payload at {checkpoint_path}: expected dict.")
 
@@ -1187,6 +1372,12 @@ def _build_structural_sb3_policy_from_checkpoint(
     }
 
     seed = int(payload.get("seed", profile.get("seed", 0)))
+    runtime_mode = str(payload.get("run_mode", profile.get("run_mode", "REAL"))).strip().upper()
+    sb3_device = _resolve_torch_device(
+        runtime_mode=runtime_mode,
+        rl_cfg={},
+        stage_name="checkpoint_policy_restore",
+    )
     if algorithm == "sac":
         model = SAC(
             policy="MultiInputPolicy",
@@ -1201,7 +1392,7 @@ def _build_structural_sb3_policy_from_checkpoint(
             gradient_steps=1,
             policy_kwargs=policy_kwargs,
             seed=seed,
-            device="cpu",
+            device=sb3_device,
             verbose=0,
         )
     elif algorithm == "ppo":
@@ -1218,7 +1409,7 @@ def _build_structural_sb3_policy_from_checkpoint(
             clip_range=0.2,
             policy_kwargs=policy_kwargs,
             seed=seed,
-            device="cpu",
+            device=sb3_device,
             verbose=0,
         )
     else:
@@ -1239,7 +1430,7 @@ def _build_offline_diffusion_policy_from_checkpoint(
 
     from src.rl_agents import get_rl_agent_class
 
-    payload = torch.load(checkpoint_path, map_location="cpu")
+    payload = torch.load(checkpoint_path, map_location=_preferred_torch_device())
     if not isinstance(payload, dict):
         raise RuntimeError(f"Invalid checkpoint payload at {checkpoint_path}: expected dict.")
 
@@ -1302,7 +1493,7 @@ def _build_offline_diffusion_policy_from_checkpoint(
         "reward_weight": float(config.get("reward_weight", 1.0)),
         "learning_rate": float(config.get("learning_rate", 1e-3)),
         "weight_decay": float(config.get("weight_decay", 0.0)),
-        "device": "cpu",
+        "device": _preferred_torch_device(),
     }
     if normalized_algorithm in {"diffusion_ql", "dtql"}:
         init_kwargs["gamma"] = float(config.get("gamma", 0.99))
@@ -1329,7 +1520,7 @@ def _load_phase4_track_policy(
     algorithm = _normalize_algorithm_name(str(profile.get("algorithm", "")))
     meta = {
         "env": env,
-        "device": "cpu",
+        "device": "auto",
     }
     try:
         return load_policy(algorithm, checkpoint_path=checkpoint_path, meta=meta), checkpoint_path
@@ -1682,19 +1873,48 @@ def _resolve_validation_folds(
         raise ValueError(f"{stage_name} REAL requires non-empty folds list in {folds_path}.")
 
     normalized_folds: list[dict[str, str]] = []
+    prev_train_end: pd.Timestamp | None = None
+    prev_val_end: pd.Timestamp | None = None
     for idx, fold in enumerate(folds_raw, start=1):
         if not isinstance(fold, dict):
             raise ValueError(f"{stage_name} fold entry #{idx} must be a mapping.")
         fold_id = str(fold.get("fold_id", f"fold_{idx}"))
+        train_end = _normalize_fold_date(fold.get("train_end"), field=f"{fold_id}.train_end")
         val_start = _normalize_fold_date(fold.get("val_start"), field=f"{fold_id}.val_start")
         val_end = _normalize_fold_date(fold.get("val_end"), field=f"{fold_id}.val_end")
+        train_end_ts = pd.Timestamp(train_end)
+        val_start_ts = pd.Timestamp(val_start)
+        val_end_ts = pd.Timestamp(val_end)
+        if train_end_ts >= val_start_ts:
+            raise ValueError(
+                f"{stage_name} fold {fold_id} requires train_end < val_start; "
+                f"got train_end={train_end}, val_start={val_start}.",
+            )
+        if val_end_ts < val_start_ts:
+            raise ValueError(
+                f"{stage_name} fold {fold_id} requires val_end >= val_start; "
+                f"got val_start={val_start}, val_end={val_end}.",
+            )
+        if prev_train_end is not None and train_end_ts < prev_train_end:
+            raise ValueError(
+                f"{stage_name} folds must be chronological with non-decreasing train_end; "
+                f"fold {fold_id} has train_end={train_end} earlier than previous {prev_train_end.date()}.",
+            )
+        if prev_val_end is not None and val_start_ts <= prev_val_end:
+            raise ValueError(
+                f"{stage_name} folds must be non-overlapping in validation windows; "
+                f"fold {fold_id} has val_start={val_start} not after previous val_end={prev_val_end.date()}.",
+            )
         normalized_folds.append(
             {
                 "fold_id": fold_id,
+                "train_end": train_end,
                 "val_start": val_start,
                 "val_end": val_end,
             },
         )
+        prev_train_end = train_end_ts
+        prev_val_end = val_end_ts
 
     if len(normalized_folds) < 4:
         raise ValueError(
@@ -1780,6 +2000,7 @@ def _evaluate_policy_with_validation_folds(
         metrics_by_fold.append(
             {
                 "fold_id": fold["fold_id"],
+                "train_end": fold.get("train_end"),
                 "val_start": fold["val_start"],
                 "val_end": fold["val_end"],
                 "val_sharpe": float(fold_metrics["val_sharpe"]),
@@ -1807,6 +2028,44 @@ def _resolve_execution_topk(
     raise ValueError(f"Unsupported execution_mapping: {execution_mapping}")
 
 
+def _assert_real_k_train_locked_to_15(
+    *,
+    stage_name: str,
+    runtime_mode: str,
+    env_cfg: dict[str, Any],
+    search_cfg: dict[str, Any] | None = None,
+    require_search_topk: bool = False,
+) -> None:
+    if str(runtime_mode).strip().upper() != "REAL":
+        return
+
+    env_topk_raw = env_cfg.get("topk")
+    if env_topk_raw is not None and int(env_topk_raw) != 15:
+        raise ValueError(
+            f"{stage_name} REAL requires env.topk=15 (K_train lock), got {env_topk_raw}.",
+        )
+
+    if search_cfg is None:
+        return
+    search_topk_raw = search_cfg.get("topk")
+    if search_topk_raw is None:
+        if require_search_topk:
+            raise ValueError(
+                f"{stage_name} REAL requires explicit search.topk=[15] (K_train lock).",
+            )
+        return
+    search_topk_values = {
+        int(value)
+        for value in _as_list(search_topk_raw)
+        if value is not None
+    }
+    if search_topk_values and search_topk_values != {15}:
+        raise ValueError(
+            f"{stage_name} REAL requires search.topk fixed to [15] (K_train lock), "
+            f"got {sorted(search_topk_values)}.",
+        )
+
+
 def run_tcn_sac_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
@@ -1817,7 +2076,6 @@ def run_tcn_sac_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
     from gymnasium import spaces
     from stable_baselines3 import SAC
     from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-    from stable_baselines3.common.vec_env import DummyVecEnv
 
     from src.envs import FeeSchedule, StockEnv
     from src.models.encoders import TCNTemporalEncoder
@@ -1948,7 +2206,30 @@ def run_tcn_sac_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
     total_timesteps = int(
         rl_cfg.get("dry_run_timesteps", 32) if dry_run else rl_cfg.get("total_timesteps", 10_000),
     )
-    vec_env = DummyVecEnv([make_env])
+    sb3_n_envs = _resolve_sb3_n_envs(
+        rl_cfg=rl_cfg,
+        stage_name="tcn_sac_sanity",
+    )
+    sb3_vec_env_backend = _resolve_sb3_vec_env_backend(
+        rl_cfg=rl_cfg,
+        stage_name="tcn_sac_sanity",
+    )
+    sb3_vec_env_start_method = _resolve_sb3_vec_env_start_method(
+        rl_cfg=rl_cfg,
+        stage_name="tcn_sac_sanity",
+    )
+    vec_env = _build_sb3_vec_env(
+        make_env=make_env,
+        n_envs=sb3_n_envs,
+        backend=sb3_vec_env_backend,
+        start_method=sb3_vec_env_start_method,
+    )
+    runtime_mode = _resolve_run_mode(config, dry_run=bool(dry_run))
+    sb3_device = _resolve_torch_device(
+        runtime_mode=runtime_mode,
+        rl_cfg=rl_cfg,
+        stage_name="tcn_sac_sanity",
+    )
 
     model = SAC(
         policy="MultiInputPolicy",
@@ -1963,7 +2244,7 @@ def run_tcn_sac_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
         gradient_steps=int(rl_cfg.get("gradient_steps", 1)),
         policy_kwargs=policy_kwargs,
         seed=seed,
-        device="cpu",
+        device=sb3_device,
         verbose=0,
     )
 
@@ -2454,6 +2735,8 @@ def _run_single_matrix_trial(
     tiny_paths: dict[str, Path],
     run_dir: Path,
     dry_run: bool,
+    trial_index: int | None = None,
+    trial_total: int | None = None,
 ) -> MatrixTrialResult:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
@@ -2463,7 +2746,6 @@ def _run_single_matrix_trial(
     from gymnasium import spaces
     from stable_baselines3 import SAC
     from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-    from stable_baselines3.common.vec_env import DummyVecEnv
 
     from src.envs import StockEnv
     from src.policies import load_policy
@@ -2471,6 +2753,24 @@ def _run_single_matrix_trial(
     _set_seed(seed)
     torch.manual_seed(seed)
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    sb3_device = _resolve_torch_device(
+        runtime_mode=runtime_mode,
+        rl_cfg=rl_cfg,
+        stage_name="matrix_18_sac",
+    )
+    sb3_n_envs = _resolve_sb3_n_envs(
+        rl_cfg=rl_cfg,
+        stage_name="matrix_18_sac",
+    )
+    sb3_vec_env_backend = _resolve_sb3_vec_env_backend(
+        rl_cfg=rl_cfg,
+        stage_name="matrix_18_sac",
+    )
+    sb3_vec_env_start_method = _resolve_sb3_vec_env_start_method(
+        rl_cfg=rl_cfg,
+        stage_name="matrix_18_sac",
+    )
+    trial_label = "?" if trial_index is None or trial_total is None else f"{trial_index}/{trial_total}"
 
     fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
     topk = _resolve_execution_topk(variant.execution_mapping, env_cfg)
@@ -2481,6 +2781,11 @@ def _run_single_matrix_trial(
         logit_scale=logit_scale,
         cash_scale=cash_scale,
         topk=topk,
+    )
+    train_env_base_kwargs, random_reset_start, min_episode_steps = _build_training_env_kwargs(
+        env_kwargs=env_kwargs,
+        rl_cfg=rl_cfg,
+        stage_name="matrix_18_sac",
     )
 
     probe_env = StockEnv(**env_kwargs)
@@ -2531,6 +2836,12 @@ def _run_single_matrix_trial(
             pooled = (h_final * mask_expanded).sum(dim=1) / mask_expanded.sum(dim=1).clamp(min=1.0)
             return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
 
+    sac_share_features_extractor = _resolve_bool_flag(
+        rl_cfg.get("sac_share_features_extractor", rl_cfg.get("share_features_extractor", True)),
+        stage_name="matrix_18_sac",
+        field_name="sac_share_features_extractor",
+        default=True,
+    )
     policy_kwargs = {
         "features_extractor_class": MatrixFeatureExtractor,
         "features_extractor_kwargs": {
@@ -2539,47 +2850,154 @@ def _run_single_matrix_trial(
             "model_cfg_local": model_cfg,
         },
         "net_arch": [int(v) for v in rl_cfg.get("net_arch", [128, 128])],
+        "share_features_extractor": sac_share_features_extractor,
     }
 
     total_timesteps = int(
         rl_cfg.get("dry_run_timesteps", 48) if dry_run else rl_cfg.get("total_timesteps", 20_000),
     )
-
-    def make_env() -> StockEnv:
-        return StockEnv(**env_kwargs)
-
-    vec_env = DummyVecEnv([make_env])
-    model = SAC(
-        policy="MultiInputPolicy",
-        env=vec_env,
-        learning_rate=float(rl_cfg.get("learning_rate", 3e-4)),
-        buffer_size=int(rl_cfg.get("buffer_size", 512)),
-        learning_starts=int(rl_cfg.get("learning_starts", 4)),
-        batch_size=int(rl_cfg.get("batch_size", 8)),
-        tau=float(rl_cfg.get("tau", 0.005)),
-        gamma=float(rl_cfg.get("gamma", 0.99)),
-        train_freq=(int(rl_cfg.get("train_freq", 1)), "step"),
-        gradient_steps=int(rl_cfg.get("gradient_steps", 1)),
-        policy_kwargs=policy_kwargs,
-        seed=seed,
-        device="cpu",
-        verbose=0,
+    print(
+        "MATRIX_TRIAL_START "
+        f"idx={trial_label} "
+        f"variant={variant.signature} "
+        f"seed={seed} "
+        f"logit_scale={logit_scale:.2f} "
+        f"cash_scale={cash_scale:.2f} "
+        f"device={sb3_device} "
+        f"n_envs={sb3_n_envs} "
+        f"vec_env={sb3_vec_env_backend} "
+        f"timesteps={total_timesteps} "
+        f"folds={len(validation_folds)} "
+        f"random_reset_start={random_reset_start} "
+        f"min_episode_steps={min_episode_steps} "
+        f"share_features_extractor={sac_share_features_extractor}",
+        flush=True,
     )
 
-    try:
-        model.learn(total_timesteps=total_timesteps, progress_bar=False)
-    finally:
-        vec_env.close()
+    def _train_sac_model(*, train_env_kwargs: dict[str, Any], train_seed: int) -> Any:
+        def make_env() -> StockEnv:
+            return StockEnv(**train_env_kwargs)
 
-    eval_policy = load_policy("sac", checkpoint_path=None, meta={"model": model})
-    metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
-        eval_policy,
-        env_kwargs=env_kwargs,
-        seed=seed + 17,
-        validation_folds=validation_folds,
-    )
-    val_sharpe = float(metrics_agg["val_sharpe_mean"])
-    total_return = float(metrics_agg["total_return_mean"])
+        vec_env = _build_sb3_vec_env(
+            make_env=make_env,
+            n_envs=sb3_n_envs,
+            backend=sb3_vec_env_backend,
+            start_method=sb3_vec_env_start_method,
+        )
+        model = SAC(
+            policy="MultiInputPolicy",
+            env=vec_env,
+            learning_rate=float(rl_cfg.get("learning_rate", 3e-4)),
+            buffer_size=int(rl_cfg.get("buffer_size", 512)),
+            learning_starts=int(rl_cfg.get("learning_starts", 4)),
+            batch_size=int(rl_cfg.get("batch_size", 8)),
+            tau=float(rl_cfg.get("tau", 0.005)),
+            gamma=float(rl_cfg.get("gamma", 0.99)),
+            train_freq=(int(rl_cfg.get("train_freq", 1)), "step"),
+            gradient_steps=int(rl_cfg.get("gradient_steps", 1)),
+            policy_kwargs=policy_kwargs,
+            seed=train_seed,
+            device=sb3_device,
+            verbose=0,
+        )
+        try:
+            model.learn(total_timesteps=total_timesteps, progress_bar=False)
+        finally:
+            vec_env.close()
+        return model
+
+    if validation_folds:
+        metrics_by_fold: list[dict[str, Any]] = []
+        for idx, fold in enumerate(validation_folds, start=1):
+            fold_started_at = time.perf_counter()
+            print(
+                "MATRIX_FOLD_START "
+                f"idx={trial_label} "
+                f"fold={idx}/{len(validation_folds)} "
+                f"fold_id={fold['fold_id']} "
+                f"train_end={fold['train_end']} "
+                f"val_start={fold['val_start']} "
+                f"val_end={fold['val_end']}",
+                flush=True,
+            )
+            fold_train_env_kwargs = dict(train_env_base_kwargs)
+            fold_train_env_kwargs["episode_end_date"] = fold["train_end"]
+            fold_model = _train_sac_model(
+                train_env_kwargs=fold_train_env_kwargs,
+                train_seed=seed + (idx * 1_000),
+            )
+
+            fold_eval_policy = load_policy("sac", checkpoint_path=None, meta={"model": fold_model})
+            fold_eval_env_kwargs = dict(env_kwargs)
+            fold_eval_env_kwargs["episode_start_date"] = fold["val_start"]
+            fold_eval_env_kwargs["episode_end_date"] = fold["val_end"]
+            fold_metrics = _evaluate_matrix_policy(
+                fold_eval_policy,
+                env_kwargs=fold_eval_env_kwargs,
+                seed=seed + 17 + idx,
+            )
+            fold_elapsed_sec = time.perf_counter() - fold_started_at
+            metrics_by_fold.append(
+                {
+                    "fold_id": fold["fold_id"],
+                    "train_end": fold["train_end"],
+                    "val_start": fold["val_start"],
+                    "val_end": fold["val_end"],
+                    "val_sharpe": float(fold_metrics["val_sharpe"]),
+                    "total_return": float(fold_metrics["total_return"]),
+                    "max_drawdown": float(fold_metrics["max_drawdown"]),
+                    "turnover": float(fold_metrics["turnover"]),
+                },
+            )
+            print(
+                "MATRIX_FOLD_DONE "
+                f"idx={trial_label} "
+                f"fold={idx}/{len(validation_folds)} "
+                f"fold_id={fold['fold_id']} "
+                f"val_sharpe={float(fold_metrics['val_sharpe']):.6f} "
+                f"total_return={float(fold_metrics['total_return']):.6f} "
+                f"elapsed_sec={fold_elapsed_sec:.2f}",
+                flush=True,
+            )
+
+        metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
+        val_sharpe = float(metrics_agg["val_sharpe_mean"])
+        total_return = float(metrics_agg["total_return_mean"])
+
+        deploy_env_kwargs = dict(train_env_base_kwargs)
+        deploy_env_kwargs["episode_end_date"] = validation_folds[-1]["val_end"]
+        deploy_started_at = time.perf_counter()
+        print(
+            "MATRIX_DEPLOY_TRAIN_START "
+            f"idx={trial_label} "
+            f"train_end={validation_folds[-1]['val_end']} "
+            f"seed={seed + 999_001}",
+            flush=True,
+        )
+        model = _train_sac_model(
+            train_env_kwargs=deploy_env_kwargs,
+            train_seed=seed + 999_001,
+        )
+        print(
+            "MATRIX_DEPLOY_TRAIN_DONE "
+            f"idx={trial_label} "
+            f"elapsed_sec={time.perf_counter() - deploy_started_at:.2f}",
+            flush=True,
+        )
+    else:
+        model = _train_sac_model(
+            train_env_kwargs=train_env_base_kwargs,
+            train_seed=seed,
+        )
+        eval_policy = load_policy("sac", checkpoint_path=None, meta={"model": model})
+        metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
+            eval_policy,
+            env_kwargs=env_kwargs,
+            seed=seed + 17,
+            validation_folds=validation_folds,
+        )
+        val_sharpe = float(metrics_agg["val_sharpe_mean"])
+        total_return = float(metrics_agg["total_return_mean"])
 
     checkpoint_path = run_dir / "checkpoints" / f"{variant.signature}_seed{seed}_ls{logit_scale:g}_cs{cash_scale:g}.pt"
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2626,6 +3044,11 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
     matrix_cfg = dict(config.get("matrix", {}))
     run_cfg = dict(config.get("run", {}))
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    _assert_real_k_train_locked_to_15(
+        stage_name="Phase2 matrix_18_sac",
+        runtime_mode=runtime_mode,
+        env_cfg=env_cfg,
+    )
     cv_folds_path, validation_folds = _resolve_validation_folds(
         matrix_cfg,
         runtime_mode=runtime_mode,
@@ -2641,6 +3064,17 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
         seeds=seed_grid,
         logit_scales=logit_scales,
         cash_scales=cash_scales,
+    )
+    print(
+        "MATRIX_RUN_START "
+        f"runtime_mode={runtime_mode} "
+        f"trials={len(trial_grid)} "
+        f"variants={len(variants)} "
+        f"seeds={seed_grid} "
+        f"logit_scales={logit_scales} "
+        f"cash_scales={cash_scales} "
+        f"folds={len(validation_folds)}",
+        flush=True,
     )
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -2669,6 +3103,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
     results: list[MatrixTrialResult] = []
     try:
         for index, (variant, trial_seed, logit_scale, cash_scale) in enumerate(trial_grid, start=1):
+            trial_started_at = time.perf_counter()
             result = _run_single_matrix_trial(
                 variant=variant,
                 seed=trial_seed,
@@ -2681,8 +3116,11 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
                 tiny_paths=tiny_paths,
                 run_dir=run_dir,
                 dry_run=dry_run,
+                trial_index=index,
+                trial_total=len(trial_grid),
             )
             results.append(result)
+            trial_elapsed_sec = time.perf_counter() - trial_started_at
             print(
                 "MATRIX_TRIAL "
                 f"idx={index}/{len(trial_grid)} "
@@ -2691,7 +3129,9 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
                 f"logit_scale={result.logit_scale:.2f} "
                 f"cash_scale={result.cash_scale:.2f} "
                 f"val_sharpe={result.val_sharpe:.6f} "
-                f"total_return={result.total_return:.6f}",
+                f"total_return={result.total_return:.6f} "
+                f"elapsed_sec={trial_elapsed_sec:.2f}",
+                flush=True,
             )
     finally:
         if dataset_holder is not None:
@@ -2769,6 +3209,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
             f"logit_scale={item.logit_scale:.2f} "
             f"cash_scale={item.cash_scale:.2f} "
             f"val_sharpe={item.val_sharpe:.6f}",
+            flush=True,
         )
     print(
         "MATRIX_DONE "
@@ -2776,6 +3217,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
         f"best_variant={best_overall.variant.signature} "
         f"val_sharpe={best_overall.val_sharpe:.6f} "
         f"report={report_path}",
+        flush=True,
     )
 
 
@@ -3758,7 +4200,6 @@ def _run_single_structural_sb3_trial(
     from gymnasium import spaces
     from stable_baselines3 import PPO, SAC
     from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-    from stable_baselines3.common.vec_env import DummyVecEnv
 
     from src.envs import StockEnv
     from src.policies import load_policy
@@ -3777,7 +4218,11 @@ def _run_single_structural_sb3_trial(
         cash_scale=cash_scale,
         topk=topk,
     )
-
+    train_env_base_kwargs, random_reset_start, min_episode_steps = _build_training_env_kwargs(
+        env_kwargs=env_kwargs,
+        rl_cfg=rl_cfg,
+        stage_name=f"structural_auto_iteration.{algorithm}",
+    )
     probe_env = StockEnv(**env_kwargs)
     try:
         obs_space = probe_env.observation_space
@@ -3826,6 +4271,16 @@ def _run_single_structural_sb3_trial(
             pooled = (h_final * mask_expanded).sum(dim=1) / mask_expanded.sum(dim=1).clamp(min=1.0)
             return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
 
+    sac_cfg_for_policy = dict(rl_cfg.get("sac", {}))
+    sac_share_features_extractor = _resolve_bool_flag(
+        sac_cfg_for_policy.get(
+            "share_features_extractor",
+            rl_cfg.get("sac_share_features_extractor", rl_cfg.get("share_features_extractor", True)),
+        ),
+        stage_name="structural_auto_iteration.sac",
+        field_name="sac.share_features_extractor",
+        default=True,
+    )
     policy_kwargs = {
         "features_extractor_class": StructuralFeatureExtractor,
         "features_extractor_kwargs": {
@@ -3835,75 +4290,180 @@ def _run_single_structural_sb3_trial(
         },
         "net_arch": [int(v) for v in rl_cfg.get("net_arch", [128, 128])],
     }
+    print(
+        "STRUCTURAL_TRIAL_START "
+        f"algorithm={algorithm} "
+        f"structural_id={structural_id} "
+        f"variant={variant.signature} "
+        f"seed={seed} "
+        f"logit_scale={logit_scale:.2f} "
+        f"cash_scale={cash_scale:.2f} "
+        f"topk={topk} "
+        f"folds={len(validation_folds)} "
+        f"random_reset_start={random_reset_start} "
+        f"min_episode_steps={min_episode_steps} "
+        f"sac_share_features_extractor={sac_share_features_extractor}",
+        flush=True,
+    )
 
-    def make_env() -> StockEnv:
-        return StockEnv(**env_kwargs)
+    def _train_sb3_model(*, train_env_kwargs: dict[str, Any], train_seed: int) -> Any:
+        def make_env() -> StockEnv:
+            return StockEnv(**train_env_kwargs)
 
-    vec_env = DummyVecEnv([make_env])
-    if algorithm == "sac":
-        sac_cfg = dict(rl_cfg.get("sac", {}))
-        total_timesteps = int(
-            sac_cfg.get("dry_run_timesteps", 48)
-            if dry_run
-            else sac_cfg.get("total_timesteps", 20_000),
-        )
-        model = SAC(
-            policy="MultiInputPolicy",
-            env=vec_env,
-            learning_rate=float(sac_cfg.get("learning_rate", rl_cfg.get("learning_rate", 3e-4))),
-            buffer_size=int(sac_cfg.get("buffer_size", rl_cfg.get("buffer_size", 512))),
-            learning_starts=int(sac_cfg.get("learning_starts", rl_cfg.get("learning_starts", 4))),
-            batch_size=int(sac_cfg.get("batch_size", rl_cfg.get("batch_size", 8))),
-            tau=float(sac_cfg.get("tau", rl_cfg.get("tau", 0.005))),
-            gamma=float(sac_cfg.get("gamma", rl_cfg.get("gamma", 0.99))),
-            train_freq=(int(sac_cfg.get("train_freq", rl_cfg.get("train_freq", 1))), "step"),
-            gradient_steps=int(sac_cfg.get("gradient_steps", rl_cfg.get("gradient_steps", 1))),
-            policy_kwargs=policy_kwargs,
-            seed=seed,
-            device="cpu",
-            verbose=0,
-        )
-    elif algorithm == "ppo":
-        ppo_cfg = dict(rl_cfg.get("ppo", {}))
-        total_timesteps = int(
-            ppo_cfg.get("dry_run_timesteps", 256)
-            if dry_run
-            else ppo_cfg.get("total_timesteps", 50_000),
-        )
-        model = PPO(
-            policy="MultiInputPolicy",
-            env=vec_env,
-            learning_rate=float(ppo_cfg.get("learning_rate", 3e-4)),
-            n_steps=int(ppo_cfg.get("n_steps", 128)),
-            batch_size=int(ppo_cfg.get("batch_size", 64)),
-            n_epochs=int(ppo_cfg.get("n_epochs", 4)),
-            gamma=float(ppo_cfg.get("gamma", 0.99)),
-            gae_lambda=float(ppo_cfg.get("gae_lambda", 0.95)),
-            ent_coef=float(ppo_cfg.get("ent_coef", 0.0)),
-            clip_range=float(ppo_cfg.get("clip_range", 0.2)),
-            policy_kwargs=policy_kwargs,
-            seed=seed,
-            device="cpu",
-            verbose=0,
+        if algorithm == "sac":
+            sac_cfg = dict(sac_cfg_for_policy)
+            sb3_n_envs = _resolve_sb3_n_envs(
+                rl_cfg=rl_cfg,
+                algo_cfg=sac_cfg,
+                stage_name="structural_auto_iteration.sac",
+            )
+            sb3_vec_env_backend = _resolve_sb3_vec_env_backend(
+                rl_cfg=rl_cfg,
+                algo_cfg=sac_cfg,
+                stage_name="structural_auto_iteration.sac",
+            )
+            sb3_vec_env_start_method = _resolve_sb3_vec_env_start_method(
+                rl_cfg=rl_cfg,
+                algo_cfg=sac_cfg,
+                stage_name="structural_auto_iteration.sac",
+            )
+            vec_env = _build_sb3_vec_env(
+                make_env=make_env,
+                n_envs=sb3_n_envs,
+                backend=sb3_vec_env_backend,
+                start_method=sb3_vec_env_start_method,
+            )
+            total_timesteps = int(
+                sac_cfg.get("dry_run_timesteps", 48)
+                if dry_run
+                else sac_cfg.get("total_timesteps", 20_000),
+            )
+            model_local = SAC(
+                policy="MultiInputPolicy",
+                env=vec_env,
+                learning_rate=float(sac_cfg.get("learning_rate", rl_cfg.get("learning_rate", 3e-4))),
+                buffer_size=int(sac_cfg.get("buffer_size", rl_cfg.get("buffer_size", 512))),
+                learning_starts=int(sac_cfg.get("learning_starts", rl_cfg.get("learning_starts", 4))),
+                batch_size=int(sac_cfg.get("batch_size", rl_cfg.get("batch_size", 8))),
+                tau=float(sac_cfg.get("tau", rl_cfg.get("tau", 0.005))),
+                gamma=float(sac_cfg.get("gamma", rl_cfg.get("gamma", 0.99))),
+                train_freq=(int(sac_cfg.get("train_freq", rl_cfg.get("train_freq", 1))), "step"),
+                gradient_steps=int(sac_cfg.get("gradient_steps", rl_cfg.get("gradient_steps", 1))),
+                policy_kwargs={
+                    **policy_kwargs,
+                    "share_features_extractor": sac_share_features_extractor,
+                },
+                seed=train_seed,
+                device=sb3_device,
+                verbose=0,
+            )
+        elif algorithm == "ppo":
+            ppo_cfg = dict(rl_cfg.get("ppo", {}))
+            sb3_n_envs = _resolve_sb3_n_envs(
+                rl_cfg=rl_cfg,
+                algo_cfg=ppo_cfg,
+                stage_name="structural_auto_iteration.ppo",
+            )
+            sb3_vec_env_backend = _resolve_sb3_vec_env_backend(
+                rl_cfg=rl_cfg,
+                algo_cfg=ppo_cfg,
+                stage_name="structural_auto_iteration.ppo",
+            )
+            sb3_vec_env_start_method = _resolve_sb3_vec_env_start_method(
+                rl_cfg=rl_cfg,
+                algo_cfg=ppo_cfg,
+                stage_name="structural_auto_iteration.ppo",
+            )
+            vec_env = _build_sb3_vec_env(
+                make_env=make_env,
+                n_envs=sb3_n_envs,
+                backend=sb3_vec_env_backend,
+                start_method=sb3_vec_env_start_method,
+            )
+            total_timesteps = int(
+                ppo_cfg.get("dry_run_timesteps", 256)
+                if dry_run
+                else ppo_cfg.get("total_timesteps", 50_000),
+            )
+            model_local = PPO(
+                policy="MultiInputPolicy",
+                env=vec_env,
+                learning_rate=float(ppo_cfg.get("learning_rate", 3e-4)),
+                n_steps=int(ppo_cfg.get("n_steps", 128)),
+                batch_size=int(ppo_cfg.get("batch_size", 64)),
+                n_epochs=int(ppo_cfg.get("n_epochs", 4)),
+                gamma=float(ppo_cfg.get("gamma", 0.99)),
+                gae_lambda=float(ppo_cfg.get("gae_lambda", 0.95)),
+                ent_coef=float(ppo_cfg.get("ent_coef", 0.0)),
+                clip_range=float(ppo_cfg.get("clip_range", 0.2)),
+                policy_kwargs=policy_kwargs,
+                seed=train_seed,
+                device=sb3_device,
+                verbose=0,
+            )
+        else:
+            raise ValueError(f"Unsupported SB3 algorithm for structural run: {algorithm}")
+        try:
+            model_local.learn(total_timesteps=total_timesteps, progress_bar=False)
+        finally:
+            vec_env.close()
+        return model_local
+
+    if validation_folds:
+        metrics_by_fold: list[dict[str, Any]] = []
+        for idx, fold in enumerate(validation_folds, start=1):
+            fold_train_env_kwargs = dict(train_env_base_kwargs)
+            fold_train_env_kwargs["episode_end_date"] = fold["train_end"]
+            fold_model = _train_sb3_model(
+                train_env_kwargs=fold_train_env_kwargs,
+                train_seed=seed + (idx * 1_000),
+            )
+            fold_eval_policy = load_policy(algorithm, checkpoint_path=None, meta={"model": fold_model})
+            fold_eval_env_kwargs = dict(env_kwargs)
+            fold_eval_env_kwargs["episode_start_date"] = fold["val_start"]
+            fold_eval_env_kwargs["episode_end_date"] = fold["val_end"]
+            fold_metrics = _evaluate_matrix_policy(
+                fold_eval_policy,
+                env_kwargs=fold_eval_env_kwargs,
+                seed=seed + 19 + idx,
+            )
+            metrics_by_fold.append(
+                {
+                    "fold_id": fold["fold_id"],
+                    "train_end": fold["train_end"],
+                    "val_start": fold["val_start"],
+                    "val_end": fold["val_end"],
+                    "val_sharpe": float(fold_metrics["val_sharpe"]),
+                    "total_return": float(fold_metrics["total_return"]),
+                    "max_drawdown": float(fold_metrics["max_drawdown"]),
+                    "turnover": float(fold_metrics["turnover"]),
+                },
+            )
+
+        metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
+        val_sharpe = float(metrics_agg["val_sharpe_mean"])
+        total_return = float(metrics_agg["total_return_mean"])
+
+        deploy_env_kwargs = dict(train_env_base_kwargs)
+        deploy_env_kwargs["episode_end_date"] = validation_folds[-1]["val_end"]
+        model = _train_sb3_model(
+            train_env_kwargs=deploy_env_kwargs,
+            train_seed=seed + 999_001,
         )
     else:
-        vec_env.close()
-        raise ValueError(f"Unsupported SB3 algorithm for structural run: {algorithm}")
-
-    try:
-        model.learn(total_timesteps=total_timesteps, progress_bar=False)
-    finally:
-        vec_env.close()
-
-    eval_policy = load_policy(algorithm, checkpoint_path=None, meta={"model": model})
-    metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
-        eval_policy,
-        env_kwargs=env_kwargs,
-        seed=seed + 19,
-        validation_folds=validation_folds,
-    )
-    val_sharpe = float(metrics_agg["val_sharpe_mean"])
-    total_return = float(metrics_agg["total_return_mean"])
+        model = _train_sb3_model(
+            train_env_kwargs=train_env_base_kwargs,
+            train_seed=seed,
+        )
+        eval_policy = load_policy(algorithm, checkpoint_path=None, meta={"model": model})
+        metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
+            eval_policy,
+            env_kwargs=env_kwargs,
+            seed=seed + 19,
+            validation_folds=validation_folds,
+        )
+        val_sharpe = float(metrics_agg["val_sharpe_mean"])
+        total_return = float(metrics_agg["total_return_mean"])
 
     checkpoint_name = (
         f"{variant.signature}_{algorithm}_sid{structural_id}_seed{seed}"
@@ -4018,8 +4578,14 @@ def _run_single_diffusion_trial(
 
     _set_seed(seed)
     torch.manual_seed(seed)
-    device = torch.device("cpu")
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    device = torch.device(
+        _resolve_torch_device(
+            runtime_mode=runtime_mode,
+            rl_cfg=rl_cfg,
+            stage_name=f"structural_diffusion_{algorithm}",
+        ),
+    )
     normalized_algorithm = _validate_diffusion_algorithm_mode(
         algorithm=algorithm,
         runtime_mode=runtime_mode,
@@ -4034,30 +4600,6 @@ def _run_single_diffusion_trial(
         cash_scale=cash_scale,
         topk=topk,
     )
-
-    transitions = _collect_behavior_dataset_for_diffusion(
-        env_kwargs=env_kwargs,
-        seed=seed,
-    )
-    dataset_path = (
-        run_dir
-        / "offline_datasets"
-        / (
-            f"{variant.signature}_{normalized_algorithm}_sid{structural_id}_seed{seed}"
-            "_rollout_dataset.npz"
-        )
-    )
-    write_offline_dataset(
-        transitions_to_offline_dataset(transitions),
-        dataset_path,
-    )
-    dataset = read_offline_dataset(dataset_path)
-    observations = dict(dataset["observations"])
-    x_shape = np.asarray(observations["x_adj"], dtype=np.float32).shape
-    input_features = int(x_shape[-1])
-    macro_dim = int(np.asarray(observations["macro"], dtype=np.float32).shape[-1])
-    w_prev_dim = int(np.asarray(observations["w_prev"], dtype=np.float32).shape[-1])
-    action_dim = int(np.asarray(dataset["actions"], dtype=np.float32).shape[-1])
 
     cfg_key = normalized_algorithm
     if normalized_algorithm == "diffusion_bc_proxy" and cfg_key not in rl_cfg and "diffusion_ql_proxy" in rl_cfg:
@@ -4077,56 +4619,142 @@ def _run_single_diffusion_trial(
     trust_region_weight = float(diffusion_cfg.get("trust_region_weight", 0.5))
     trust_noise_std = float(diffusion_cfg.get("trust_noise_std", 0.05))
 
-    temporal = _build_temporal_encoder(
-        temporal_name=variant.temporal,
-        input_features=input_features,
-        model_cfg=model_cfg,
-        run_mode=runtime_mode,
-    )
-    d_model = int(temporal.output_dim)
-    mixer = _build_cross_asset_mixer(
-        mixer_name=variant.mixer,
-        d_model=d_model,
-        model_cfg=model_cfg,
-    )
-    agent_cls = get_rl_agent_class(normalized_algorithm, allow_planned=False)
-    agent_kwargs: dict[str, Any] = {
-        "temporal": temporal,
-        "mixer": mixer,
-        "macro_dim": macro_dim,
-        "w_prev_dim": w_prev_dim,
-        "action_dim": action_dim,
-        "hidden_dim": hidden_dim,
-        "diffusion_steps": diffusion_steps,
-        "reward_weight": reward_weight,
-        "learning_rate": learning_rate,
-        "weight_decay": weight_decay,
-        "device": device,
-    }
-    if normalized_algorithm in {"diffusion_ql", "dtql"}:
-        agent_kwargs["gamma"] = gamma
-        agent_kwargs["tau"] = tau
-        agent_kwargs["q_weight"] = q_weight
-        agent_kwargs["bc_weight"] = bc_weight
-    if normalized_algorithm == "dtql":
-        agent_kwargs["trust_region_weight"] = trust_region_weight
-        agent_kwargs["trust_noise_std"] = trust_noise_std
+    def _build_dataset_path(dataset_tag: str) -> Path:
+        safe_tag = "".join(ch if ch.isalnum() else "_" for ch in str(dataset_tag)).strip("_")
+        suffix = "_rollout_dataset.npz" if not safe_tag else f"_rollout_dataset_{safe_tag}.npz"
+        return (
+            run_dir
+            / "offline_datasets"
+            / f"{variant.signature}_{normalized_algorithm}_sid{structural_id}_seed{seed}{suffix}"
+        )
 
-    agent = agent_cls(**agent_kwargs)
-    recon_loss = agent.fit(
-        dataset_path,
-        epochs=epochs,
-        batch_size=batch_size,
-    )
+    def _train_diffusion_agent(
+        *,
+        train_env_kwargs: dict[str, Any],
+        train_seed: int,
+        dataset_tag: str,
+    ) -> tuple[Any, float, Path]:
+        _set_seed(train_seed)
+        torch.manual_seed(train_seed)
 
-    metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
-        agent,
-        env_kwargs=env_kwargs,
-        seed=seed + 19,
-        validation_folds=validation_folds,
-    )
-    val_sharpe = float(metrics_agg["val_sharpe_mean"])
-    total_return = float(metrics_agg["total_return_mean"])
+        transitions = _collect_behavior_dataset_for_diffusion(
+            env_kwargs=train_env_kwargs,
+            seed=train_seed,
+        )
+        local_dataset_path = _build_dataset_path(dataset_tag)
+        write_offline_dataset(
+            transitions_to_offline_dataset(transitions),
+            local_dataset_path,
+        )
+
+        dataset = read_offline_dataset(local_dataset_path)
+        observations = dict(dataset["observations"])
+        x_shape = np.asarray(observations["x_adj"], dtype=np.float32).shape
+        input_features = int(x_shape[-1])
+        macro_dim = int(np.asarray(observations["macro"], dtype=np.float32).shape[-1])
+        w_prev_dim = int(np.asarray(observations["w_prev"], dtype=np.float32).shape[-1])
+        action_dim = int(np.asarray(dataset["actions"], dtype=np.float32).shape[-1])
+
+        temporal = _build_temporal_encoder(
+            temporal_name=variant.temporal,
+            input_features=input_features,
+            model_cfg=model_cfg,
+            run_mode=runtime_mode,
+        )
+        d_model = int(temporal.output_dim)
+        mixer = _build_cross_asset_mixer(
+            mixer_name=variant.mixer,
+            d_model=d_model,
+            model_cfg=model_cfg,
+        )
+        agent_cls = get_rl_agent_class(normalized_algorithm, allow_planned=False)
+        agent_kwargs: dict[str, Any] = {
+            "temporal": temporal,
+            "mixer": mixer,
+            "macro_dim": macro_dim,
+            "w_prev_dim": w_prev_dim,
+            "action_dim": action_dim,
+            "hidden_dim": hidden_dim,
+            "diffusion_steps": diffusion_steps,
+            "reward_weight": reward_weight,
+            "learning_rate": learning_rate,
+            "weight_decay": weight_decay,
+            "device": device,
+        }
+        if normalized_algorithm in {"diffusion_ql", "dtql"}:
+            agent_kwargs["gamma"] = gamma
+            agent_kwargs["tau"] = tau
+            agent_kwargs["q_weight"] = q_weight
+            agent_kwargs["bc_weight"] = bc_weight
+        if normalized_algorithm == "dtql":
+            agent_kwargs["trust_region_weight"] = trust_region_weight
+            agent_kwargs["trust_noise_std"] = trust_noise_std
+
+        agent_local = agent_cls(**agent_kwargs)
+        recon_mse = agent_local.fit(
+            local_dataset_path,
+            epochs=epochs,
+            batch_size=batch_size,
+        )
+        return agent_local, float(recon_mse), local_dataset_path
+
+    if validation_folds:
+        metrics_by_fold: list[dict[str, Any]] = []
+        for idx, fold in enumerate(validation_folds, start=1):
+            fold_train_env_kwargs = dict(env_kwargs)
+            fold_train_env_kwargs["episode_end_date"] = fold["train_end"]
+            fold_agent, _, _ = _train_diffusion_agent(
+                train_env_kwargs=fold_train_env_kwargs,
+                train_seed=seed + (idx * 1_000),
+                dataset_tag=f"fold_{fold['fold_id']}",
+            )
+
+            fold_eval_env_kwargs = dict(env_kwargs)
+            fold_eval_env_kwargs["episode_start_date"] = fold["val_start"]
+            fold_eval_env_kwargs["episode_end_date"] = fold["val_end"]
+            fold_metrics = _evaluate_matrix_policy(
+                fold_agent,
+                env_kwargs=fold_eval_env_kwargs,
+                seed=seed + 19 + idx,
+            )
+            metrics_by_fold.append(
+                {
+                    "fold_id": fold["fold_id"],
+                    "train_end": fold["train_end"],
+                    "val_start": fold["val_start"],
+                    "val_end": fold["val_end"],
+                    "val_sharpe": float(fold_metrics["val_sharpe"]),
+                    "total_return": float(fold_metrics["total_return"]),
+                    "max_drawdown": float(fold_metrics["max_drawdown"]),
+                    "turnover": float(fold_metrics["turnover"]),
+                },
+            )
+
+        metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
+        val_sharpe = float(metrics_agg["val_sharpe_mean"])
+        total_return = float(metrics_agg["total_return_mean"])
+
+        deploy_env_kwargs = dict(env_kwargs)
+        deploy_env_kwargs["episode_end_date"] = validation_folds[-1]["val_end"]
+        agent, recon_loss, dataset_path = _train_diffusion_agent(
+            train_env_kwargs=deploy_env_kwargs,
+            train_seed=seed + 999_001,
+            dataset_tag="deploy",
+        )
+    else:
+        agent, recon_loss, dataset_path = _train_diffusion_agent(
+            train_env_kwargs=env_kwargs,
+            train_seed=seed,
+            dataset_tag="deploy",
+        )
+        metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
+            agent,
+            env_kwargs=env_kwargs,
+            seed=seed + 19,
+            validation_folds=validation_folds,
+        )
+        val_sharpe = float(metrics_agg["val_sharpe_mean"])
+        total_return = float(metrics_agg["total_return_mean"])
 
     checkpoint_name = (
         f"{variant.signature}_{normalized_algorithm}_sid{structural_id}_seed{seed}"
@@ -4206,6 +4834,13 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     algorithm_names = list(rl_candidates["enabled_algorithms"])
 
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    _assert_real_k_train_locked_to_15(
+        stage_name="Phase3 structural_auto_iteration",
+        runtime_mode=runtime_mode,
+        env_cfg=env_cfg,
+        search_cfg=search_cfg,
+        require_search_topk=True,
+    )
     hard_filters = _load_promotion_hard_filters(auto_cfg)
     promotion_rules_path, score_weights = _resolve_soft_score_weights(auto_cfg)
     _assert_execution_constraints_for_real_promotion(
@@ -5171,6 +5806,13 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     final_cfg = dict(config.get("final_optuna", {}))
     run_cfg = dict(config.get("run", {}))
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    _assert_real_k_train_locked_to_15(
+        stage_name="Phase3 final_optuna_tuning",
+        runtime_mode=runtime_mode,
+        env_cfg=env_cfg,
+        search_cfg=search_cfg,
+        require_search_topk=True,
+    )
     hard_filters = _load_promotion_hard_filters(final_cfg)
     promotion_rules_path, score_weights = _resolve_soft_score_weights(final_cfg)
     cv_folds_path, validation_folds = _resolve_validation_folds(
@@ -6340,6 +6982,400 @@ def _sanitize_track_token(value: str) -> str:
     return sanitized or "track"
 
 
+def _write_phase4_target_weights_csv(
+    *,
+    path: Path,
+    local_steps: list[Any],
+    tickers: list[str],
+) -> None:
+    rows: list[dict[str, Any]] = []
+    for record in local_steps:
+        for idx, ticker in enumerate(tickers):
+            rows.append(
+                {
+                    "step": int(record.step),
+                    "date": str(record.date),
+                    "ticker": str(ticker),
+                    "target_weight": float(np.asarray(record.w_target, dtype=np.float64)[idx]),
+                },
+            )
+        rows.append(
+            {
+                "step": int(record.step),
+                "date": str(record.date),
+                "ticker": "CASH",
+                "target_weight": float(np.asarray(record.w_target, dtype=np.float64)[-1]),
+            },
+        )
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+
+def _build_phase4_weights_replay_algorithm_source() -> str:
+    return (
+        "from AlgorithmImports import *\n"
+        "import csv\n"
+        "import math\n"
+        "from datetime import datetime\n"
+        "\n"
+        "\n"
+        "class Phase4WeightsReplayAlgorithm(QCAlgorithm):\n"
+        "    def initialize(self):\n"
+        "        start_raw = str(self.get_parameter('start_date')).strip()\n"
+        "        end_raw = str(self.get_parameter('end_date')).strip()\n"
+        "        if not start_raw or not end_raw:\n"
+        "            raise ValueError('start_date/end_date parameters are required')\n"
+        "        start_parts = [int(x) for x in start_raw.split('-')]\n"
+        "        end_parts = [int(x) for x in end_raw.split('-')]\n"
+        "        self.set_start_date(start_parts[0], start_parts[1], start_parts[2])\n"
+        "        self.set_end_date(end_parts[0], end_parts[1], end_parts[2])\n"
+        "\n"
+        "        initial_cash_raw = str(self.get_parameter('initial_cash')).strip()\n"
+        "        initial_cash = float(initial_cash_raw) if initial_cash_raw else 100000.0\n"
+        "        self.set_cash(initial_cash)\n"
+        "\n"
+        "        benchmark = str(self.get_parameter('benchmark')).strip().upper()\n"
+        "        if benchmark:\n"
+        "            self.set_benchmark(benchmark)\n"
+        "\n"
+        "        tickers_csv = str(self.get_parameter('tickers')).strip()\n"
+        "        tickers = [token.strip().upper() for token in tickers_csv.split(',') if token.strip()]\n"
+        "        if not tickers:\n"
+        "            raise ValueError('No tickers were provided in tickers parameter')\n"
+        "\n"
+        "        self._symbols = {}\n"
+        "        for ticker in tickers:\n"
+        "            security = self.add_equity(\n"
+        "                ticker,\n"
+        "                Resolution.DAILY,\n"
+        "                data_normalization_mode=DataNormalizationMode.RAW,\n"
+        "            )\n"
+        "            self._symbols[ticker] = security.symbol\n"
+        "\n"
+        "        self._weights_by_date = {}\n"
+        "        weights_path = str(self.get_parameter('weights_path')).strip()\n"
+        "        if not weights_path:\n"
+        "            raise ValueError('weights_path parameter is required')\n"
+        "\n"
+        "        with open(weights_path, 'r', newline='') as csv_file:\n"
+        "            reader = csv.DictReader(csv_file)\n"
+        "            for row in reader:\n"
+        "                ticker = str(row.get('ticker', '')).strip().upper()\n"
+        "                if not ticker or ticker == 'CASH':\n"
+        "                    continue\n"
+        "                date_raw = str(row.get('date', '')).strip()\n"
+        "                if not date_raw:\n"
+        "                    continue\n"
+        "                try:\n"
+        "                    date_key = datetime.strptime(date_raw, '%Y-%m-%d').date()\n"
+        "                except Exception:\n"
+        "                    continue\n"
+        "                try:\n"
+        "                    weight = float(row.get('target_weight', row.get('w_target', '0')))\n"
+        "                except Exception:\n"
+        "                    weight = 0.0\n"
+        "                if not math.isfinite(weight):\n"
+        "                    weight = 0.0\n"
+        "                if date_key not in self._weights_by_date:\n"
+        "                    self._weights_by_date[date_key] = {}\n"
+        "                self._weights_by_date[date_key][ticker] = weight\n"
+        "\n"
+        "        self._last_rebalance_date = None\n"
+        "\n"
+        "    def on_data(self, slice):\n"
+        "        current_date = self.time.date()\n"
+        "        if current_date == self._last_rebalance_date:\n"
+        "            return\n"
+        "        weights = self._weights_by_date.get(current_date)\n"
+        "        if weights is None:\n"
+        "            return\n"
+        "        self._last_rebalance_date = current_date\n"
+        "\n"
+        "        targets = []\n"
+        "        for ticker, symbol in self._symbols.items():\n"
+        "            weight = float(weights.get(ticker, 0.0))\n"
+        "            targets.append(PortfolioTarget(symbol, weight))\n"
+        "        if targets:\n"
+        "            self.set_holdings(targets, liquidate_existing_holdings=True)\n"
+    )
+
+
+def _resolve_lean_results_dir(
+    *,
+    runtime_state: dict[str, Any],
+    track_dir: Path,
+) -> Path:
+    explicit_results_dir = runtime_state.get("results_dir")
+    if explicit_results_dir:
+        results_dir = Path(str(explicit_results_dir))
+    else:
+        results_dir = track_dir / "lean_launcher_results"
+    if not results_dir.is_absolute():
+        results_dir = PROJECT_ROOT / results_dir
+    results_dir.mkdir(parents=True, exist_ok=True)
+    return results_dir
+
+
+def _resolve_lean_data_dir(
+    *,
+    runtime_state: dict[str, Any],
+    lean_cfg: dict[str, Any],
+) -> Path:
+    explicit_data_dir = lean_cfg.get("data_dir")
+    if explicit_data_dir:
+        data_dir = Path(str(explicit_data_dir))
+        if not data_dir.is_absolute():
+            data_dir = PROJECT_ROOT / data_dir
+        return data_dir
+    lean_root = Path(str(runtime_state["lean_root"]))
+    return lean_root / "Data"
+
+
+def _build_phase4_lean_launcher_config_payload(
+    *,
+    algorithm_id: str,
+    algorithm_path: Path,
+    data_dir: Path,
+    results_dir: Path,
+    weights_path: Path,
+    tickers: list[str],
+    start_date: str,
+    end_date: str,
+    initial_cash: float,
+    benchmark: str,
+    python_venv: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "environment": "backtesting",
+        "algorithm-type-name": "Phase4WeightsReplayAlgorithm",
+        "algorithm-language": "Python",
+        "algorithm-location": str(algorithm_path),
+        "algorithm-id": algorithm_id,
+        "backtest-name": algorithm_id,
+        "results-destination-folder": str(results_dir),
+        "data-folder": str(data_dir),
+        "log-handler": "QuantConnect.Logging.CompositeLogHandler",
+        "messaging-handler": "QuantConnect.Messaging.Messaging",
+        "job-queue-handler": "QuantConnect.Queues.JobQueue",
+        "api-handler": "QuantConnect.Api.Api",
+        "map-file-provider": "QuantConnect.Data.Auxiliary.LocalDiskMapFileProvider",
+        "factor-file-provider": "QuantConnect.Data.Auxiliary.LocalDiskFactorFileProvider",
+        "data-provider": "QuantConnect.Lean.Engine.DataFeeds.DefaultDataProvider",
+        "data-channel-provider": "DataChannelProvider",
+        "object-store": "QuantConnect.Lean.Engine.Storage.LocalObjectStore",
+        "data-aggregator": "QuantConnect.Lean.Engine.DataFeeds.AggregationManager",
+        "python-additional-paths": [str(PROJECT_ROOT)],
+        "parameters": {
+            "weights_path": str(weights_path),
+            "tickers": ",".join(tickers),
+            "start_date": str(start_date),
+            "end_date": str(end_date),
+            "initial_cash": f"{float(initial_cash):.6f}",
+            "benchmark": str(benchmark),
+        },
+        "environments": {
+            "backtesting": {
+                "live-mode": False,
+                "setup-handler": "QuantConnect.Lean.Engine.Setup.BacktestingSetupHandler",
+                "result-handler": "QuantConnect.Lean.Engine.Results.BacktestingResultHandler",
+                "data-feed-handler": "QuantConnect.Lean.Engine.DataFeeds.FileSystemDataFeed",
+                "real-time-handler": "QuantConnect.Lean.Engine.RealTime.BacktestingRealTimeHandler",
+                "history-provider": [
+                    "QuantConnect.Lean.Engine.HistoricalData.SubscriptionDataReaderHistoryProvider",
+                ],
+                "transaction-handler": "QuantConnect.Lean.Engine.TransactionHandlers.BacktestingTransactionHandler",
+            },
+        },
+    }
+    if python_venv:
+        payload["python-venv"] = python_venv
+    return payload
+
+
+def _load_lean_result_payload(
+    *,
+    results_dir: Path,
+    algorithm_id: str,
+) -> tuple[Path, dict[str, Any]]:
+    expected = results_dir / f"{algorithm_id}.json"
+    candidates: list[Path] = []
+    if expected.exists():
+        candidates.append(expected)
+    candidates.extend(
+        sorted(
+            [path for path in results_dir.glob("*.json") if path not in candidates],
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        ),
+    )
+    for candidate in candidates:
+        try:
+            with candidate.open("r", encoding="utf-8") as fp:
+                payload = json.load(fp) or {}
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        charts = payload.get("Charts", payload.get("charts"))
+        if isinstance(charts, dict) and charts:
+            return candidate, payload
+    raise RuntimeError(
+        "LEAN launcher completed but no usable result JSON with charts was found under "
+        f"{results_dir}.",
+    )
+
+
+def _build_lean_rows_from_result_payload(
+    *,
+    local_steps: list[Any],
+    result_payload: dict[str, Any],
+    initial_cash: float,
+) -> list[dict[str, Any]]:
+    parsed = parse_lean_chart_series(result_payload)
+    strategy_series = parsed["strategy"].copy()
+    if strategy_series.empty:
+        raise RuntimeError("LEAN result JSON does not contain Strategy Equity chart data.")
+
+    strategy_series["date"] = pd.to_datetime(strategy_series["date"]).dt.normalize()
+    strategy_series = (
+        strategy_series.sort_values("date", kind="mergesort")
+        .drop_duplicates("date", keep="last")
+        .reset_index(drop=True)
+    )
+    strategy_series = strategy_series.rename(columns={"value": "nav_after_trade"})
+    strategy_series["nav_after_trade"] = strategy_series["nav_after_trade"].astype(float)
+
+    local_dates = pd.DataFrame(
+        {
+            "date": pd.to_datetime([str(step.date) for step in local_steps]).normalize(),
+        },
+    ).sort_values("date", kind="mergesort")
+    aligned = pd.merge_asof(
+        local_dates,
+        strategy_series[["date", "nav_after_trade"]].sort_values("date", kind="mergesort"),
+        on="date",
+        direction="backward",
+    )
+    aligned["nav_after_trade"] = aligned["nav_after_trade"].ffill().bfill()
+    if aligned["nav_after_trade"].isna().any():
+        raise RuntimeError(
+            "LEAN strategy equity cannot be aligned to local ledger dates for Phase4 tracking.",
+        )
+
+    nav_values = aligned["nav_after_trade"].to_numpy(dtype=np.float64)
+    if nav_values.size != len(local_steps):
+        raise RuntimeError("LEAN/local alignment produced mismatched number of rows.")
+
+    lean_rows: list[dict[str, Any]] = []
+    prev_nav = float(initial_cash)
+    for record, nav_after in zip(local_steps, nav_values):
+        nav_after_value = float(nav_after)
+        lean_rows.append(
+            {
+                "step": int(record.step),
+                "date": str(record.date),
+                "nav_before_trade": float(prev_nav),
+                "nav_after_trade": nav_after_value,
+                "turnover_dollar": 0.0,
+                "fees_dollar": 0.0,
+                "w_hard": np.asarray(record.w_hard, dtype=np.float64),
+            },
+        )
+        prev_nav = nav_after_value
+    return lean_rows
+
+
+def _run_true_lean_launcher_backtest(
+    *,
+    track_id: str,
+    track_dir: Path,
+    runtime_state: dict[str, Any],
+    lean_cfg: dict[str, Any],
+    local_steps: list[Any],
+    tickers: list[str],
+    initial_cash: float,
+) -> tuple[list[dict[str, Any]], Path]:
+    launcher_dll = Path(str(runtime_state["launcher_dll"]))
+    launcher_dir = launcher_dll.parent
+    dotnet_exec = str(runtime_state.get("dotnet_path") or "dotnet")
+
+    results_dir = _resolve_lean_results_dir(runtime_state=runtime_state, track_dir=track_dir)
+    data_dir = _resolve_lean_data_dir(runtime_state=runtime_state, lean_cfg=lean_cfg)
+    if not data_dir.exists():
+        raise FileNotFoundError(f"LEAN data directory does not exist: {data_dir}")
+
+    weights_path = track_dir / "lean_target_weights.csv"
+    _write_phase4_target_weights_csv(
+        path=weights_path,
+        local_steps=local_steps,
+        tickers=tickers,
+    )
+
+    algorithm_path = track_dir / "phase4_weights_replay_algorithm.py"
+    algorithm_path.write_text(_build_phase4_weights_replay_algorithm_source(), encoding="utf-8")
+
+    run_token = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    algorithm_id = f"{_sanitize_track_token(track_id)}_{run_token}"
+    benchmark = str(lean_cfg.get("benchmark", "SPY")).strip().upper()
+    if not benchmark:
+        benchmark = "SPY"
+    python_venv_raw = lean_cfg.get("python_venv")
+    python_venv = None if python_venv_raw is None else str(python_venv_raw).strip()
+    start_date = str(local_steps[0].date)
+    end_date = str(local_steps[-1].date)
+
+    launcher_cfg_path = track_dir / "lean_launcher_config.json"
+    launcher_payload = _build_phase4_lean_launcher_config_payload(
+        algorithm_id=algorithm_id,
+        algorithm_path=algorithm_path,
+        data_dir=data_dir,
+        results_dir=results_dir,
+        weights_path=weights_path,
+        tickers=tickers,
+        start_date=start_date,
+        end_date=end_date,
+        initial_cash=float(initial_cash),
+        benchmark=benchmark,
+        python_venv=python_venv,
+    )
+    with launcher_cfg_path.open("w", encoding="utf-8") as fp:
+        json.dump(launcher_payload, fp, ensure_ascii=True, indent=2)
+
+    timeout_seconds = int(lean_cfg.get("launcher_timeout_seconds", 1800))
+    cmd = [
+        dotnet_exec,
+        str(launcher_dll),
+        "--config",
+        str(launcher_cfg_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(launcher_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=max(timeout_seconds, 1),
+    )
+    if proc.returncode != 0:
+        stdout_tail = "\n".join(str(proc.stdout or "").splitlines()[-40:])
+        stderr_tail = "\n".join(str(proc.stderr or "").splitlines()[-40:])
+        raise RuntimeError(
+            "LEAN launcher failed for Phase4 REAL "
+            f"(track_id={track_id}, returncode={proc.returncode}). "
+            f"stdout_tail={stdout_tail!r} stderr_tail={stderr_tail!r} config={launcher_cfg_path}",
+        )
+
+    lean_result_path, result_payload = _load_lean_result_payload(
+        results_dir=results_dir,
+        algorithm_id=algorithm_id,
+    )
+    lean_rows = _build_lean_rows_from_result_payload(
+        local_steps=local_steps,
+        result_payload=result_payload,
+        initial_cash=float(initial_cash),
+    )
+    return lean_rows, lean_result_path
+
+
 def _run_single_final_backtest_track(
     *,
     track_id: str,
@@ -6352,6 +7388,9 @@ def _run_single_final_backtest_track(
     tracking_threshold_pct: float,
     track_dir: Path,
     manifest: dict[str, Any],
+    lean_cfg: dict[str, Any] | None = None,
+    lean_runtime_state: dict[str, Any] | None = None,
+    use_true_lean: bool = False,
 ) -> FinalBacktestTrackResult:
     from src.backtest.quantconnect import (
         LedgerStep,
@@ -6438,13 +7477,30 @@ def _run_single_final_backtest_track(
         if not local_steps:
             raise RuntimeError(f"Final backtest track {track_id} generated no ledger rows.")
 
-        lean_rows = replay_lean_ledger(
-            local_steps,
-            initial_cash=float(env.initial_cash),
-            fee_schedule=fee_schedule,
-            min_trade_notional=float(env.min_trade_notional),
-            num_assets=int(env.num_assets),
-        )
+        lean_result_path: Path | None = None
+        if use_true_lean:
+            if lean_cfg is None or lean_runtime_state is None:
+                raise ValueError(
+                    "_run_single_final_backtest_track(use_true_lean=True) requires lean_cfg and "
+                    "lean_runtime_state.",
+                )
+            lean_rows, lean_result_path = _run_true_lean_launcher_backtest(
+                track_id=track_id,
+                track_dir=track_dir,
+                runtime_state=lean_runtime_state,
+                lean_cfg=lean_cfg,
+                local_steps=local_steps,
+                tickers=list(env.tickers),
+                initial_cash=float(env.initial_cash),
+            )
+        else:
+            lean_rows = replay_lean_ledger(
+                local_steps,
+                initial_cash=float(env.initial_cash),
+                fee_schedule=fee_schedule,
+                min_trade_notional=float(env.min_trade_notional),
+                num_assets=int(env.num_assets),
+            )
         tracking_metrics = compute_tracking_metrics(local_steps, lean_rows)
         artifacts = export_reconciliation_artifacts(
             run_dir=track_dir,
@@ -6453,6 +7509,8 @@ def _run_single_final_backtest_track(
             lean_rows=lean_rows,
             metrics=tracking_metrics,
         )
+        if lean_result_path is not None:
+            artifacts["lean_result_json"] = str(lean_result_path)
 
         log_returns = np.asarray(returns, dtype=np.float64)
         n_days = max(int(len(local_steps)), 1)
@@ -6485,6 +7543,7 @@ def _run_single_final_backtest_track(
             "band_notional": float(env_kwargs.get("band_notional", 0.0)),
             "min_trade_notional": float(env_kwargs.get("min_trade_notional", 0.0)),
             "execution_mode": str(env_kwargs.get("execution_mode", "EOD")),
+            "lean_backend": "lean_launcher" if use_true_lean else "proxy_ledger_replay",
         },
         "metrics": {
             "n_days": n_days,
@@ -6506,6 +7565,11 @@ def _run_single_final_backtest_track(
         },
         "artifacts": artifacts,
     }
+    if use_true_lean and lean_runtime_state is not None:
+        track_report["lean_runtime"] = {
+            **lean_runtime_state,
+            "execution_mode": "lean_launcher",
+        }
     report_path = track_dir / "track_report.json"
     with report_path.open("w", encoding="utf-8") as fp:
         json.dump(track_report, fp, ensure_ascii=True, indent=2)
@@ -7347,6 +8411,72 @@ def run_local_lean_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
         )
 
 
+def _build_lean_runtime_state(
+    lean_cfg: dict[str, Any],
+    *,
+    execution_mode: str,
+) -> dict[str, Any]:
+    lean_root = Path(lean_cfg.get("root_dir", "Lean"))
+    if not lean_root.is_absolute():
+        lean_root = PROJECT_ROOT / lean_root
+    launcher_config = lean_root / "Launcher" / "config.json"
+    launcher_dll = lean_root / "Launcher" / "bin" / "Release" / "QuantConnect.Lean.Launcher.dll"
+    dotnet_cfg_raw = lean_cfg.get("dotnet_path")
+    dotnet_path = str(dotnet_cfg_raw).strip() if dotnet_cfg_raw is not None else ""
+    if dotnet_path:
+        dotnet_path = str(_resolve_project_path(Path(dotnet_path)))
+    else:
+        discovered = shutil.which("dotnet")
+        dotnet_path = "" if discovered is None else str(discovered)
+    dotnet_available = bool(dotnet_path and Path(dotnet_path).exists())
+    return {
+        "lean_root": str(lean_root),
+        "launcher_config": str(launcher_config),
+        "launcher_config_exists": bool(launcher_config.exists()),
+        "launcher_dll": str(launcher_dll),
+        "launcher_dll_exists": bool(launcher_dll.exists()),
+        "dotnet_available": dotnet_available,
+        "dotnet_path": (dotnet_path or None),
+        "execution_mode": str(execution_mode),
+    }
+
+
+def _assert_real_lean_runtime_available(
+    *,
+    lean_cfg: dict[str, Any],
+    stage_name: str,
+) -> dict[str, Any]:
+    runtime_state = _build_lean_runtime_state(
+        lean_cfg,
+        execution_mode="lean_launcher",
+    )
+    missing: list[str] = []
+    if not bool(runtime_state["launcher_config_exists"]):
+        missing.append("Lean/Launcher/config.json")
+    if not bool(runtime_state["launcher_dll_exists"]):
+        missing.append("Lean/Launcher/bin/Release/QuantConnect.Lean.Launcher.dll")
+    if not bool(runtime_state["dotnet_available"]):
+        missing.append("dotnet")
+    if missing:
+        raise RuntimeError(
+            f"{stage_name} REAL requires runnable LEAN launcher runtime and forbids proxy_ledger_replay; "
+            f"missing={missing}",
+        )
+    return runtime_state
+
+
+def _assert_real_stage_no_proxy_backend(
+    *,
+    stage_name: str,
+    execution_mode: str,
+) -> None:
+    mode = str(execution_mode).strip().lower()
+    if mode == "proxy_ledger_replay":
+        raise RuntimeError(
+            f"{stage_name} REAL forbids proxy_ledger_replay backend; got execution_mode={execution_mode!r}.",
+        )
+
+
 def _relative_error(*, observed: float, reference: float) -> float:
     denominator = max(abs(float(reference)), 1e-12)
     return float(abs(float(observed) - float(reference)) / denominator)
@@ -7565,20 +8695,14 @@ def run_phase4_lean_sanity_real(config: dict[str, Any], *, dry_run: bool) -> Non
         run_mode="REAL",
     )
 
-    lean_root = Path(lean_cfg.get("root_dir", "Lean"))
-    if not lean_root.is_absolute():
-        lean_root = PROJECT_ROOT / lean_root
-    launcher_config = lean_root / "Launcher" / "config.json"
-    launcher_dll = lean_root / "Launcher" / "bin" / "Release" / "QuantConnect.Lean.Launcher.dll"
-    runtime_state = {
-        "lean_root": str(lean_root),
-        "launcher_config": str(launcher_config),
-        "launcher_config_exists": bool(launcher_config.exists()),
-        "launcher_dll": str(launcher_dll),
-        "launcher_dll_exists": bool(launcher_dll.exists()),
-        "dotnet_available": bool(shutil.which("dotnet")),
-        "execution_mode": "proxy_ledger_replay",
-    }
+    runtime_state = _assert_real_lean_runtime_available(
+        lean_cfg=lean_cfg,
+        stage_name="phase4_lean_sanity_real",
+    )
+    _assert_real_stage_no_proxy_backend(
+        stage_name="phase4_lean_sanity_real",
+        execution_mode=str(runtime_state.get("execution_mode", "")),
+    )
 
     model_results: list[dict[str, Any]] = []
     failed_models: list[dict[str, Any]] = []
@@ -7611,6 +8735,9 @@ def run_phase4_lean_sanity_real(config: dict[str, Any], *, dry_run: bool) -> Non
                 tracking_threshold_pct=threshold_pct,
                 track_dir=track_dir,
                 manifest=manifest,
+                lean_cfg=lean_cfg,
+                lean_runtime_state=runtime_state,
+                use_true_lean=True,
             )
 
             with result.report_path.open("r", encoding="utf-8") as fp:
@@ -8026,6 +9153,15 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
         run_mode="REAL",
     )
 
+    runtime_state = _assert_real_lean_runtime_available(
+        lean_cfg=lean_cfg,
+        stage_name="phase4_four_track_lean_final_real",
+    )
+    _assert_real_stage_no_proxy_backend(
+        stage_name="phase4_four_track_lean_final_real",
+        execution_mode=str(runtime_state.get("execution_mode", "")),
+    )
+
     _enforce_phase4_single_run_lock(
         reports_root=output_root,
         start_date=str(expected_start.date()),
@@ -8070,6 +9206,9 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
                 tracking_threshold_pct=float(tracking_threshold_pct),
                 track_dir=track_dir,
                 manifest=manifest,
+                lean_cfg=lean_cfg,
+                lean_runtime_state=runtime_state,
+                use_true_lean=True,
             )
             results.append(result)
             track_profiles[result.track_id] = dict(profile)
@@ -8096,21 +9235,6 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
         best_track_report_path=best_track.report_path,
         periods=periods,
     )
-
-    lean_root = Path(lean_cfg.get("root_dir", "Lean"))
-    if not lean_root.is_absolute():
-        lean_root = PROJECT_ROOT / lean_root
-    launcher_config = lean_root / "Launcher" / "config.json"
-    launcher_dll = lean_root / "Launcher" / "bin" / "Release" / "QuantConnect.Lean.Launcher.dll"
-    runtime_state = {
-        "lean_root": str(lean_root),
-        "launcher_config": str(launcher_config),
-        "launcher_config_exists": bool(launcher_config.exists()),
-        "launcher_dll": str(launcher_dll),
-        "launcher_dll_exists": bool(launcher_dll.exists()),
-        "dotnet_available": bool(shutil.which("dotnet")),
-        "execution_mode": "proxy_ledger_replay",
-    }
 
     tracks_payload = []
     for item in results:
@@ -9129,6 +10253,15 @@ def run_phase4_production_report_real(config: dict[str, Any], *, dry_run: bool) 
             "phase4_production_report_real requires four_track report manifest.run_mode=REAL; "
             f"got {source_run_mode or '<missing>'}.",
         )
+    lean_runtime_payload = track_payload.get("lean_runtime", {})
+    if not isinstance(lean_runtime_payload, dict):
+        lean_runtime_payload = {}
+    source_execution_mode = str(lean_runtime_payload.get("execution_mode", "")).strip().lower()
+    if source_execution_mode == "proxy_ledger_replay":
+        raise ValueError(
+            "phase4_production_report_real forbids source four_track report generated with "
+            "lean_runtime.execution_mode=proxy_ledger_replay.",
+        )
 
     lean_ledger_raw = track_payload.get("source_lean_ledger")
     if lean_ledger_raw is None:
@@ -9335,6 +10468,7 @@ def run_phase4_production_report_real(config: dict[str, Any], *, dry_run: bool) 
         "source_lean_result_json": None if lean_result_path is None else str(lean_result_path),
         "strategy_source": "lean_ledger",
         "benchmark_source": benchmark_source,
+        "source_lean_execution_mode": source_execution_mode or None,
         "summary_metrics": summary_metrics,
         "turnover_stats": turnover_stats,
         "period_comparison": period_comparison,

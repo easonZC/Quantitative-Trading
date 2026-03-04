@@ -6,6 +6,8 @@ import pandas as pd
 import pytest
 
 from src.train import (
+    _assert_real_lean_runtime_available,
+    _assert_real_stage_no_proxy_backend,
     _compute_lean_sanity_real_metrics,
     run_phase4_lean_sanity_real,
 )
@@ -64,3 +66,22 @@ def test_phase4_lean_sanity_real_requires_four_selected_models(tmp_path) -> None
 
     with pytest.raises(RuntimeError, match="requires exactly 4 selected models"):
         run_phase4_lean_sanity_real(config=config, dry_run=False)
+
+
+def test_assert_real_lean_runtime_available_requires_launcher_runtime(tmp_path) -> None:
+    lean_root = tmp_path / "Lean"
+    lean_root.mkdir(parents=True, exist_ok=True)
+
+    with pytest.raises(RuntimeError, match="requires runnable LEAN launcher runtime"):
+        _assert_real_lean_runtime_available(
+            lean_cfg={"root_dir": str(lean_root)},
+            stage_name="phase4_lean_sanity_real",
+        )
+
+
+def test_assert_real_stage_no_proxy_backend_blocks_real_proxy_path() -> None:
+    with pytest.raises(RuntimeError, match="forbids proxy_ledger_replay"):
+        _assert_real_stage_no_proxy_backend(
+            stage_name="phase4_lean_sanity_real",
+            execution_mode="proxy_ledger_replay",
+        )

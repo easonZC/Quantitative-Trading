@@ -49,6 +49,10 @@ class StockEnv(_EnvBase):
     """Core Scheme-A trading environment with EOD/INTRADAY execution modes."""
 
     metadata = {"render_modes": []}
+    _PREPARED_DATA_CACHE: dict[
+        tuple[str, int, str, str, str, str, str, str, str],
+        tuple[pd.DatetimeIndex, list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ] = {}
 
     def __init__(
         self,
@@ -71,6 +75,9 @@ class StockEnv(_EnvBase):
         band_weight: float = 0.01,
         band_notional: float = 50.0,
         min_trade_notional: float = 25.0,
+        enable_data_cache: bool = True,
+        random_reset_start: bool = False,
+        min_episode_steps: int | None = None,
         episode_start_date: str | pd.Timestamp | None = None,
         episode_end_date: str | pd.Timestamp | None = None,
     ) -> None:
@@ -106,9 +113,18 @@ class StockEnv(_EnvBase):
         self.band_weight = float(band_weight)
         self.band_notional = float(band_notional)
         self.min_trade_notional = float(min_trade_notional)
+        self.enable_data_cache = bool(enable_data_cache)
+        self.random_reset_start = bool(random_reset_start)
+        if min_episode_steps is None:
+            self.min_episode_steps = None
+        else:
+            value = int(min_episode_steps)
+            if value < 1:
+                raise ValueError("min_episode_steps must be >= 1 when provided")
+            self.min_episode_steps = value
 
         self._calendar, self._tickers, self._feature_cube, self._macro, self._prices, self._tradeable = (
-            self._prepare_data()
+            self._prepare_data_cached()
         )
 
         self._episode_start_index, self._episode_end_index = _resolve_episode_bounds(
@@ -193,6 +209,16 @@ class StockEnv(_EnvBase):
         start_index = self._episode_start_index
         if options and "start_index" in options:
             start_index = int(options["start_index"])
+        elif self.random_reset_start:
+            max_start_index = self._episode_end_index
+            if self.min_episode_steps is not None:
+                max_start_index = self._episode_end_index - self.min_episode_steps + 1
+            if max_start_index < self._episode_start_index:
+                max_start_index = self._episode_start_index
+            if max_start_index > self._episode_start_index:
+                start_index = int(self.np_random.integers(self._episode_start_index, max_start_index + 1))
+            else:
+                start_index = self._episode_start_index
         start_index = max(self._episode_start_index, min(start_index, self._episode_end_index))
 
         self._t = start_index
@@ -321,6 +347,34 @@ class StockEnv(_EnvBase):
         tradeable = tradeable_df.to_numpy(dtype=bool)
 
         return calendar, tickers, feature_cube, macro_values, prices, tradeable
+
+    def _build_data_cache_key(self) -> tuple[str, int, str, str, str, str, str, str, str]:
+        return (
+            self.execution_mode,
+            int(self.lookback),
+            str(self._ohlcv_dir.resolve()),
+            str(self._intraday_snapshot_path.resolve()),
+            str(self._intraday_exec_path.resolve()),
+            str(self._macro_path.resolve()),
+            str(self._constituents_path.resolve()),
+            str(self._universe_path.resolve()),
+            str(self._universe_col),
+        )
+
+    def _prepare_data_cached(
+        self,
+    ) -> tuple[pd.DatetimeIndex, list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if not self.enable_data_cache:
+            return self._prepare_data()
+
+        cache_key = self._build_data_cache_key()
+        cached = self._PREPARED_DATA_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        prepared = self._prepare_data()
+        self._PREPARED_DATA_CACHE[cache_key] = prepared
+        return prepared
 
     def _load_eod_panel(
         self,

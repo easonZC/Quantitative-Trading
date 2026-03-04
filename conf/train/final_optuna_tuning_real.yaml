@@ -1,0 +1,188 @@
+includes:
+  - conf/data/sp100_adj.yaml
+  - conf/env/eod_real.yaml
+  - conf/model/matrix_core.yaml
+  - conf/exec/moomoo_fee.yaml
+
+runner: final_optuna_tuning
+seed: 20260303
+
+final_optuna:
+  auto_iteration_root: runs/auto_iteration
+  promotion_rules_path: conf/exec/promotion_rules.yaml
+  cv_folds_path: conf/exec/cv_folds.yaml
+  top_k_diffusion: 2
+  top_k_non_diffusion: 2
+  best_models_dir: best_models
+
+env:
+  topk: 15
+
+model:
+  mamba:
+    encoder_impl: mamba_ssm
+
+search:
+  max_trials_per_model: 4
+  dry_run_max_trials_per_model: 1
+
+  logit_scales: [1.0, 5.0, 10.0, 15.0, 20.0]
+  cash_scales: [0.5, 1.0, 2.0]
+  topk: [15]
+
+  tcn:
+    kernel_size: [2, 3, 5]
+    num_layers: [4, 6, 8]
+    channels: [32, 64, 128]
+    dropout: [0.05, 0.15, 0.25]
+
+  mamba:
+    d_model: [64, 128, 256]
+    d_conv: [2, 4]
+    n_layers: [2, 4, 6, 8]
+    dropout: [0.05, 0.15, 0.25]
+
+  patchtst:
+    patch_len: [8, 16, 32]
+    stride_ratio: [0.25, 0.5, 1.0]
+    d_model: [64, 128, 256]
+    n_heads_by_d_model:
+      "64": [4, 8]
+      "128": [8, 16]
+      "256": [8, 16]
+    num_layers: [2, 3, 4]
+    dropout: [0.05, 0.15, 0.25]
+
+  mixer_attn:
+    n_heads: [4, 8, 16]
+    num_layers: [1, 2, 3]
+    dropout: [0.0, 0.1, 0.2]
+
+  mixer_deepsets:
+    hidden_dim: [64, 128, 256]
+    num_layers: [1, 2, 3]
+    pool: [mean, sum]
+    dropout: [0.0, 0.1, 0.2]
+
+  env:
+    lookback: [8, 12, 16]
+    band_weight: [0.0, 0.001, 0.0025, 0.005]
+    band_notional: [0.0, 5.0, 10.0]
+    min_trade_notional: [0.0, 5.0, 10.0, 20.0]
+    min_weight: [0.0, 0.005, 0.01]
+
+  rl:
+    sac:
+      learning_rate: [0.0001, 0.0003]
+      batch_size: [8, 16]
+      gamma: [0.97, 0.99]
+      tau: [0.005, 0.01]
+    ppo:
+      learning_rate: [0.0001, 0.0003]
+      n_steps: [64, 128, 256]
+      batch_size: [32, 64]
+      n_epochs: [3, 4]
+      gae_lambda: [0.9, 0.95, 0.98]
+      ent_coef: [0.0, 0.005, 0.01]
+      clip_range: [0.1, 0.2, 0.3]
+    diffusion_ql:
+      learning_rate: [0.0005, 0.001]
+      batch_size: [8, 16]
+      hidden_dim: [64, 128, 256]
+      diffusion_steps: [4, 6, 8]
+      reward_weight: [0.5, 1.0, 1.5]
+      weight_decay: [0.0, 0.0001]
+      gamma: [0.97, 0.99]
+      tau: [0.005, 0.01]
+      q_weight: [0.5, 1.0, 1.5]
+      bc_weight: [0.5, 1.0, 1.5]
+    dtql:
+      learning_rate: [0.0005, 0.001]
+      batch_size: [8, 16]
+      hidden_dim: [64, 128, 256]
+      diffusion_steps: [2, 4, 6]
+      reward_weight: [0.5, 1.0, 1.5]
+      weight_decay: [0.0, 0.0001]
+      gamma: [0.97, 0.99]
+      tau: [0.005, 0.01]
+      q_weight: [0.5, 1.0, 1.5]
+      bc_weight: [0.5, 1.0, 1.5]
+      trust_region_weight: [0.25, 0.5, 0.75]
+      trust_noise_std: [0.01, 0.05]
+
+rl:
+  n_envs: 16
+  vec_env: subproc
+  vec_env_start_method: fork
+  random_reset_start: true
+  min_episode_steps: 252
+  sac_share_features_extractor: true
+  net_arch: [128, 128]
+
+  sac:
+    dry_run_timesteps: 48
+    total_timesteps: 30000
+    learning_rate: 0.0003
+    buffer_size: 512
+    learning_starts: 4
+    batch_size: 8
+    tau: 0.005
+    gamma: 0.99
+    train_freq: 1
+    gradient_steps: 1
+
+  ppo:
+    dry_run_timesteps: 256
+    total_timesteps: 60000
+    learning_rate: 0.0003
+    n_steps: 128
+    batch_size: 64
+    n_epochs: 4
+    gamma: 0.99
+    gae_lambda: 0.95
+    ent_coef: 0.005
+    clip_range: 0.2
+
+  diffusion_ql:
+    dry_run_epochs: 8
+    epochs: 160
+    batch_size: 16
+    learning_rate: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 6
+    reward_weight: 1.0
+    gamma: 0.99
+    tau: 0.01
+    q_weight: 1.0
+    bc_weight: 1.0
+
+  dtql:
+    dry_run_epochs: 8
+    epochs: 160
+    batch_size: 16
+    learning_rate: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 4
+    reward_weight: 1.0
+    gamma: 0.99
+    tau: 0.01
+    q_weight: 1.0
+    bc_weight: 1.0
+    trust_region_weight: 0.5
+    trust_noise_std: 0.05
+
+  diffusion_bc_proxy:
+    dry_run_epochs: 8
+    epochs: 160
+    batch_size: 16
+    learning_rate: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 6
+    reward_weight: 1.0
+
+run:
+  run_mode: REAL
+  output_dir: runs/final_optuna

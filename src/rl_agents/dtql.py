@@ -7,7 +7,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .diffusion_ql import DiffusionQLAgent
+from .diffusion_ql import DiffusionQLAgent, _resolve_runtime_device
 
 
 class DTQLAgent(DiffusionQLAgent):
@@ -53,7 +53,8 @@ class DTQLAgent(DiffusionQLAgent):
         path: str | Path,
         **kwargs: Any,
     ) -> "DTQLAgent":
-        payload = torch.load(Path(path), map_location="cpu")
+        requested_device = kwargs.get("device")
+        payload = torch.load(Path(path), map_location=_resolve_runtime_device(requested_device))
         if not isinstance(payload, dict):
             raise RuntimeError(f"Invalid checkpoint payload at {path}: expected dict.")
         state = payload.get("model_state_dict", payload)
@@ -84,7 +85,7 @@ class DTQLAgent(DiffusionQLAgent):
             bc_weight=float(config.get("bc_weight", 1.0)),
             trust_region_weight=float(config.get("trust_region_weight", 0.5)),
             trust_noise_std=float(config.get("trust_noise_std", 0.05)),
-            device=kwargs.get("device", "cpu"),
+            device=requested_device,
         )
         agent.load_state_dict(state)
         return agent

@@ -32,7 +32,7 @@ class SB3SACPolicy(Policy):
         model = SAC.load(
             str(checkpoint_path),
             env=metadata.get("env"),
-            device=str(metadata.get("device", "cpu")),
+            device=str(metadata.get("device", "auto")),
             custom_objects=metadata.get("custom_objects"),
             print_system_info=bool(metadata.get("print_system_info", False)),
         )

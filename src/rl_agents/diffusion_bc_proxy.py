@@ -14,6 +14,22 @@ from src.data import read_offline_dataset
 from .base import OfflineRLAgent, OfflineRLDataset, Observation, ObservationBatch
 
 
+def _resolve_runtime_device(device: str | torch.device | None) -> torch.device:
+    if isinstance(device, torch.device):
+        return device
+
+    token = "auto" if device is None else str(device).strip().lower()
+    if token in {"", "auto", "default"}:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if token == "gpu":
+        token = "cuda"
+    if token == "cuda" or token.startswith("cuda:"):
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA was requested but torch.cuda.is_available() is False.")
+        return torch.device(token)
+    return torch.device(str(device))
+
+
 class _DiffusionBCProxyNetwork(nn.Module):
     def __init__(
         self,
@@ -94,12 +110,12 @@ class DiffusionBCProxyAgent(OfflineRLAgent):
         reward_weight: float,
         learning_rate: float,
         weight_decay: float,
-        device: str | torch.device = "cpu",
+        device: str | torch.device | None = None,
     ) -> None:
         if not hasattr(temporal, "output_dim"):
             raise ValueError("Temporal encoder must expose output_dim for diffusion proxy agent.")
 
-        self.device = torch.device(device)
+        self.device = _resolve_runtime_device(device)
         self.action_dim = int(action_dim)
         self.diffusion_steps = int(diffusion_steps)
         self.reward_weight = float(reward_weight)
@@ -249,7 +265,8 @@ class DiffusionBCProxyAgent(OfflineRLAgent):
         path: str | Path,
         **kwargs: Any,
     ) -> "DiffusionBCProxyAgent":
-        payload = torch.load(Path(path), map_location="cpu")
+        requested_device = kwargs.get("device")
+        payload = torch.load(Path(path), map_location=_resolve_runtime_device(requested_device))
         if not isinstance(payload, dict):
             raise RuntimeError(f"Invalid checkpoint payload at {path}: expected dict.")
         state = payload.get("model_state_dict", payload)
@@ -274,7 +291,7 @@ class DiffusionBCProxyAgent(OfflineRLAgent):
             reward_weight=float(config.get("reward_weight", 1.0)),
             learning_rate=float(config.get("learning_rate", 1e-3)),
             weight_decay=float(config.get("weight_decay", 0.0)),
-            device=kwargs.get("device", "cpu"),
+            device=requested_device,
         )
         agent.load_state_dict(state)
         return agent

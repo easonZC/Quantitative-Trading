@@ -228,7 +228,8 @@ IDQL (official)
 - `logit_scale ∈ [1.0, 20.0]`（log-uniform；控制“排名锐度/温度”，对换手和稀疏度极敏感）
 - `entmax_mode ∈ {entmax15, sparsemax, entmax_bisect}`
 - 若 `entmax_bisect`：`alpha ∈ [1.2, 2.0]`（alpha 越大越稀疏）
-- `K_train ∈ {20, 30, 50}`（训练软稀疏对应的 hard TopK；`K_live` 建议固定）
+- `K_train`（REAL Phase2/3）固定为 `15`；`K_live` 仅在 Phase4 LEAN 校准 `K ∈ {8,10,12,15,18}`。
+  - 历史 `K_train ∈ {20,30,50}` 仅允许用于 SMOKE/历史对照，不可用于 REAL 选拔与出榜。
 - `rebalance_band ∈ {0.0, 0.001, 0.0025, 0.005}`
 - `min_trade_notional ∈ {0, 5, 10, 20}`（小资金账户敏感）
 

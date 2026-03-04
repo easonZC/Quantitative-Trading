@@ -1,0 +1,44 @@
+includes:
+  - conf/data/sp100_adj.yaml
+  - conf/env/eod_real.yaml
+  - conf/model/matrix_core.yaml
+  - conf/exec/moomoo_fee.yaml
+
+runner: matrix_18_sac
+seed: 20260303
+
+env:
+  topk: 15
+
+model:
+  mamba:
+    encoder_impl: mamba_ssm
+
+rl:
+  n_envs: 16
+  vec_env: subproc
+  vec_env_start_method: fork
+  random_reset_start: true
+  min_episode_steps: 252
+  sac_share_features_extractor: true
+  dry_run_timesteps: 48
+  total_timesteps: 20000
+  learning_rate: 0.0003
+  buffer_size: 512
+  learning_starts: 4
+  batch_size: 8
+  tau: 0.005
+  gamma: 0.99
+  train_freq: 1
+  gradient_steps: 1
+  net_arch: [128, 128]
+
+matrix:
+  cv_folds_path: conf/exec/cv_folds.yaml
+  seeds: [20260303, 20260304, 20260305]
+  logit_scales: [1.0, 5.0, 15.0]
+  cash_scales: [1.0]
+
+run:
+  run_mode: REAL
+  output_dir: runs/matrix

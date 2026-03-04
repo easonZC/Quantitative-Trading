@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import pytest
+
 from src.train import (
+    _assert_real_k_train_locked_to_15,
     _build_metrics_payload_from_folds,
+    _resolve_torch_device,
     _resolve_validation_folds,
     build_matrix_trial_grid,
     build_matrix_variants,
@@ -32,15 +36,19 @@ def test_resolve_validation_folds_loads_real_expanding_window(tmp_path) -> None:
         """
 folds:
   - fold_id: fold_1
+    train_end: "2019-12-31"
     val_start: "2020-01-02"
     val_end: "2020-12-31"
   - fold_id: fold_2
+    train_end: "2020-12-31"
     val_start: "2021-01-04"
     val_end: "2021-12-31"
   - fold_id: fold_3
+    train_end: "2021-12-31"
     val_start: "2022-01-03"
     val_end: "2022-12-30"
   - fold_id: fold_4
+    train_end: "2022-12-30"
     val_start: "2023-01-03"
     val_end: "2023-12-29"
 """.strip(),
@@ -57,7 +65,37 @@ folds:
     assert resolved_path == str(folds_path)
     assert len(folds) == 4
     assert folds[0]["fold_id"] == "fold_1"
+    assert folds[0]["train_end"] == "2019-12-31"
     assert folds[-1]["val_end"] == "2023-12-29"
+
+
+def test_resolve_validation_folds_requires_train_end_in_real_mode(tmp_path) -> None:
+    folds_path = tmp_path / "cv_folds_missing_train_end.yaml"
+    folds_path.write_text(
+        """
+folds:
+  - fold_id: fold_1
+    val_start: "2020-01-02"
+    val_end: "2020-12-31"
+  - fold_id: fold_2
+    val_start: "2021-01-04"
+    val_end: "2021-12-31"
+  - fold_id: fold_3
+    val_start: "2022-01-03"
+    val_end: "2022-12-30"
+  - fold_id: fold_4
+    val_start: "2023-01-03"
+    val_end: "2023-12-29"
+""".strip(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="train_end"):
+        _resolve_validation_folds(
+            {"cv_folds_path": str(folds_path)},
+            runtime_mode="REAL",
+            stage_name="test_stage",
+        )
 
 
 def test_build_metrics_payload_from_folds_aggregates_means() -> None:
@@ -71,3 +109,65 @@ def test_build_metrics_payload_from_folds_aggregates_means() -> None:
     assert metrics_agg["val_sharpe_mean"] == 2.0
     assert metrics_agg["total_return_mean"] == 0.2
     assert val_score == 2.0
+
+
+def test_assert_real_k_train_locked_to_15_requires_search_topk_when_requested() -> None:
+    with pytest.raises(ValueError, match="requires explicit search.topk"):
+        _assert_real_k_train_locked_to_15(
+            stage_name="Phase3 structural_auto_iteration",
+            runtime_mode="REAL",
+            env_cfg={"topk": 15},
+            search_cfg={},
+            require_search_topk=True,
+        )
+
+
+def test_assert_real_k_train_locked_to_15_rejects_non_15_search_grid() -> None:
+    with pytest.raises(ValueError, match="search.topk fixed to \\[15\\]"):
+        _assert_real_k_train_locked_to_15(
+            stage_name="Phase3 structural_auto_iteration",
+            runtime_mode="REAL",
+            env_cfg={"topk": 15},
+            search_cfg={"topk": [8, 10, 15]},
+            require_search_topk=True,
+        )
+
+
+def test_resolve_torch_device_auto_falls_back_to_cpu_without_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+    assert (
+        _resolve_torch_device(
+            runtime_mode="REAL",
+            rl_cfg={},
+            stage_name="unit_test",
+        )
+        == "cpu"
+    )
+
+
+def test_resolve_torch_device_auto_prefers_cuda_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    assert (
+        _resolve_torch_device(
+            runtime_mode="REAL",
+            rl_cfg={},
+            stage_name="unit_test",
+        )
+        == "cuda"
+    )
+
+
+def test_resolve_torch_device_rejects_explicit_cuda_without_runtime_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="CUDA is unavailable"):
+        _resolve_torch_device(
+            runtime_mode="REAL",
+            rl_cfg={"device": "cuda"},
+            stage_name="unit_test",
+        )

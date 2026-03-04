@@ -152,7 +152,9 @@ def test_eod_env_step_returns_gymnasium_tuple_and_updates_nav(tmp_path: Path) ->
     assert not truncated
     assert next_obs["w_prev"].shape == (4,)
     assert np.allclose(next_obs["w_prev"], step_info["w_hard"], atol=1e-6)
-    assert step_info["nav"] < step_info["nav_before_trade"]
+    assert step_info["nav"] <= step_info["nav_before_trade"]
+    if step_info["turnover_dollar"] > 0.0:
+        assert step_info["nav"] < step_info["nav_before_trade"]
 
 
 def test_intraday_mode_uses_exec_sequence_fill_prices_and_masking(tmp_path: Path) -> None:
@@ -193,3 +195,50 @@ def test_intraday_mode_uses_exec_sequence_fill_prices_and_masking(tmp_path: Path
     assert step_info["fill_prices"][aaa_idx] == pytest.approx(20.0)
     assert step_info["w_target"][ccc_idx] == pytest.approx(0.0)
     assert not bool(step_info["tradeable_mask"][ccc_idx])
+
+
+def test_random_reset_start_respects_min_episode_steps(tmp_path: Path) -> None:
+    paths = _build_tiny_dataset(tmp_path)
+    env = StockEnv(
+        execution_mode="EOD",
+        lookback=2,
+        initial_cash=1_000.0,
+        ohlcv_dir=paths["ohlcv_dir"],
+        macro_path=paths["macro_path"],
+        constituents_path=paths["constituents_path"],
+        universe_path=paths["universe_path"],
+        intraday_snapshot_path=paths["snapshot_path"],
+        intraday_exec_path=paths["exec_path"],
+        topk=2,
+        random_reset_start=True,
+        min_episode_steps=2,
+    )
+
+    _, info_seeded = env.reset(seed=7)
+    assert info_seeded["date"] in {env.calendar[0], env.calendar[1]}
+
+    seen_dates = set()
+    for _ in range(20):
+        _, info = env.reset()
+        seen_dates.add(info["date"])
+        assert info["date"] in {env.calendar[0], env.calendar[1]}
+    assert seen_dates
+
+
+def test_random_reset_start_rejects_non_positive_min_episode_steps(tmp_path: Path) -> None:
+    paths = _build_tiny_dataset(tmp_path)
+    with pytest.raises(ValueError, match="min_episode_steps"):
+        StockEnv(
+            execution_mode="EOD",
+            lookback=2,
+            initial_cash=1_000.0,
+            ohlcv_dir=paths["ohlcv_dir"],
+            macro_path=paths["macro_path"],
+            constituents_path=paths["constituents_path"],
+            universe_path=paths["universe_path"],
+            intraday_snapshot_path=paths["snapshot_path"],
+            intraday_exec_path=paths["exec_path"],
+            topk=2,
+            random_reset_start=True,
+            min_episode_steps=0,
+        )

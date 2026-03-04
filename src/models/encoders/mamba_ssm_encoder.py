@@ -1,27 +1,94 @@
 from __future__ import annotations
 
 from importlib import metadata
+import warnings
 
+import torch
 from torch import Tensor, nn
 
 from .base_temporal_encoder import BaseTemporalEncoder
+
+_CPU_COMPAT_PATCHED = False
+
+
+def _runtime_has_cuda() -> bool:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="CUDA initialization")
+        return bool(torch.cuda.is_available())
+
+
+def _patch_mamba_for_cpu_runtime() -> bool:
+    global _CPU_COMPAT_PATCHED
+    if _CPU_COMPAT_PATCHED:
+        return False
+    if _runtime_has_cuda():
+        _CPU_COMPAT_PATCHED = True
+        return True
+
+    import mamba_ssm.modules.mamba_simple as mamba_simple  # type: ignore
+    import mamba_ssm.ops.selective_scan_interface as selective_scan_interface  # type: ignore
+
+    mamba_simple.causal_conv1d_fn = None
+    mamba_simple.causal_conv1d_update = None
+
+    def _cpu_safe_selective_scan_fn(
+        u: Tensor,
+        delta: Tensor,
+        A: Tensor,
+        B: Tensor,
+        C: Tensor,
+        D: Tensor | None = None,
+        z: Tensor | None = None,
+        delta_bias: Tensor | None = None,
+        delta_softplus: bool = False,
+        return_last_state: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        if isinstance(u, Tensor) and u.is_cuda:
+            return selective_scan_interface.SelectiveScanFn.apply(
+                u,
+                delta,
+                A,
+                B,
+                C,
+                D,
+                z,
+                delta_bias,
+                delta_softplus,
+                return_last_state,
+            )
+        return selective_scan_interface.selective_scan_ref(
+            u,
+            delta,
+            A,
+            B,
+            C,
+            D=D,
+            z=z,
+            delta_bias=delta_bias,
+            delta_softplus=delta_softplus,
+            return_last_state=return_last_state,
+        )
+
+    selective_scan_interface.selective_scan_fn = _cpu_safe_selective_scan_fn
+    mamba_simple.selective_scan_fn = _cpu_safe_selective_scan_fn
+
+    _CPU_COMPAT_PATCHED = True
+    return False
 
 
 def _resolve_mamba_block_class() -> type[nn.Module]:
     try:
         from mamba_ssm import Mamba  # type: ignore
-
-        return Mamba
     except Exception:
         try:
             from mamba_ssm.modules.mamba_simple import Mamba  # type: ignore
-
-            return Mamba
         except Exception as exc:  # pragma: no cover - exercised via import error path
             raise ImportError(
                 "mamba-ssm is required for encoder_impl='mamba_ssm'. "
                 "Install it with `pip install mamba-ssm`.",
             ) from exc
+    _patch_mamba_for_cpu_runtime()
+    return Mamba
 
 
 def get_mamba_ssm_version() -> str:
@@ -41,6 +108,7 @@ class _ResidualMambaBlock(nn.Module):
         d_conv: int,
         expand: int,
         dropout: float,
+        use_fast_path: bool,
     ) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(d_model)
@@ -49,6 +117,7 @@ class _ResidualMambaBlock(nn.Module):
             d_state=d_state,
             d_conv=d_conv,
             expand=expand,
+            use_fast_path=use_fast_path,
         )
         self.dropout = nn.Dropout(dropout)
 
@@ -88,6 +157,7 @@ class MambaSSMTemporalEncoder(BaseTemporalEncoder):
             raise ValueError("dropout must be in [0, 1)")
 
         mamba_block_cls = _resolve_mamba_block_class()
+        use_fast_path = _runtime_has_cuda()
         self._mamba_ssm_version = get_mamba_ssm_version()
         self._output_dim = int(d_model)
 
@@ -101,6 +171,7 @@ class MambaSSMTemporalEncoder(BaseTemporalEncoder):
                     d_conv=int(d_conv),
                     expand=int(expand),
                     dropout=float(dropout),
+                    use_fast_path=use_fast_path,
                 )
                 for _ in range(int(n_layers))
             ],

@@ -117,9 +117,61 @@ def test_phase4_production_report_real_emits_required_metrics_from_lean_inputs(t
     assert payload["run_mode"] == "REAL"
     assert payload["source_lean_ledger"] == str(lean_ledger_path)
     assert payload["source_lean_result_json"] == str(lean_result_path)
+    assert payload["source_lean_execution_mode"] is None
     assert summary["total_return"] == pytest.approx(0.21, rel=1e-6)
     assert summary["total_fees_dollar"] == pytest.approx(4.5, rel=1e-6)
     assert summary["turnover"] > 0.0
     assert summary["cagr"] > 0.0
     assert summary["sharpe"] > 0.0
     assert summary["max_drawdown"] >= 0.0
+
+
+def test_phase4_production_report_real_rejects_proxy_generated_four_track_report(tmp_path: Path) -> None:
+    lean_ledger_path = tmp_path / "lean_ledger.csv"
+    pd.DataFrame(
+        {
+            "date": ["2024-01-02", "2024-01-03"],
+            "nav": [100.0, 101.0],
+            "log_return": [0.0, 0.00995033],
+            "turnover": [10.0, 12.0],
+            "costs_total": [1.0, 1.1],
+            "weights_cash": [0.1, 0.1],
+            "weights_assets": ["[0.9]", "[0.9]"],
+        },
+    ).to_csv(lean_ledger_path, index=False)
+
+    four_track_report_path = tmp_path / "track_report.json"
+    four_track_report_path.write_text(
+        json.dumps(
+            {
+                "manifest": {
+                    "run_mode": "REAL",
+                    "data_version": "sp100_adj_v1",
+                    "trading_days_per_year": 252.0,
+                },
+                "lean_runtime": {
+                    "execution_mode": "proxy_ledger_replay",
+                },
+                "source_lean_ledger": str(lean_ledger_path),
+            },
+        ),
+        encoding="utf-8",
+    )
+
+    config = {
+        "seed": 1,
+        "env": {"use_tiny_data": False},
+        "run": {
+            "run_mode": "REAL",
+            "output_dir": str(tmp_path / "reports"),
+        },
+        "input": {
+            "four_track_report": str(four_track_report_path),
+        },
+        "report": {
+            "periods": [2, "ALL"],
+        },
+    }
+
+    with pytest.raises(ValueError, match="forbids source four_track report generated with"):
+        run_phase4_production_report_real(config=config, dry_run=False)
