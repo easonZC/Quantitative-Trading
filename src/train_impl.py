@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import copy
 import hashlib
 import itertools
 import json
+import math
+import multiprocessing as mp
 import os
 import random
 import shutil
@@ -135,6 +138,17 @@ class MatrixTrialResult:
     metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
     metrics_agg: dict[str, Any] = field(default_factory=dict)
     val_score: float = 0.0
+
+
+@dataclass(frozen=True)
+class MatrixTrialTask:
+    trial_index: int
+    trial_total: int
+    variant: MatrixVariant
+    seed: int
+    logit_scale: float
+    cash_scale: float
+    stage: str | None = None
 
 
 @dataclass
@@ -1000,6 +1014,190 @@ def build_matrix_trial_grid(
         for logit_scale in logit_scales
         for cash_scale in cash_scales
     ]
+
+
+def _detect_effective_cpu_cores() -> float | None:
+    cpu_max_path = Path("/sys/fs/cgroup/cpu.max")
+    if cpu_max_path.exists():
+        try:
+            raw = cpu_max_path.read_text(encoding="utf-8").strip()
+            quota_str, period_str = raw.split(maxsplit=1)
+            if quota_str != "max":
+                quota = int(quota_str)
+                period = int(period_str)
+                if quota > 0 and period > 0:
+                    return float(quota) / float(period)
+        except Exception:
+            pass
+
+    quota_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    period_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    if quota_path.exists() and period_path.exists():
+        try:
+            quota = int(quota_path.read_text(encoding="utf-8").strip())
+            period = int(period_path.read_text(encoding="utf-8").strip())
+            if quota > 0 and period > 0:
+                return float(quota) / float(period)
+        except Exception:
+            pass
+    return None
+
+
+def _resolve_parallel_trial_workers(
+    *,
+    matrix_cfg: dict[str, Any],
+    runtime_mode: str,
+) -> int:
+    raw = matrix_cfg.get("parallel_trials", 1)
+    if raw is None:
+        return 1
+
+    token = str(raw).strip().lower()
+    if token in {"auto", "max"}:
+        effective_cores = _detect_effective_cpu_cores()
+        if effective_cores is None:
+            effective_cores = float(os.cpu_count() or 1)
+        workers = max(1, int(math.floor(effective_cores)) - 1)
+    else:
+        try:
+            workers = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"matrix.parallel_trials expects integer/auto, got {raw!r}") from exc
+        if workers < 1:
+            raise ValueError(f"matrix.parallel_trials must be >= 1, got {workers}")
+
+    if runtime_mode != "REAL":
+        workers = min(workers, 2)
+
+    return max(1, workers)
+
+
+def _log_matrix_trial_done(
+    *,
+    task: MatrixTrialTask,
+    result: MatrixTrialResult,
+    elapsed_sec: float,
+) -> None:
+    line = (
+        "MATRIX_TRIAL "
+        f"idx={task.trial_index}/{task.trial_total} "
+        f"variant={result.variant.signature} "
+        f"seed={result.seed} "
+        f"logit_scale={result.logit_scale:.2f} "
+        f"cash_scale={result.cash_scale:.2f} "
+        f"val_sharpe={result.val_sharpe:.6f} "
+        f"total_return={result.total_return:.6f} "
+        f"elapsed_sec={elapsed_sec:.2f}"
+    )
+    if task.stage:
+        line += f" stage={task.stage}"
+    print(line, flush=True)
+
+
+def _run_matrix_trial_tasks(
+    *,
+    tasks: list[MatrixTrialTask],
+    parallel_workers: int,
+    validation_folds: list[dict[str, str]],
+    env_cfg: dict[str, Any],
+    model_cfg: dict[str, Any],
+    rl_cfg: dict[str, Any],
+    tiny_paths: dict[str, Path],
+    run_dir: Path,
+    dry_run: bool,
+) -> list[MatrixTrialResult]:
+    if not tasks:
+        return []
+
+    ordered_tasks = sorted(tasks, key=lambda item: int(item.trial_index))
+    results_by_index: dict[int, MatrixTrialResult] = {}
+
+    if parallel_workers <= 1 or len(ordered_tasks) <= 1:
+        for task in ordered_tasks:
+            trial_started_at = time.perf_counter()
+            result = _run_single_matrix_trial(
+                variant=task.variant,
+                seed=task.seed,
+                logit_scale=task.logit_scale,
+                cash_scale=task.cash_scale,
+                validation_folds=validation_folds,
+                env_cfg=env_cfg,
+                model_cfg=model_cfg,
+                rl_cfg=rl_cfg,
+                tiny_paths=tiny_paths,
+                run_dir=run_dir,
+                dry_run=dry_run,
+                trial_index=task.trial_index,
+                trial_total=task.trial_total,
+            )
+            elapsed_sec = time.perf_counter() - trial_started_at
+            results_by_index[int(task.trial_index)] = result
+            _log_matrix_trial_done(
+                task=task,
+                result=result,
+                elapsed_sec=elapsed_sec,
+            )
+        return [results_by_index[item.trial_index] for item in ordered_tasks]
+
+    max_workers = max(1, min(int(parallel_workers), len(ordered_tasks)))
+    ctx = mp.get_context("spawn")
+    print(
+        "MATRIX_PARALLEL_STAGE "
+        f"workers={max_workers} "
+        f"tasks={len(ordered_tasks)} "
+        "start_method=spawn",
+        flush=True,
+    )
+
+    future_meta: dict[concurrent.futures.Future[MatrixTrialResult], tuple[MatrixTrialTask, float]] = {}
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=max_workers,
+        mp_context=ctx,
+    ) as executor:
+        for task in ordered_tasks:
+            started_at = time.perf_counter()
+            future = executor.submit(
+                _run_single_matrix_trial,
+                variant=task.variant,
+                seed=task.seed,
+                logit_scale=task.logit_scale,
+                cash_scale=task.cash_scale,
+                validation_folds=validation_folds,
+                env_cfg=env_cfg,
+                model_cfg=model_cfg,
+                rl_cfg=rl_cfg,
+                tiny_paths=tiny_paths,
+                run_dir=run_dir,
+                dry_run=dry_run,
+                trial_index=task.trial_index,
+                trial_total=task.trial_total,
+            )
+            future_meta[future] = (task, started_at)
+
+        for future in concurrent.futures.as_completed(future_meta):
+            task, started_at = future_meta[future]
+            try:
+                result = future.result()
+            except Exception as exc:
+                for pending in future_meta:
+                    pending.cancel()
+                raise RuntimeError(
+                    "Matrix trial failed "
+                    f"idx={task.trial_index}/{task.trial_total} "
+                    f"variant={task.variant.signature} "
+                    f"seed={task.seed} "
+                    f"logit_scale={task.logit_scale:.2f} "
+                    f"cash_scale={task.cash_scale:.2f}",
+                ) from exc
+            elapsed_sec = time.perf_counter() - started_at
+            results_by_index[int(task.trial_index)] = result
+            _log_matrix_trial_done(
+                task=task,
+                result=result,
+                elapsed_sec=elapsed_sec,
+            )
+
+    return [results_by_index[item.trial_index] for item in ordered_tasks]
 
 
 def _summarize_logit_pilot_results(
@@ -3235,6 +3433,10 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
     pilot_variant = None
     pilot_grid: list[tuple[MatrixVariant, int, float, float]] = []
     planned_trials = len(trial_grid)
+    parallel_trial_workers = _resolve_parallel_trial_workers(
+        matrix_cfg=matrix_cfg,
+        runtime_mode=runtime_mode,
+    )
     if reduction_enabled:
         variants_by_signature = {item.signature: item for item in variants}
         pilot_variant = variants_by_signature.get(pilot_variant_signature)
@@ -3259,6 +3461,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
         f"logit_scales={logit_scales} "
         f"cash_scales={cash_scales} "
         f"folds={len(validation_folds)} "
+        f"parallel_trials={parallel_trial_workers} "
         f"reduction_enabled={reduction_enabled}",
         flush=True,
     )
@@ -3302,40 +3505,32 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
                 f"pilot_cash_scale={pilot_cash_scale:.2f}",
                 flush=True,
             )
+            pilot_tasks: list[MatrixTrialTask] = []
             for variant, trial_seed, logit_scale, cash_scale in pilot_grid:
                 trial_counter += 1
-                trial_started_at = time.perf_counter()
-                result = _run_single_matrix_trial(
-                    variant=variant,
-                    seed=trial_seed,
-                    logit_scale=logit_scale,
-                    cash_scale=cash_scale,
-                    validation_folds=validation_folds,
-                    env_cfg=env_cfg,
-                    model_cfg=model_cfg,
-                    rl_cfg=rl_cfg,
-                    tiny_paths=tiny_paths,
-                    run_dir=run_dir,
-                    dry_run=dry_run,
-                    trial_index=trial_counter,
-                    trial_total=planned_trials,
+                pilot_tasks.append(
+                    MatrixTrialTask(
+                        trial_index=trial_counter,
+                        trial_total=planned_trials,
+                        variant=variant,
+                        seed=int(trial_seed),
+                        logit_scale=float(logit_scale),
+                        cash_scale=float(cash_scale),
+                        stage="pilot",
+                    ),
                 )
-                results.append(result)
-                pilot_results.append(result)
-                trial_elapsed_sec = time.perf_counter() - trial_started_at
-                print(
-                    "MATRIX_TRIAL "
-                    f"idx={trial_counter}/{planned_trials} "
-                    f"variant={result.variant.signature} "
-                    f"seed={result.seed} "
-                    f"logit_scale={result.logit_scale:.2f} "
-                    f"cash_scale={result.cash_scale:.2f} "
-                    f"val_sharpe={result.val_sharpe:.6f} "
-                    f"total_return={result.total_return:.6f} "
-                    f"elapsed_sec={trial_elapsed_sec:.2f} "
-                    "stage=pilot",
-                    flush=True,
-                )
+            pilot_results = _run_matrix_trial_tasks(
+                tasks=pilot_tasks,
+                parallel_workers=parallel_trial_workers,
+                validation_folds=validation_folds,
+                env_cfg=env_cfg,
+                model_cfg=model_cfg,
+                rl_cfg=rl_cfg,
+                tiny_paths=tiny_paths,
+                run_dir=run_dir,
+                dry_run=dry_run,
+            )
+            results.extend(pilot_results)
 
             pilot_logit_summary = _summarize_logit_pilot_results(pilot_results)
             selected_logit_scale = _select_best_logit_scale_from_summary(pilot_logit_summary)
@@ -3378,6 +3573,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
                 for item in results
             }
             reused_trials = 0
+            matrix_tasks: list[MatrixTrialTask] = []
             for variant in variants:
                 trial_counter += 1
                 lookup_key = (
@@ -3401,45 +3597,29 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
                     )
                     continue
 
-                trial_started_at = time.perf_counter()
-                result = _run_single_matrix_trial(
-                    variant=variant,
-                    seed=final_seed,
-                    logit_scale=selected_logit_scale,
-                    cash_scale=final_cash_scale,
-                    validation_folds=validation_folds,
-                    env_cfg=env_cfg,
-                    model_cfg=model_cfg,
-                    rl_cfg=rl_cfg,
-                    tiny_paths=tiny_paths,
-                    run_dir=run_dir,
-                    dry_run=dry_run,
-                    trial_index=trial_counter,
-                    trial_total=planned_trials,
+                matrix_tasks.append(
+                    MatrixTrialTask(
+                        trial_index=trial_counter,
+                        trial_total=planned_trials,
+                        variant=variant,
+                        seed=int(final_seed),
+                        logit_scale=float(selected_logit_scale),
+                        cash_scale=float(final_cash_scale),
+                        stage="matrix",
+                    ),
                 )
-                results.append(result)
-                existing_by_key[
-                    (
-                        result.variant.signature,
-                        int(result.seed),
-                        float(result.logit_scale),
-                        float(result.cash_scale),
-                    )
-                ] = result
-                trial_elapsed_sec = time.perf_counter() - trial_started_at
-                print(
-                    "MATRIX_TRIAL "
-                    f"idx={trial_counter}/{planned_trials} "
-                    f"variant={result.variant.signature} "
-                    f"seed={result.seed} "
-                    f"logit_scale={result.logit_scale:.2f} "
-                    f"cash_scale={result.cash_scale:.2f} "
-                    f"val_sharpe={result.val_sharpe:.6f} "
-                    f"total_return={result.total_return:.6f} "
-                    f"elapsed_sec={trial_elapsed_sec:.2f} "
-                    "stage=matrix",
-                    flush=True,
-                )
+            matrix_results = _run_matrix_trial_tasks(
+                tasks=matrix_tasks,
+                parallel_workers=parallel_trial_workers,
+                validation_folds=validation_folds,
+                env_cfg=env_cfg,
+                model_cfg=model_cfg,
+                rl_cfg=rl_cfg,
+                tiny_paths=tiny_paths,
+                run_dir=run_dir,
+                dry_run=dry_run,
+            )
+            results.extend(matrix_results)
 
             reduction_details = {
                 "enabled": True,
@@ -3454,37 +3634,31 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
                 "reused_trial_count": int(reused_trials),
             }
         else:
+            full_grid_tasks: list[MatrixTrialTask] = []
             for index, (variant, trial_seed, logit_scale, cash_scale) in enumerate(trial_grid, start=1):
-                trial_started_at = time.perf_counter()
-                result = _run_single_matrix_trial(
-                    variant=variant,
-                    seed=trial_seed,
-                    logit_scale=logit_scale,
-                    cash_scale=cash_scale,
-                    validation_folds=validation_folds,
-                    env_cfg=env_cfg,
-                    model_cfg=model_cfg,
-                    rl_cfg=rl_cfg,
-                    tiny_paths=tiny_paths,
-                    run_dir=run_dir,
-                    dry_run=dry_run,
-                    trial_index=index,
-                    trial_total=len(trial_grid),
+                full_grid_tasks.append(
+                    MatrixTrialTask(
+                        trial_index=index,
+                        trial_total=len(trial_grid),
+                        variant=variant,
+                        seed=int(trial_seed),
+                        logit_scale=float(logit_scale),
+                        cash_scale=float(cash_scale),
+                        stage=None,
+                    ),
                 )
-                results.append(result)
-                trial_elapsed_sec = time.perf_counter() - trial_started_at
-                print(
-                    "MATRIX_TRIAL "
-                    f"idx={index}/{len(trial_grid)} "
-                    f"variant={result.variant.signature} "
-                    f"seed={result.seed} "
-                    f"logit_scale={result.logit_scale:.2f} "
-                    f"cash_scale={result.cash_scale:.2f} "
-                    f"val_sharpe={result.val_sharpe:.6f} "
-                    f"total_return={result.total_return:.6f} "
-                    f"elapsed_sec={trial_elapsed_sec:.2f}",
-                    flush=True,
-                )
+            full_grid_results = _run_matrix_trial_tasks(
+                tasks=full_grid_tasks,
+                parallel_workers=parallel_trial_workers,
+                validation_folds=validation_folds,
+                env_cfg=env_cfg,
+                model_cfg=model_cfg,
+                rl_cfg=rl_cfg,
+                tiny_paths=tiny_paths,
+                run_dir=run_dir,
+                dry_run=dry_run,
+            )
+            results.extend(full_grid_results)
     finally:
         if dataset_holder is not None:
             dataset_holder.cleanup()
@@ -3529,6 +3703,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
             "cash_scales": cash_scales,
             "planned_trials": planned_trials,
             "executed_trials": len(results),
+            "parallel_trials": int(parallel_trial_workers),
         },
         "phase2_structure": {
             "mode": "two_stage_reduction" if reduction_enabled else "full_grid",

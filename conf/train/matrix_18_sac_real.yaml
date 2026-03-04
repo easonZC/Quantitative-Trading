@@ -17,9 +17,9 @@ model:
     encoder_impl: mamba_ssm
 
 rl:
-  n_envs: 10
-  vec_env: subproc
-  vec_env_start_method: fork
+  n_envs: 1
+  vec_env: dummy
+  vec_env_start_method: null
   rich_info: false
   random_reset_start: true
   min_episode_steps: 252
@@ -29,14 +29,15 @@ rl:
   learning_rate: 0.0003
   buffer_size: 8192
   learning_starts: 1024
-  batch_size: 256
+  batch_size: 64
   tau: 0.005
   gamma: 0.99
-  train_freq: 16
-  gradient_steps: 4
+  train_freq: 4
+  gradient_steps: 1
   net_arch: [128, 128]
 
 matrix:
+  parallel_trials: auto
   cv_folds_path: conf/exec/cv_folds.yaml
   seeds: [20260303, 20260304, 20260305]
   logit_scales: [1.0, 5.0, 15.0]
