@@ -182,7 +182,7 @@
 > 目标：在不处理 EOD look-ahead 的前提下，**确保 REAL 模式下模型权重确实被 LEAN 加载并用于推理**，并且 LEAN 账本与本地账本可对齐（误差 < 10%）。
 > 注意：本节为“集成验收”，不允许 `SMOKE`，不允许 `dry_run`，不允许 `env.use_tiny_data=true`。
 
-- [ ] **5.8.1 本地 vs LEAN 深度对账（REAL sanity gate）**
+- [x] **5.8.1 本地 vs LEAN 深度对账（REAL sanity gate）**
 (原来的sanity check逻辑适当删除或修改成一下逻辑)
   - 新增/完善 runner：`src/runners/phase4_lean_sanity_real.py`（或等价位置），在 REAL 模式下：
     1) 从 `best_models/best_models_report.json` 读取 4 个模型（Top-2 diffusion + Top-2 non-diffusion）。
