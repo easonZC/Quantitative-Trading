@@ -1,0 +1,24 @@
+includes:
+  - conf/data/sp100_adj.yaml
+  - conf/env/intraday_baseline.yaml
+  - conf/exec/lean_local.yaml
+  - conf/exec/moomoo_fee.yaml
+
+runner: phase4_four_track_lean_final_real
+seed: 20260304
+
+input:
+  best_models_report: best_models/best_models_report.json
+  friction_root: runs/friction_calibration
+
+four_track_final_real:
+  blind_start_date: "2024-01-01"
+  blind_end_date: "2026-02-20"
+  max_tracking_error_pct: 10.0
+  max_steps: null
+  periods: [5, 20, 60, "YTD", "ALL"]
+  rerun_reason: ""
+
+run:
+  run_mode: REAL
+  output_dir: runs/reports

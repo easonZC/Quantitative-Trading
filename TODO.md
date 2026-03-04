@@ -210,7 +210,7 @@
     - report 必须包含每个组合的 `return, sharpe, max_drawdown, turnover, exec_fail_rate`
     - 必须写入硬警告：严禁在 2024-2026 测试区间拟合（若检测到区间越界直接 raise）
 
-- [ ] **5.8.3 四轨矩阵 LEAN 终极回测（REAL blind test，只允许跑一次）**
+- [x] **5.8.3 四轨矩阵 LEAN 终极回测（REAL blind test，只允许跑一次）**
   - 新增/完善 runner：`src/runners/phase4_four_track_lean_final_real.py`
   - 输入：
     - 4 个 best_models（来自 best_models_report.json）

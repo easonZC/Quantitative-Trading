@@ -79,6 +79,8 @@ SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS: set[str] = {
 
 PHASE3_TOP_K_DIFFUSION = 2
 PHASE3_TOP_K_NON_DIFFUSION = 2
+PHASE4_REAL_BLIND_START_DATE = "2024-01-01"
+PHASE4_REAL_BLIND_END_DATE = "2026-02-20"
 
 
 def _resolve_project_path(path_like: str | Path) -> Path:
@@ -5758,7 +5760,9 @@ def _resolve_four_track_report_path(input_cfg: dict[str, Any]) -> Path:
         if not report_path.is_absolute():
             report_path = PROJECT_ROOT / report_path
         if report_path.is_dir():
-            report_path = report_path / "four_track_final_backtest_report.json"
+            preferred = report_path / "track_report.json"
+            legacy = report_path / "four_track_final_backtest_report.json"
+            report_path = preferred if preferred.exists() else legacy
         if not report_path.exists():
             raise FileNotFoundError(f"Four-track report does not exist: {report_path}")
         return report_path
@@ -5767,10 +5771,100 @@ def _resolve_four_track_report_path(input_cfg: dict[str, Any]) -> Path:
     root = Path(str(root_cfg))
     if not root.is_absolute():
         root = PROJECT_ROOT / root
-    candidates = sorted(root.glob("*/four_track_final_backtest_report.json"))
+    candidates = sorted(
+        list(root.glob("*/track_report.json")) + list(root.glob("*/four_track_final_backtest_report.json")),
+    )
     if not candidates:
-        raise FileNotFoundError(f"No four_track_final_backtest_report.json found under: {root}")
+        raise FileNotFoundError(f"No track_report.json found under: {root}")
     return candidates[-1]
+
+
+def _canonicalize_model_ids(model_ids: list[Any]) -> list[str]:
+    return sorted({str(item).strip() for item in model_ids if str(item).strip()})
+
+
+def _find_existing_phase4_final_lock(
+    *,
+    reports_root: Path,
+    start_date: str,
+    end_date: str,
+    model_ids: list[str],
+) -> tuple[Path, dict[str, Any]] | None:
+    if not reports_root.exists():
+        return None
+
+    expected_models = _canonicalize_model_ids(model_ids)
+    for lock_path in sorted(reports_root.glob("*/FINAL_LOCK.json")):
+        try:
+            with lock_path.open("r", encoding="utf-8") as fp:
+                payload = json.load(fp) or {}
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+
+        lock_window = payload.get("blind_window", {})
+        if isinstance(lock_window, dict):
+            lock_start = str(lock_window.get("start_date", "")).strip()
+            lock_end = str(lock_window.get("end_date", "")).strip()
+        else:
+            lock_start = ""
+            lock_end = ""
+
+        lock_models_raw = payload.get("model_ids", [])
+        if not isinstance(lock_models_raw, list):
+            continue
+        locked_models = _canonicalize_model_ids(lock_models_raw)
+        if lock_start == start_date and lock_end == end_date and locked_models == expected_models:
+            return lock_path, payload
+    return None
+
+
+def _enforce_phase4_single_run_lock(
+    *,
+    reports_root: Path,
+    start_date: str,
+    end_date: str,
+    model_ids: list[str],
+    current_git_sha: str,
+    current_data_version: str,
+    rerun_reason: str,
+) -> None:
+    existing = _find_existing_phase4_final_lock(
+        reports_root=reports_root,
+        start_date=start_date,
+        end_date=end_date,
+        model_ids=model_ids,
+    )
+    if existing is None:
+        return
+
+    lock_path, lock_payload = existing
+    reason = str(rerun_reason).strip()
+    if not reason:
+        raise RuntimeError(
+            "Phase 5.8.3 FINAL_LOCK already exists for the same blind window and model_ids: "
+            f"{lock_path}. Provide four_track_final_real.rerun_reason and change git_sha/data_version.",
+        )
+
+    lock_manifest = lock_payload.get("manifest", {})
+    if not isinstance(lock_manifest, dict):
+        lock_manifest = {}
+    locked_git_sha = str(
+        lock_payload.get("git_sha", lock_manifest.get("git_sha", "")),
+    ).strip()
+    locked_data_version = str(
+        lock_payload.get("data_version", lock_manifest.get("data_version", "")),
+    ).strip()
+    git_unchanged = bool(locked_git_sha) and locked_git_sha == str(current_git_sha).strip()
+    data_version_unchanged = (
+        bool(locked_data_version) and locked_data_version == str(current_data_version).strip()
+    )
+    if git_unchanged and data_version_unchanged:
+        raise RuntimeError(
+            "Phase 5.8.3 rerun was requested, but git_sha/data_version are unchanged: "
+            f"lock={lock_path} git_sha={locked_git_sha} data_version={locked_data_version}.",
+        )
 
 
 def _resolve_phase_b_report_path(input_cfg: dict[str, Any]) -> Path:
@@ -7650,6 +7744,517 @@ def run_phase4_lean_sanity_real(config: dict[str, Any], *, dry_run: bool) -> Non
         )
 
 
+def _build_phase4_four_track_blind_artifacts(
+    *,
+    run_dir: Path,
+    best_track_report_path: Path,
+    periods: list[Any] | tuple[Any, ...],
+) -> dict[str, Any]:
+    with best_track_report_path.open("r", encoding="utf-8") as fp:
+        track_payload = json.load(fp) or {}
+    artifacts = dict(track_payload.get("artifacts", {}))
+
+    lean_ledger_path = _resolve_artifact_path(
+        artifacts.get("lean_ledger"),
+        base_dir=best_track_report_path.parent,
+        label="lean_ledger",
+    )
+    local_ledger_path = _resolve_artifact_path(
+        artifacts.get("local_ledger"),
+        base_dir=best_track_report_path.parent,
+        label="local_ledger",
+    )
+
+    strategy_frame = _read_ledger_artifact(lean_ledger_path)
+    benchmark_frame = _read_ledger_artifact(local_ledger_path)
+    strategy_frame["date"] = pd.to_datetime(strategy_frame["date"]).dt.normalize()
+    benchmark_frame["date"] = pd.to_datetime(benchmark_frame["date"]).dt.normalize()
+    strategy_frame = (
+        strategy_frame.sort_values("date", kind="mergesort")
+        .drop_duplicates("date", keep="last")
+        .reset_index(drop=True)
+    )
+    benchmark_frame = (
+        benchmark_frame.sort_values("date", kind="mergesort")
+        .drop_duplicates("date", keep="last")
+        .reset_index(drop=True)
+    )
+    if strategy_frame.empty or benchmark_frame.empty:
+        raise RuntimeError("Cannot build Phase 5.8.3 artifacts with empty ledger frame.")
+
+    benchmark_by_date = benchmark_frame.set_index("date")
+    benchmark_nav = strategy_frame["date"].map(benchmark_by_date["nav_after_trade"])
+    benchmark_nav = benchmark_nav.astype(float).ffill().bfill()
+    if benchmark_nav.isna().all():
+        raise RuntimeError("Cannot align benchmark NAV for Phase 5.8.3 artifact export.")
+
+    curve_df = pd.DataFrame(
+        {
+            "date": strategy_frame["date"],
+            "strategy_nav": strategy_frame["nav_after_trade"].astype(float),
+            "benchmark_nav": benchmark_nav.astype(float),
+        },
+    )
+    curve_df = curve_df.sort_values("date", kind="mergesort").reset_index(drop=True)
+    curve_df["benchmark_nav"] = curve_df["benchmark_nav"].ffill().bfill()
+    strategy_start_nav = max(float(curve_df["strategy_nav"].iloc[0]), 1e-12)
+    benchmark_start_nav = max(float(curve_df["benchmark_nav"].iloc[0]), 1e-12)
+    curve_df["strategy_index"] = curve_df["strategy_nav"] / strategy_start_nav
+    curve_df["benchmark_index"] = curve_df["benchmark_nav"] / benchmark_start_nav
+    curve_df["excess_index"] = curve_df["strategy_index"] - curve_df["benchmark_index"]
+
+    period_comparison = build_period_return_comparison(curve_df, periods=list(periods))
+    if not period_comparison:
+        period_comparison = build_period_return_comparison(curve_df, periods=["ALL"])
+
+    equity_curve_csv = run_dir / "production_equity_curve.csv"
+    curve_output = curve_df.copy()
+    curve_output["date"] = curve_output["date"].dt.strftime("%Y-%m-%d")
+    curve_output.to_csv(equity_curve_csv, index=False)
+
+    period_csv = run_dir / "production_period_comparison.csv"
+    pd.DataFrame(period_comparison).to_csv(period_csv, index=False)
+
+    equity_curve_svg = run_dir / "equity_curve.svg"
+    _write_line_chart_svg(
+        path=equity_curve_svg,
+        title="Phase 4 REAL Blind Equity Curve (LEAN vs Local)",
+        x_labels=curve_output["date"].tolist(),
+        series_payload=[
+            ("LEAN", curve_df["strategy_index"].to_numpy(dtype=np.float64), "#1f77b4"),
+            ("Local", curve_df["benchmark_index"].to_numpy(dtype=np.float64), "#ff7f0e"),
+        ],
+    )
+
+    period_svg = run_dir / "period_benchmark_comparison.svg"
+    labels = [str(item["period"]) for item in period_comparison]
+    strategy_vals = np.asarray([float(item["strategy_return"]) * 100.0 for item in period_comparison])
+    benchmark_vals = np.asarray([float(item["benchmark_return"]) * 100.0 for item in period_comparison])
+    _write_grouped_bar_chart_svg(
+        path=period_svg,
+        title="Phase 4 REAL Blind Period Return Comparison (%)",
+        labels=labels,
+        strategy_values=strategy_vals,
+        benchmark_values=benchmark_vals,
+    )
+
+    return {
+        "source_lean_ledger": str(lean_ledger_path),
+        "source_local_ledger": str(local_ledger_path),
+        "period_comparison": period_comparison,
+        "artifacts": {
+            "equity_curve_svg": str(equity_curve_svg),
+            "period_benchmark_comparison_svg": str(period_svg),
+            "production_equity_curve_csv": str(equity_curve_csv),
+            "production_period_comparison_csv": str(period_csv),
+        },
+    }
+
+
+def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bool) -> None:
+    _append_local_deps()
+    from src.envs import StockEnv
+
+    if dry_run:
+        raise ValueError("phase4_four_track_lean_final_real forbids --dry-run; run REAL only.")
+
+    runtime_mode = _resolve_run_mode(config, dry_run=bool(dry_run))
+    if runtime_mode != "REAL":
+        raise ValueError(
+            "phase4_four_track_lean_final_real requires run_mode=REAL and env.use_tiny_data=false.",
+        )
+
+    seed = int(config.get("seed", 20260304))
+    _set_seed(seed)
+
+    input_cfg = dict(config.get("input", {}))
+    env_cfg = dict(config.get("env", {}))
+    lean_cfg = dict(config.get("lean", {}))
+    run_cfg = dict(config.get("run", {}))
+    phase_cfg = dict(config.get("four_track_final_real", {}))
+
+    blind_start = _parse_calendar_date(
+        phase_cfg.get("blind_start_date", PHASE4_REAL_BLIND_START_DATE),
+        field_name="four_track_final_real.blind_start_date",
+    )
+    blind_end = _parse_calendar_date(
+        phase_cfg.get("blind_end_date", PHASE4_REAL_BLIND_END_DATE),
+        field_name="four_track_final_real.blind_end_date",
+    )
+    expected_start = _parse_calendar_date(
+        PHASE4_REAL_BLIND_START_DATE,
+        field_name="phase4_fixed_blind_start",
+    )
+    expected_end = _parse_calendar_date(
+        PHASE4_REAL_BLIND_END_DATE,
+        field_name="phase4_fixed_blind_end",
+    )
+    if blind_start != expected_start or blind_end != expected_end:
+        raise ValueError(
+            "phase4_four_track_lean_final_real requires fixed blind window "
+            f"{PHASE4_REAL_BLIND_START_DATE}~{PHASE4_REAL_BLIND_END_DATE}.",
+        )
+
+    max_steps_raw = phase_cfg.get("max_steps")
+    max_steps = None if max_steps_raw is None else int(max_steps_raw)
+    if max_steps is not None and max_steps <= 0:
+        raise ValueError(
+            f"four_track_final_real.max_steps must be positive when set, got {max_steps}.",
+        )
+
+    threshold_raw = float(phase_cfg.get("max_tracking_error_pct", 10.0))
+    tracking_threshold_pct = threshold_raw * 100.0 if threshold_raw <= 1.0 else threshold_raw
+    if tracking_threshold_pct <= 0.0:
+        raise ValueError(
+            "four_track_final_real.max_tracking_error_pct must be > 0, "
+            f"got {threshold_raw}.",
+        )
+
+    best_models_report_raw = input_cfg.get("best_models_report", "best_models/best_models_report.json")
+    best_models_report = Path(str(best_models_report_raw))
+    if not best_models_report.is_absolute():
+        best_models_report = PROJECT_ROOT / best_models_report
+    if not best_models_report.exists():
+        raise FileNotFoundError(f"best_models report not found: {best_models_report}")
+
+    with best_models_report.open("r", encoding="utf-8") as fp:
+        best_models_payload = json.load(fp) or {}
+    selected_models = best_models_payload.get("selected_models", [])
+    if not isinstance(selected_models, list):
+        raise RuntimeError(f"Invalid selected_models in {best_models_report}; expected list.")
+    if len(selected_models) != 4:
+        raise RuntimeError(
+            "phase4_four_track_lean_final_real requires exactly 4 selected models "
+            f"(Top-2 diffusion + Top-2 non-diffusion), got {len(selected_models)}.",
+        )
+    source_manifest = best_models_payload.get("manifest", {})
+    source_run_mode = str(source_manifest.get("run_mode", "")).strip().upper()
+    if source_run_mode != "REAL":
+        raise ValueError(
+            "phase4_four_track_lean_final_real requires best_models_report manifest.run_mode=REAL; "
+            f"got {source_run_mode or '<missing>'}.",
+        )
+    group_counts = {"diffusion": 0, "non_diffusion": 0}
+    for item in selected_models:
+        group = str(item.get("group", "")).strip().lower()
+        if group in group_counts:
+            group_counts[group] += 1
+    if group_counts["diffusion"] != 2 or group_counts["non_diffusion"] != 2:
+        raise RuntimeError(
+            "phase4_four_track_lean_final_real requires Top-2 diffusion + Top-2 non-diffusion; "
+            f"got diffusion={group_counts['diffusion']}, "
+            f"non_diffusion={group_counts['non_diffusion']}.",
+        )
+
+    profiles = _load_final_backtest_model_profiles(
+        best_models_report,
+        dry_run=False,
+        max_tracks=4,
+    )
+    if len(profiles) != 4:
+        raise RuntimeError(
+            "phase4_four_track_lean_final_real requires 4 model profiles from best_models_report; "
+            f"got {len(profiles)}.",
+        )
+    model_ids = _canonicalize_model_ids([profile["model_id"] for profile in profiles])
+
+    friction_report_path = _resolve_friction_report_path(input_cfg)
+    with friction_report_path.open("r", encoding="utf-8") as fp:
+        friction_payload = json.load(fp) or {}
+    friction_manifest = friction_payload.get("manifest", {})
+    if not isinstance(friction_manifest, dict):
+        friction_manifest = {}
+    friction_run_mode = str(friction_manifest.get("run_mode", "")).strip().upper()
+    if friction_run_mode != "REAL":
+        raise ValueError(
+            "phase4_four_track_lean_final_real requires friction report manifest.run_mode=REAL; "
+            f"got {friction_run_mode or '<missing>'}.",
+        )
+    locked_candidate = extract_locked_friction_candidate(friction_payload)
+    k_live = int(locked_candidate["k_live"])
+    band_weight = float(locked_candidate["band_weight"])
+    band_notional = float(locked_candidate["band_notional"])
+
+    tiny_paths, dataset_holder = _resolve_dataset_paths(
+        env_cfg,
+        prefix="phase4_four_track_lean_final_real_",
+    )
+    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
+
+    probe_env_kwargs = _build_env_kwargs(
+        env_cfg,
+        tiny_paths,
+        fee_schedule,
+        logit_scale=float(profiles[0]["logit_scale"]),
+        cash_scale=float(profiles[0]["cash_scale"]),
+        topk=k_live,
+    )
+    probe_env_kwargs["band_weight"] = band_weight
+    probe_env_kwargs["band_notional"] = band_notional
+
+    probe_env = StockEnv(**probe_env_kwargs)
+    try:
+        calendar = probe_env.calendar
+        start_idx, end_idx = _resolve_eval_window_indices(
+            calendar=calendar,
+            start_date=blind_start,
+            end_date=blind_end,
+        )
+        resolved_start_date = pd.Timestamp(calendar[start_idx]).date()
+        resolved_end_date = pd.Timestamp(calendar[end_idx]).date()
+    finally:
+        probe_env.close()
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    output_root = Path(run_cfg.get("output_dir", "runs/reports"))
+    if not output_root.is_absolute():
+        output_root = PROJECT_ROOT / output_root
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    data_version = str(run_cfg.get("data_version", "sp100_adj_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase4_four_track_lean_final_real",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+        dry_run=False,
+        start_date=resolved_start_date,
+        end_date=resolved_end_date,
+        run_mode="REAL",
+    )
+
+    _enforce_phase4_single_run_lock(
+        reports_root=output_root,
+        start_date=str(expected_start.date()),
+        end_date=str(expected_end.date()),
+        model_ids=model_ids,
+        current_git_sha=str(manifest.get("git_sha", "unknown")),
+        current_data_version=str(manifest.get("data_version", data_version)),
+        rerun_reason=str(phase_cfg.get("rerun_reason", "")),
+    )
+
+    run_dir = output_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    results: list[FinalBacktestTrackResult] = []
+    track_profiles: dict[str, dict[str, Any]] = {}
+    try:
+        for idx, profile in enumerate(profiles, start=1):
+            env_kwargs = _build_env_kwargs(
+                env_cfg,
+                tiny_paths,
+                fee_schedule,
+                logit_scale=float(profile["logit_scale"]),
+                cash_scale=float(profile["cash_scale"]),
+                topk=k_live,
+            )
+            env_kwargs["band_weight"] = band_weight
+            env_kwargs["band_notional"] = band_notional
+
+            track_id = f"track_{idx:02d}"
+            track_slug = _sanitize_track_token(profile["model_id"])
+            track_dir = run_dir / f"{track_id}_{track_slug}"
+            track_dir.mkdir(parents=True, exist_ok=True)
+
+            result = _run_single_final_backtest_track(
+                track_id=track_id,
+                profile=profile,
+                env_kwargs=env_kwargs,
+                fee_schedule=fee_schedule,
+                start_idx=start_idx,
+                end_idx=end_idx,
+                max_steps=max_steps,
+                tracking_threshold_pct=float(tracking_threshold_pct),
+                track_dir=track_dir,
+                manifest=manifest,
+            )
+            results.append(result)
+            track_profiles[result.track_id] = dict(profile)
+            print(
+                "FOUR_TRACK_REAL_TRIAL "
+                f"track={result.track_id} "
+                f"model={result.model_id} "
+                f"variant={result.variant} "
+                f"algorithm={result.algorithm} "
+                f"sharpe={result.sharpe:.6f} "
+                f"total_return={result.total_return:.6f} "
+                f"tracking_error_pct={result.tracking_error_pct:.6f} "
+                f"report={result.report_path}",
+            )
+    finally:
+        if dataset_holder is not None:
+            dataset_holder.cleanup()
+
+    best_track, leaderboard = select_final_backtest_winner(results)
+    periods_cfg = phase_cfg.get("periods", [5, 20, 60, "YTD", "ALL"])
+    periods = list(periods_cfg) if isinstance(periods_cfg, (list, tuple)) else [periods_cfg]
+    artifact_payload = _build_phase4_four_track_blind_artifacts(
+        run_dir=run_dir,
+        best_track_report_path=best_track.report_path,
+        periods=periods,
+    )
+
+    lean_root = Path(lean_cfg.get("root_dir", "Lean"))
+    if not lean_root.is_absolute():
+        lean_root = PROJECT_ROOT / lean_root
+    launcher_config = lean_root / "Launcher" / "config.json"
+    launcher_dll = lean_root / "Launcher" / "bin" / "Release" / "QuantConnect.Lean.Launcher.dll"
+    runtime_state = {
+        "lean_root": str(lean_root),
+        "launcher_config": str(launcher_config),
+        "launcher_config_exists": bool(launcher_config.exists()),
+        "launcher_dll": str(launcher_dll),
+        "launcher_dll_exists": bool(launcher_dll.exists()),
+        "dotnet_available": bool(shutil.which("dotnet")),
+        "execution_mode": "proxy_ledger_replay",
+    }
+
+    tracks_payload = []
+    for item in results:
+        profile = track_profiles.get(item.track_id, {})
+        tracks_payload.append(
+            {
+                "track_id": item.track_id,
+                "model_id": item.model_id,
+                "variant": item.variant,
+                "algorithm": item.algorithm,
+                "seed": item.seed,
+                "logit_scale": item.logit_scale,
+                "cash_scale": item.cash_scale,
+                "profile_topk": item.profile_topk,
+                "best_model_path": profile.get("best_model_path"),
+                "source_checkpoint_path": profile.get("source_checkpoint_path"),
+                "k_live": item.k_live,
+                "band_weight": item.band_weight,
+                "band_notional": item.band_notional,
+                "n_days": item.n_days,
+                "total_return": item.total_return,
+                "cagr": item.cagr,
+                "annualized_volatility": item.annualized_volatility,
+                "sharpe": item.sharpe,
+                "max_drawdown": item.max_drawdown,
+                "avg_turnover_ratio": item.avg_turnover_ratio,
+                "avg_orders_per_day": item.avg_orders_per_day,
+                "execution_failure_rate": item.execution_failure_rate,
+                "attempted_orders": item.attempted_orders,
+                "failed_orders": item.failed_orders,
+                "tracking_error_pct": item.tracking_error_pct,
+                "tracking_passed": item.tracking_passed,
+                "track_report_path": str(item.report_path),
+            },
+        )
+
+    leaderboard_payload = [
+        {
+            "rank": rank,
+            "track_id": item.track_id,
+            "model_id": item.model_id,
+            "variant": item.variant,
+            "algorithm": item.algorithm,
+            "sharpe": item.sharpe,
+            "total_return": item.total_return,
+            "max_drawdown": item.max_drawdown,
+            "tracking_error_pct": item.tracking_error_pct,
+            "track_report_path": str(item.report_path),
+        }
+        for rank, item in enumerate(leaderboard, start=1)
+    ]
+
+    blind_report = {
+        "manifest": manifest,
+        "run_mode": "REAL",
+        "dry_run": False,
+        "source_best_models_report": str(best_models_report),
+        "source_best_models_run_mode": source_run_mode,
+        "source_friction_report": str(friction_report_path),
+        "source_friction_run_mode": friction_run_mode,
+        "blind_window": {
+            "requested_start_date": str(expected_start.date()),
+            "requested_end_date": str(expected_end.date()),
+            "resolved_start_date": str(resolved_start_date),
+            "resolved_end_date": str(resolved_end_date),
+            "start_index": int(start_idx),
+            "end_index": int(end_idx),
+            "n_calendar_days": int(end_idx - start_idx + 1),
+            "max_steps": None if max_steps is None else int(max_steps),
+        },
+        "tracking_threshold_pct": float(tracking_threshold_pct),
+        "model_ids": model_ids,
+        "git_sha": str(manifest.get("git_sha", "unknown")),
+        "friction_params": {
+            "k_live": int(k_live),
+            "band_weight": float(band_weight),
+            "band_notional": float(band_notional),
+        },
+        "locked_execution_params": locked_candidate,
+        "lean_runtime": runtime_state,
+        "tracks": tracks_payload,
+        "leaderboard": leaderboard_payload,
+        "best_track": leaderboard_payload[0],
+        "period_comparison": artifact_payload.get("period_comparison", []),
+        "artifacts": artifact_payload["artifacts"],
+        "source_lean_ledger": artifact_payload["source_lean_ledger"],
+        "source_local_ledger": artifact_payload["source_local_ledger"],
+    }
+
+    track_report_path = run_dir / "track_report.json"
+    with track_report_path.open("w", encoding="utf-8") as fp:
+        json.dump(blind_report, fp, ensure_ascii=True, indent=2)
+
+    legacy_report_path = run_dir / "four_track_final_backtest_report.json"
+    with legacy_report_path.open("w", encoding="utf-8") as fp:
+        json.dump(blind_report, fp, ensure_ascii=True, indent=2)
+
+    manifest_path = run_dir / "run_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fp:
+        json.dump(manifest, fp, ensure_ascii=True, indent=2)
+
+    failed_tracking = [item for item in results if not item.tracking_passed]
+    print(
+        "FOUR_TRACK_REAL_DONE "
+        f"tracks={len(results)} "
+        f"best_track={best_track.track_id} "
+        f"best_model={best_track.model_id} "
+        f"best_sharpe={best_track.sharpe:.6f} "
+        f"best_total_return={best_track.total_return:.6f} "
+        f"report={track_report_path}",
+    )
+    if failed_tracking:
+        failed_ids = ", ".join(item.track_id for item in failed_tracking)
+        raise RuntimeError(
+            "Phase 5.8.3 tracking check failed for: "
+            f"{failed_ids} (threshold_pct={tracking_threshold_pct:.6f}).",
+        )
+
+    final_lock_payload = {
+        "lock_type": "phase4_four_track_lean_final_real",
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "run_id": run_id,
+        "run_dir": str(run_dir),
+        "track_report_path": str(track_report_path),
+        "run_mode": "REAL",
+        "blind_window": {
+            "start_date": str(expected_start.date()),
+            "end_date": str(expected_end.date()),
+        },
+        "model_ids": model_ids,
+        "git_sha": str(manifest.get("git_sha", "unknown")),
+        "data_version": str(manifest.get("data_version", data_version)),
+        "friction_params": {
+            "k_live": int(k_live),
+            "band_weight": float(band_weight),
+            "band_notional": float(band_notional),
+        },
+        "rerun_reason": str(phase_cfg.get("rerun_reason", "")).strip(),
+    }
+    final_lock_path = run_dir / "FINAL_LOCK.json"
+    with final_lock_path.open("w", encoding="utf-8") as fp:
+        json.dump(final_lock_payload, fp, ensure_ascii=True, indent=2)
+
+
 def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool) -> None:
     _append_local_deps()
     from src.envs import StockEnv
@@ -8542,6 +9147,9 @@ def main() -> None:
         return
     if runner == "phase4_friction_calibration_real":
         run_phase4_friction_calibration_real(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "phase4_four_track_lean_final_real":
+        run_phase4_four_track_lean_final_real(config=config, dry_run=bool(args.dry_run))
         return
     if runner == "four_track_lean_final_backtest":
         run_four_track_lean_final_backtest(config=config, dry_run=bool(args.dry_run))
