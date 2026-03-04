@@ -134,7 +134,7 @@
   - **DoD**：report JSON 中必须有 `metrics_by_fold`（4 折）与 `metrics_agg`。
 
 ### 5.5 Metrics 统一实现：禁止只看 Sharpe（必须同时考虑 Return / DD / Turnover）
-- [ ] **5.5.1 新建 `src/metrics/` 并给出“指标字典”**
+- [x] **5.5.1 新建 `src/metrics/` 并给出“指标字典”**
   - `src/metrics/portfolio.py`: `total_return, cagr, sharpe, sortino, max_drawdown`
   - `src/metrics/trading.py`: `turnover, trade_count, avg_cash_weight, costs_summary`
   - `src/metrics/scoring.py`: rank-based `val_score`（Sharpe + CAGR + (-MDD) + (-Turnover)）
