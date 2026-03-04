@@ -159,7 +159,7 @@
   - **DoD**：`best_models/` 必须恰好 4 个 `*_final.pth`，并且每个都能被 `PolicyLoader` 加载推理。
 
 ### 5.7 结构重构（防止再次“巨型 train.py”导致偏离）
-- [ ] **5.7.1 拆 runner：train.py 只负责 dispatch**
+- [x] **5.7.1 拆 runner：train.py 只负责 dispatch**
   - 新增：
     - `src/runners/phase2_matrix.py`
     - `src/runners/phase3_auto_iteration.py`
