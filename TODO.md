@@ -138,7 +138,7 @@
   - `src/metrics/portfolio.py`: `total_return, cagr, sharpe, sortino, max_drawdown`
   - `src/metrics/trading.py`: `turnover, trade_count, avg_cash_weight, costs_summary`
   - `src/metrics/scoring.py`: rank-based `val_score`（Sharpe + CAGR + (-MDD) + (-Turnover)）
-- [ ] **5.5.2 晋级硬门槛（Hard Filters）**
+- [x] **5.5.2 晋级硬门槛（Hard Filters）**
   - 在 `conf/exec/promotion_rules.yaml` 定义：
     - `min_total_return`
     - `max_drawdown_limit`

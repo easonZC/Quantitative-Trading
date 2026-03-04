@@ -7,6 +7,7 @@ import pytest
 from src.train import (
     FinalistCandidate,
     MatrixVariant,
+    PromotionHardFilters,
     build_final_optuna_trial_specs,
     select_final_optuna_finalists,
 )
@@ -241,6 +242,125 @@ def test_select_final_optuna_finalists_rejects_non_top2_rule(tmp_path: Path) -> 
             auto_report,
             top_k_diffusion=1,
             top_k_non_diffusion=2,
+        )
+
+
+def test_select_final_optuna_finalists_applies_real_hard_filters(tmp_path: Path) -> None:
+    ckpt_diff_1 = tmp_path / "d1.pt"
+    ckpt_diff_2 = tmp_path / "d2.pt"
+    ckpt_non_1 = tmp_path / "n1.pt"
+    ckpt_non_2 = tmp_path / "n2.pt"
+    for path in (ckpt_diff_1, ckpt_diff_2, ckpt_non_1, ckpt_non_2):
+        path.write_text("ckpt", encoding="utf-8")
+
+    auto_report = {
+        "champions": {
+            "diffusion": [
+                {
+                    "variant": "PatchTST-None-EntmaxHard",
+                    "algorithm": "diffusion_ql",
+                    "seed": 11,
+                    "structural_id": 1,
+                    "val_sharpe": 1.7,
+                    "total_return": 0.04,
+                    "metrics_agg": {"max_drawdown_mean": 0.12, "turnover_mean": 0.10},
+                    "checkpoint_path": str(ckpt_diff_1),
+                },
+                {
+                    "variant": "TCN-DeepSets-EntmaxHard",
+                    "algorithm": "dtql",
+                    "seed": 12,
+                    "structural_id": 2,
+                    "val_sharpe": 1.4,
+                    "total_return": 0.03,
+                    "metrics_agg": {"max_drawdown_mean": 0.20, "turnover_mean": 0.12},
+                    "checkpoint_path": str(ckpt_diff_2),
+                },
+            ],
+            "non_diffusion": [
+                {
+                    "variant": "Mamba-Attn-EntmaxHard",
+                    "algorithm": "ppo",
+                    "seed": 21,
+                    "structural_id": 1,
+                    "val_sharpe": 1.6,
+                    "total_return": 0.05,
+                    "metrics_agg": {"max_drawdown_mean": 0.10, "turnover_mean": 0.08},
+                    "checkpoint_path": str(ckpt_non_1),
+                },
+                {
+                    "variant": "PatchTST-None-EntmaxHard",
+                    "algorithm": "sac",
+                    "seed": 22,
+                    "structural_id": 1,
+                    "val_sharpe": 1.2,
+                    "total_return": 0.02,
+                    "metrics_agg": {"max_drawdown_mean": 0.55, "turnover_mean": 0.09},
+                    "checkpoint_path": str(ckpt_non_2),
+                },
+            ],
+        },
+        "trials": [
+            {
+                "variant": "PatchTST-None-EntmaxHard",
+                "algorithm": "diffusion_ql",
+                "seed": 11,
+                "structural_id": 1,
+                "val_sharpe": 1.7,
+                "total_return": 0.04,
+                "metrics_agg": {"max_drawdown_mean": 0.12, "turnover_mean": 0.10},
+                "checkpoint_path": str(ckpt_diff_1),
+            },
+            {
+                "variant": "TCN-DeepSets-EntmaxHard",
+                "algorithm": "dtql",
+                "seed": 12,
+                "structural_id": 2,
+                "val_sharpe": 1.4,
+                "total_return": 0.03,
+                "metrics_agg": {"max_drawdown_mean": 0.20, "turnover_mean": 0.12},
+                "checkpoint_path": str(ckpt_diff_2),
+            },
+            {
+                "variant": "Mamba-Attn-EntmaxHard",
+                "algorithm": "ppo",
+                "seed": 21,
+                "structural_id": 1,
+                "val_sharpe": 1.6,
+                "total_return": 0.05,
+                "metrics_agg": {"max_drawdown_mean": 0.10, "turnover_mean": 0.08},
+                "checkpoint_path": str(ckpt_non_1),
+            },
+            {
+                "variant": "PatchTST-None-EntmaxHard",
+                "algorithm": "sac",
+                "seed": 22,
+                "structural_id": 1,
+                "val_sharpe": 1.2,
+                "total_return": 0.02,
+                "metrics_agg": {"max_drawdown_mean": 0.55, "turnover_mean": 0.09},
+                "checkpoint_path": str(ckpt_non_2),
+            },
+        ],
+    }
+    hard_filters = PromotionHardFilters(
+        config_path="conf/exec/promotion_rules.yaml",
+        min_total_return=0.0,
+        max_drawdown_limit=0.30,
+        max_turnover_limit=0.20,
+        min_trade_notional=0.0,
+        min_weight=0.0,
+        require_band_weight_or_band_notional=True,
+        enabled_run_modes=("REAL",),
+    )
+
+    with pytest.raises(RuntimeError, match="hard_filter_rejections"):
+        select_final_optuna_finalists(
+            auto_report,
+            top_k_diffusion=2,
+            top_k_non_diffusion=2,
+            hard_filters=hard_filters,
+            runtime_mode="REAL",
         )
 
 

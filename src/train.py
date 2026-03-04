@@ -189,6 +189,21 @@ class FinalOptunaTrialResult:
 
 
 @dataclass(frozen=True)
+class PromotionHardFilters:
+    config_path: str
+    min_total_return: float
+    max_drawdown_limit: float
+    max_turnover_limit: float
+    min_trade_notional: float
+    min_weight: float
+    require_band_weight_or_band_notional: bool
+    enabled_run_modes: tuple[str, ...]
+
+    def applies_to(self, runtime_mode: str) -> bool:
+        return str(runtime_mode).strip().upper() in self.enabled_run_modes
+
+
+@dataclass(frozen=True)
 class FrictionCandidate:
     k_live: int
     band_weight: float
@@ -267,6 +282,192 @@ def _load_config(path: str | Path) -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("Config root must be a mapping/dict.")
     return config
+
+
+def _to_optional_float(value: Any) -> float | None:
+    try:
+        resolved = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(resolved):
+        return None
+    return resolved
+
+
+def _resolve_first_numeric(*values: Any) -> float | None:
+    for value in values:
+        resolved = _to_optional_float(value)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _load_promotion_hard_filters(stage_cfg: dict[str, Any]) -> PromotionHardFilters:
+    rules_path = _resolve_project_path(
+        str(stage_cfg.get("promotion_rules_path", "conf/exec/promotion_rules.yaml")),
+    )
+    payload = _load_config(rules_path)
+    execution_cfg = dict(payload.get("execution_constraints", {}))
+
+    enabled_modes_raw = payload.get("enabled_run_modes", ["REAL"])
+    enabled_modes = tuple(
+        sorted(
+            {
+                str(mode).strip().upper()
+                for mode in _as_list(enabled_modes_raw)
+                if str(mode).strip()
+            },
+        ),
+    )
+    if not enabled_modes:
+        enabled_modes = ("REAL",)
+
+    return PromotionHardFilters(
+        config_path=str(rules_path),
+        min_total_return=float(payload.get("min_total_return", -np.inf)),
+        max_drawdown_limit=float(payload.get("max_drawdown_limit", np.inf)),
+        max_turnover_limit=float(payload.get("max_turnover_limit", np.inf)),
+        min_trade_notional=float(execution_cfg.get("min_trade_notional", 0.0)),
+        min_weight=float(execution_cfg.get("min_weight", 0.0)),
+        require_band_weight_or_band_notional=bool(
+            execution_cfg.get("require_band_weight_or_band_notional", True),
+        ),
+        enabled_run_modes=enabled_modes,
+    )
+
+
+def _collect_execution_constraint_violations(
+    *,
+    min_trade_notional: Any,
+    min_weight: Any,
+    band_weight: Any,
+    band_notional: Any,
+    hard_filters: PromotionHardFilters,
+) -> list[str]:
+    trade_notional = float(min_trade_notional)
+    weight_floor = float(min_weight)
+    weight_band = float(band_weight)
+    notional_band = float(band_notional)
+
+    violations: list[str] = []
+    if trade_notional <= hard_filters.min_trade_notional:
+        violations.append(
+            f"min_trade_notional={trade_notional:.6f} "
+            f"must be > {hard_filters.min_trade_notional:.6f}",
+        )
+    if weight_floor <= hard_filters.min_weight:
+        violations.append(
+            f"min_weight={weight_floor:.6f} "
+            f"must be > {hard_filters.min_weight:.6f}",
+        )
+    if hard_filters.require_band_weight_or_band_notional and weight_band <= 0.0 and notional_band <= 0.0:
+        violations.append("need band_weight>0 or band_notional>0")
+    return violations
+
+
+def _assert_execution_constraints_for_real_promotion(
+    *,
+    stage_name: str,
+    runtime_mode: str,
+    min_trade_notional: Any,
+    min_weight: Any,
+    band_weight: Any,
+    band_notional: Any,
+    hard_filters: PromotionHardFilters,
+) -> None:
+    if not hard_filters.applies_to(runtime_mode):
+        return
+    violations = _collect_execution_constraint_violations(
+        min_trade_notional=min_trade_notional,
+        min_weight=min_weight,
+        band_weight=band_weight,
+        band_notional=band_notional,
+        hard_filters=hard_filters,
+    )
+    if violations:
+        joined = "; ".join(violations)
+        raise ValueError(
+            f"{stage_name} REAL promotion execution constraints violated: {joined}",
+        )
+
+
+def _passes_promotion_hard_filters(
+    *,
+    identifier: str,
+    runtime_mode: str,
+    hard_filters: PromotionHardFilters,
+    total_return: Any,
+    metrics_agg: dict[str, Any] | None,
+    payload: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    if not hard_filters.applies_to(runtime_mode):
+        return True, None
+
+    normalized_metrics = dict(metrics_agg or {})
+    normalized_payload = dict(payload or {})
+    resolved_total_return = _resolve_first_numeric(
+        normalized_metrics.get("total_return_mean"),
+        normalized_payload.get("total_return"),
+        total_return,
+    )
+    resolved_max_drawdown = _resolve_first_numeric(
+        normalized_metrics.get("max_drawdown_mean"),
+        normalized_metrics.get("max_drawdown"),
+        normalized_payload.get("max_drawdown"),
+        normalized_payload.get("mdd"),
+    )
+    resolved_turnover = _resolve_first_numeric(
+        normalized_metrics.get("turnover_mean"),
+        normalized_metrics.get("turnover"),
+        normalized_metrics.get("avg_turnover_ratio"),
+        normalized_metrics.get("mean_turnover_ratio"),
+        normalized_payload.get("turnover"),
+        normalized_payload.get("avg_turnover_ratio"),
+        normalized_payload.get("mean_turnover_ratio"),
+    )
+
+    violations: list[str] = []
+    if resolved_total_return is None:
+        violations.append("missing total_return")
+    elif resolved_total_return < hard_filters.min_total_return:
+        violations.append(
+            f"total_return={resolved_total_return:.6f} < min_total_return={hard_filters.min_total_return:.6f}",
+        )
+
+    if resolved_max_drawdown is None:
+        violations.append("missing max_drawdown")
+    elif resolved_max_drawdown > hard_filters.max_drawdown_limit:
+        violations.append(
+            f"max_drawdown={resolved_max_drawdown:.6f} > max_drawdown_limit={hard_filters.max_drawdown_limit:.6f}",
+        )
+
+    if resolved_turnover is None:
+        violations.append("missing turnover")
+    elif resolved_turnover > hard_filters.max_turnover_limit:
+        violations.append(
+            f"turnover={resolved_turnover:.6f} > max_turnover_limit={hard_filters.max_turnover_limit:.6f}",
+        )
+
+    if not violations:
+        return True, None
+    return False, f"{identifier}: {'; '.join(violations)}"
+
+
+def _hard_filter_rule_payload(hard_filters: PromotionHardFilters) -> dict[str, Any]:
+    return {
+        "promotion_rules_path": hard_filters.config_path,
+        "enabled_run_modes": list(hard_filters.enabled_run_modes),
+        "min_total_return": hard_filters.min_total_return,
+        "max_drawdown_limit": hard_filters.max_drawdown_limit,
+        "max_turnover_limit": hard_filters.max_turnover_limit,
+        "execution_constraints": {
+            "min_trade_notional": hard_filters.min_trade_notional,
+            "min_weight": hard_filters.min_weight,
+            "require_band_weight_or_band_notional": (
+                hard_filters.require_band_weight_or_band_notional
+            ),
+        },
+    }
 
 
 def _create_tiny_dataset(
@@ -1408,10 +1609,30 @@ def _build_metrics_payload_from_folds(
 
     sharpe_values = [float(item["val_sharpe"]) for item in metrics_by_fold]
     total_return_values = [float(item["total_return"]) for item in metrics_by_fold]
+    max_drawdown_values = [
+        value
+        for value in (
+            _to_optional_float(item.get("max_drawdown"))
+            for item in metrics_by_fold
+        )
+        if value is not None
+    ]
+    turnover_values = [
+        value
+        for value in (
+            _to_optional_float(item.get("turnover"))
+            for item in metrics_by_fold
+        )
+        if value is not None
+    ]
     metrics_agg = {
         "n_folds": len(metrics_by_fold),
         "val_sharpe_mean": float(np.mean(sharpe_values)),
         "total_return_mean": float(np.mean(total_return_values)),
+        "max_drawdown_mean": (
+            None if not max_drawdown_values else float(np.mean(max_drawdown_values))
+        ),
+        "turnover_mean": None if not turnover_values else float(np.mean(turnover_values)),
     }
     val_score = float(metrics_agg["val_sharpe_mean"])
     return metrics_agg, val_score
@@ -1425,7 +1646,7 @@ def _evaluate_policy_with_validation_folds(
     validation_folds: list[dict[str, str]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any], float]:
     if not validation_folds:
-        val_sharpe, total_return = _evaluate_matrix_policy(
+        metrics = _evaluate_matrix_policy(
             policy,
             env_kwargs=env_kwargs,
             seed=seed,
@@ -1433,8 +1654,10 @@ def _evaluate_policy_with_validation_folds(
         metrics_by_fold = [
             {
                 "fold_id": "fold_1",
-                "val_sharpe": float(val_sharpe),
-                "total_return": float(total_return),
+                "val_sharpe": float(metrics["val_sharpe"]),
+                "total_return": float(metrics["total_return"]),
+                "max_drawdown": float(metrics["max_drawdown"]),
+                "turnover": float(metrics["turnover"]),
             },
         ]
         metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
@@ -1445,7 +1668,7 @@ def _evaluate_policy_with_validation_folds(
         fold_env_kwargs = dict(env_kwargs)
         fold_env_kwargs["episode_start_date"] = fold["val_start"]
         fold_env_kwargs["episode_end_date"] = fold["val_end"]
-        fold_sharpe, fold_total_return = _evaluate_matrix_policy(
+        fold_metrics = _evaluate_matrix_policy(
             policy,
             env_kwargs=fold_env_kwargs,
             seed=seed + idx,
@@ -1455,8 +1678,10 @@ def _evaluate_policy_with_validation_folds(
                 "fold_id": fold["fold_id"],
                 "val_start": fold["val_start"],
                 "val_end": fold["val_end"],
-                "val_sharpe": float(fold_sharpe),
-                "total_return": float(fold_total_return),
+                "val_sharpe": float(fold_metrics["val_sharpe"]),
+                "total_return": float(fold_metrics["total_return"]),
+                "max_drawdown": float(fold_metrics["max_drawdown"]),
+                "turnover": float(fold_metrics["turnover"]),
             },
         )
 
@@ -2076,7 +2301,7 @@ def _evaluate_matrix_policy(
     *,
     env_kwargs: dict[str, Any],
     seed: int,
-) -> tuple[float, float]:
+) -> dict[str, float]:
     from src.envs import StockEnv
 
     eval_env = StockEnv(**env_kwargs)
@@ -2085,12 +2310,16 @@ def _evaluate_matrix_policy(
         returns: list[float] = []
         nav_start = float(eval_env.initial_cash)
         nav_end = nav_start
+        nav_series = [nav_start]
+        turnover_ratios: list[float] = []
 
         while True:
             action, _ = model.predict(obs, deterministic=True)
             obs, reward, terminated, truncated, info = eval_env.step(action)
             returns.append(float(reward))
             nav_end = float(info["nav"])
+            nav_series.append(nav_end)
+            turnover_ratios.append(float(info.get("turnover_ratio", 0.0)))
             if terminated or truncated:
                 break
     finally:
@@ -2098,7 +2327,14 @@ def _evaluate_matrix_policy(
 
     val_sharpe = _compute_val_sharpe(np.asarray(returns, dtype=np.float64))
     total_return = float(nav_end / max(nav_start, 1e-12) - 1.0)
-    return val_sharpe, total_return
+    max_drawdown = _compute_max_drawdown(np.asarray(nav_series, dtype=np.float64))
+    turnover = float(np.mean(turnover_ratios)) if turnover_ratios else 0.0
+    return {
+        "val_sharpe": float(val_sharpe),
+        "total_return": float(total_return),
+        "max_drawdown": float(max_drawdown),
+        "turnover": float(turnover),
+    }
 
 
 def _run_single_matrix_trial(
@@ -2489,6 +2725,7 @@ def _select_group_key(
 
 def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> None:
     promotion_cfg = dict(config.get("promotion", {}))
+    hard_filters = _load_promotion_hard_filters(promotion_cfg)
     group_by = str(promotion_cfg.get("group_by", "temporal"))
     top_k_per_group = int(promotion_cfg.get("top_k_per_group", 1))
     min_val_sharpe = float(promotion_cfg.get("min_val_sharpe", 0.0))
@@ -2500,6 +2737,10 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
     report_path = _resolve_matrix_report_path(promotion_cfg)
     with report_path.open("r", encoding="utf-8") as fp:
         matrix_report = json.load(fp)
+    source_manifest = dict(matrix_report.get("manifest", {}))
+    source_run_mode = str(source_manifest.get("run_mode", "SMOKE")).strip().upper()
+    if source_run_mode not in {"SMOKE", "REAL"}:
+        source_run_mode = "SMOKE"
 
     leaderboard_raw = list(matrix_report.get("leaderboard", []))
     if not leaderboard_raw:
@@ -2512,6 +2753,7 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
     )
 
     selected: list[dict[str, Any]] = []
+    hard_filter_rejections: list[str] = []
     selected_counts: dict[str, int] = {}
     for item in leaderboard:
         signature = str(item["variant"])
@@ -2529,6 +2771,18 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
         val_sharpe = float(item.get("val_sharpe", float("-inf")))
         total_return = float(item.get("total_return", float("-inf")))
         if val_sharpe < min_val_sharpe or total_return < min_total_return:
+            continue
+        hard_passed, hard_reason = _passes_promotion_hard_filters(
+            identifier=signature,
+            runtime_mode=source_run_mode,
+            hard_filters=hard_filters,
+            total_return=total_return,
+            metrics_agg=dict(item.get("metrics_agg", {})),
+            payload=item,
+        )
+        if not hard_passed:
+            if hard_reason is not None:
+                hard_filter_rejections.append(hard_reason)
             continue
 
         checkpoint_path = Path(str(item["checkpoint_path"]))
@@ -2557,9 +2811,13 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
         )
 
     if not selected:
+        hard_filter_msg = ""
+        if hard_filter_rejections:
+            hard_filter_msg = f" hard_filter_rejections={hard_filter_rejections[:3]}"
         raise RuntimeError(
             "No eligible baseline models found after filtering "
-            f"(min_val_sharpe={min_val_sharpe}, min_total_return={min_total_return}).",
+            f"(min_val_sharpe={min_val_sharpe}, min_total_return={min_total_return})."
+            f"{hard_filter_msg}",
         )
 
     output_dir = Path(promotion_cfg.get("output_dir", "baseline_models"))
@@ -2603,12 +2861,11 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
             f"dst={destination_path}",
         )
 
-    source_manifest = dict(matrix_report.get("manifest", {}))
     baseline_run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     source_seed = int(source_manifest.get("seed", config.get("seed", 20260303)))
     source_data_version = str(source_manifest.get("data_version", "unknown"))
     source_fee_schedule_id = str(source_manifest.get("fee_schedule_id", "unknown"))
-    source_run_mode = source_manifest.get("run_mode")
+    source_run_mode_raw = source_manifest.get("run_mode")
     manifest = _build_run_manifest(
         run_id=baseline_run_id,
         seed=source_seed,
@@ -2621,7 +2878,7 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
         end_date=source_manifest.get("end_date"),
         lookback=source_manifest.get("lookback"),
         trading_days_per_year=source_manifest.get("trading_days_per_year"),
-        run_mode=None if source_run_mode is None else str(source_run_mode),
+        run_mode=None if source_run_mode_raw is None else str(source_run_mode_raw),
     )
 
     report = {
@@ -2634,6 +2891,7 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
             "top_k_per_group": top_k_per_group,
             "min_val_sharpe": min_val_sharpe,
             "min_total_return": min_total_return,
+            "hard_filters": _hard_filter_rule_payload(hard_filters),
         },
         "selected_models": promoted_records,
     }
@@ -3211,6 +3469,8 @@ def select_structural_champions(
     *,
     top_k_diffusion: int,
     top_k_non_diffusion: int,
+    hard_filters: PromotionHardFilters | None = None,
+    runtime_mode: str = "SMOKE",
 ) -> dict[str, list[AutoIterationTrialResult]]:
     if (
         int(top_k_diffusion) != PHASE3_TOP_K_DIFFUSION
@@ -3219,21 +3479,59 @@ def select_structural_champions(
         raise ValueError(
             "Phase3 champion selection is fixed to Top-2 diffusion vs Top-2 non-diffusion.",
         )
-    diffusion = sorted(
-        [item for item in results if _is_diffusion_algorithm(item.algorithm)],
-        key=lambda x: x.val_sharpe,
-        reverse=True,
-    )
-    non_diffusion = sorted(
-        [item for item in results if not _is_diffusion_algorithm(item.algorithm)],
-        key=lambda x: x.val_sharpe,
-        reverse=True,
-    )
+    diffusion_candidates = [item for item in results if _is_diffusion_algorithm(item.algorithm)]
+    non_diffusion_candidates = [item for item in results if not _is_diffusion_algorithm(item.algorithm)]
+    diffusion_rejections: list[str] = []
+    non_diffusion_rejections: list[str] = []
+
+    if hard_filters is not None and hard_filters.applies_to(runtime_mode):
+        filtered_diffusion: list[AutoIterationTrialResult] = []
+        for item in diffusion_candidates:
+            passed, reason = _passes_promotion_hard_filters(
+                identifier=(
+                    f"{item.variant.signature}/{item.algorithm}/seed{item.seed}/sid{item.structural_id}"
+                ),
+                runtime_mode=runtime_mode,
+                hard_filters=hard_filters,
+                total_return=item.total_return,
+                metrics_agg=item.metrics_agg,
+            )
+            if passed:
+                filtered_diffusion.append(item)
+            elif reason is not None:
+                diffusion_rejections.append(reason)
+        diffusion_candidates = filtered_diffusion
+
+        filtered_non_diffusion: list[AutoIterationTrialResult] = []
+        for item in non_diffusion_candidates:
+            passed, reason = _passes_promotion_hard_filters(
+                identifier=(
+                    f"{item.variant.signature}/{item.algorithm}/seed{item.seed}/sid{item.structural_id}"
+                ),
+                runtime_mode=runtime_mode,
+                hard_filters=hard_filters,
+                total_return=item.total_return,
+                metrics_agg=item.metrics_agg,
+            )
+            if passed:
+                filtered_non_diffusion.append(item)
+            elif reason is not None:
+                non_diffusion_rejections.append(reason)
+        non_diffusion_candidates = filtered_non_diffusion
+
+    diffusion = sorted(diffusion_candidates, key=lambda x: x.val_sharpe, reverse=True)
+    non_diffusion = sorted(non_diffusion_candidates, key=lambda x: x.val_sharpe, reverse=True)
 
     if top_k_diffusion > 0 and not diffusion:
-        raise RuntimeError("No diffusion-class trials were produced.")
+        rejected_msg = ""
+        if diffusion_rejections:
+            rejected_msg = f" hard_filter_rejections={diffusion_rejections[:3]}"
+        raise RuntimeError(f"No diffusion-class trials were produced.{rejected_msg}")
     if top_k_non_diffusion > 0 and not non_diffusion:
-        raise RuntimeError("No non-diffusion trials were produced.")
+        rejected_msg = ""
+        if non_diffusion_rejections:
+            rejected_msg = f" hard_filter_rejections={non_diffusion_rejections[:3]}"
+        raise RuntimeError(f"No non-diffusion trials were produced.{rejected_msg}")
 
     return {
         "diffusion": diffusion[: max(0, int(top_k_diffusion))],
@@ -3714,6 +4012,16 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     algorithm_names = list(rl_candidates["enabled_algorithms"])
 
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    hard_filters = _load_promotion_hard_filters(auto_cfg)
+    _assert_execution_constraints_for_real_promotion(
+        stage_name="Phase3 structural_auto_iteration",
+        runtime_mode=runtime_mode,
+        min_trade_notional=env_cfg.get("min_trade_notional", 0.0),
+        min_weight=env_cfg.get("min_weight", 0.0),
+        band_weight=env_cfg.get("band_weight", 0.0),
+        band_notional=env_cfg.get("band_notional", 0.0),
+        hard_filters=hard_filters,
+    )
     cv_folds_path, validation_folds = _resolve_validation_folds(
         auto_cfg,
         runtime_mode=runtime_mode,
@@ -3890,6 +4198,8 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         results,
         top_k_diffusion=top_k_diffusion,
         top_k_non_diffusion=top_k_non_diffusion,
+        hard_filters=hard_filters,
+        runtime_mode=runtime_mode,
     )
     best_overall = max(results, key=lambda x: x.val_sharpe)
 
@@ -3961,6 +4271,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             "top_k_diffusion": top_k_diffusion,
             "top_k_non_diffusion": top_k_non_diffusion,
             "rule_name": "top2_vs_top2_hardcoded",
+            "hard_filters": _hard_filter_rule_payload(hard_filters),
         },
         "algorithms": algorithm_names,
         "n_trials": len(results),
@@ -4059,6 +4370,8 @@ def select_final_optuna_finalists(
     *,
     top_k_diffusion: int,
     top_k_non_diffusion: int,
+    hard_filters: PromotionHardFilters | None = None,
+    runtime_mode: str = "SMOKE",
 ) -> list[FinalistCandidate]:
     if (
         int(top_k_diffusion) != PHASE3_TOP_K_DIFFUSION
@@ -4098,13 +4411,90 @@ def select_final_optuna_finalists(
             reverse=True,
         )
 
+    diffusion_rejections: list[str] = []
+    non_diffusion_rejections: list[str] = []
+    if hard_filters is not None and hard_filters.applies_to(runtime_mode):
+        filtered_diffusion_raw: list[dict[str, Any]] = []
+        for raw_item in diffusion_raw:
+            variant_name = str(raw_item["variant"])
+            algorithm = _normalize_algorithm_name(str(raw_item["algorithm"]))
+            seed = int(raw_item["seed"])
+            structural_id = int(raw_item["structural_id"])
+            trial_payload = trial_index.get((variant_name, algorithm, seed, structural_id), raw_item)
+
+            fallback_val_sharpe = float(raw_item.get("val_sharpe", trial_payload.get("val_sharpe", 0.0)))
+            fallback_total_return = float(raw_item.get("total_return", trial_payload.get("total_return", 0.0)))
+            has_raw_metrics = any(
+                key in raw_item
+                for key in ("metrics_by_fold", "metrics_agg", "val_score")
+            )
+            metrics_source = raw_item if has_raw_metrics else trial_payload
+            _, metrics_agg, _ = _build_phase3_metrics_payload(
+                dict(metrics_source),
+                fallback_val_sharpe=fallback_val_sharpe,
+                fallback_total_return=fallback_total_return,
+            )
+            passed, reason = _passes_promotion_hard_filters(
+                identifier=f"{variant_name}/{algorithm}/seed{seed}/sid{structural_id}",
+                runtime_mode=runtime_mode,
+                hard_filters=hard_filters,
+                total_return=fallback_total_return,
+                metrics_agg=metrics_agg,
+                payload=dict(metrics_source),
+            )
+            if passed:
+                filtered_diffusion_raw.append(raw_item)
+            elif reason is not None:
+                diffusion_rejections.append(reason)
+        diffusion_raw = filtered_diffusion_raw
+
+        filtered_non_diffusion_raw: list[dict[str, Any]] = []
+        for raw_item in non_diffusion_raw:
+            variant_name = str(raw_item["variant"])
+            algorithm = _normalize_algorithm_name(str(raw_item["algorithm"]))
+            seed = int(raw_item["seed"])
+            structural_id = int(raw_item["structural_id"])
+            trial_payload = trial_index.get((variant_name, algorithm, seed, structural_id), raw_item)
+
+            fallback_val_sharpe = float(raw_item.get("val_sharpe", trial_payload.get("val_sharpe", 0.0)))
+            fallback_total_return = float(raw_item.get("total_return", trial_payload.get("total_return", 0.0)))
+            has_raw_metrics = any(
+                key in raw_item
+                for key in ("metrics_by_fold", "metrics_agg", "val_score")
+            )
+            metrics_source = raw_item if has_raw_metrics else trial_payload
+            _, metrics_agg, _ = _build_phase3_metrics_payload(
+                dict(metrics_source),
+                fallback_val_sharpe=fallback_val_sharpe,
+                fallback_total_return=fallback_total_return,
+            )
+            passed, reason = _passes_promotion_hard_filters(
+                identifier=f"{variant_name}/{algorithm}/seed{seed}/sid{structural_id}",
+                runtime_mode=runtime_mode,
+                hard_filters=hard_filters,
+                total_return=fallback_total_return,
+                metrics_agg=metrics_agg,
+                payload=dict(metrics_source),
+            )
+            if passed:
+                filtered_non_diffusion_raw.append(raw_item)
+            elif reason is not None:
+                non_diffusion_rejections.append(reason)
+        non_diffusion_raw = filtered_non_diffusion_raw
+
     if len(diffusion_raw) < top_k_diffusion:
+        rejected_msg = ""
+        if diffusion_rejections:
+            rejected_msg = f" hard_filter_rejections={diffusion_rejections[:3]}"
         raise RuntimeError(
-            f"Need {top_k_diffusion} diffusion finalists, found {len(diffusion_raw)}.",
+            f"Need {top_k_diffusion} diffusion finalists, found {len(diffusion_raw)}.{rejected_msg}",
         )
     if len(non_diffusion_raw) < top_k_non_diffusion:
+        rejected_msg = ""
+        if non_diffusion_rejections:
+            rejected_msg = f" hard_filter_rejections={non_diffusion_rejections[:3]}"
         raise RuntimeError(
-            f"Need {top_k_non_diffusion} non-diffusion finalists, found {len(non_diffusion_raw)}.",
+            f"Need {top_k_non_diffusion} non-diffusion finalists, found {len(non_diffusion_raw)}.{rejected_msg}",
         )
 
     def materialize(raw_item: dict[str, Any], *, group: str, rank: int) -> FinalistCandidate:
@@ -4383,6 +4773,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     final_cfg = dict(config.get("final_optuna", {}))
     run_cfg = dict(config.get("run", {}))
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    hard_filters = _load_promotion_hard_filters(final_cfg)
     cv_folds_path, validation_folds = _resolve_validation_folds(
         final_cfg,
         runtime_mode=runtime_mode,
@@ -4401,6 +4792,8 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         auto_report,
         top_k_diffusion=top_k_diffusion,
         top_k_non_diffusion=top_k_non_diffusion,
+        hard_filters=hard_filters,
+        runtime_mode=runtime_mode,
     )
     if not finalists:
         raise RuntimeError("No finalists selected for final Optuna tuning.")
@@ -4602,6 +4995,27 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     promoted_models: list[dict[str, Any]] = []
     for finalist in finalists:
         best_item = best_by_finalist[finalist.finalist_id]
+        hard_passed, hard_reason = _passes_promotion_hard_filters(
+            identifier=f"{finalist.finalist_id}/trial{best_item.trial_id}",
+            runtime_mode=runtime_mode,
+            hard_filters=hard_filters,
+            total_return=best_item.total_return,
+            metrics_agg=best_item.metrics_agg,
+        )
+        if not hard_passed:
+            raise RuntimeError(
+                "Best-model promotion blocked by hard filters: "
+                f"{hard_reason}",
+            )
+        _assert_execution_constraints_for_real_promotion(
+            stage_name="Phase3 final_optuna_tuning",
+            runtime_mode=runtime_mode,
+            min_trade_notional=best_item.min_trade_notional,
+            min_weight=best_item.min_weight,
+            band_weight=best_item.band_weight,
+            band_notional=best_item.band_notional,
+            hard_filters=hard_filters,
+        )
         name_stem = (
             f"{finalist.variant.temporal}_{finalist.variant.mixer}_"
             f"{finalist.variant.execution_mapping}_{finalist.algorithm}_final"
@@ -4689,6 +5103,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "top_k_diffusion": top_k_diffusion,
             "top_k_non_diffusion": top_k_non_diffusion,
             "rule_name": "top2_vs_top2_hardcoded",
+            "hard_filters": _hard_filter_rule_payload(hard_filters),
         },
         "finalists": [
             {

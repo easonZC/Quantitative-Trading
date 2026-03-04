@@ -3,6 +3,7 @@ seed: 20260303
 
 final_optuna:
   auto_iteration_root: runs/auto_iteration
+  promotion_rules_path: conf/exec/promotion_rules.yaml
   cv_folds_path: conf/exec/cv_folds.yaml
   top_k_diffusion: 2
   top_k_non_diffusion: 2

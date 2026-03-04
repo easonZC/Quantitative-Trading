@@ -1,0 +1,11 @@
+enabled_run_modes:
+  - REAL
+
+min_total_return: 0.0
+max_drawdown_limit: 0.35
+max_turnover_limit: 0.30
+
+execution_constraints:
+  min_trade_notional: 0.0
+  min_weight: 0.0
+  require_band_weight_or_band_notional: true

@@ -3,6 +3,7 @@ runner: extract_baseline_models
 promotion:
   matrix_root: runs/matrix
   output_dir: baseline_models
+  promotion_rules_path: conf/exec/promotion_rules.yaml
   group_by: temporal
   top_k_per_group: 1
   min_val_sharpe: 0.0
