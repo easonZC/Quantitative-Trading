@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from src.train import (
     FinalistCandidate,
     MatrixVariant,
@@ -174,7 +176,72 @@ def test_select_final_optuna_finalists_reads_champions_and_trial_payload(tmp_pat
     assert finalists[0].variant.signature == "PatchTST-None-EntmaxHard"
     assert finalists[0].algorithm == "diffusion_ql"
     assert finalists[0].logit_scale == 5.0
+    assert finalists[0].metrics_by_fold[0]["fold_id"] == "fold_1"
+    assert finalists[0].metrics_agg["n_folds"] == 1
+    assert finalists[0].val_score == finalists[0].val_sharpe
     assert finalists[1].model_overrides["mixer"]["pool"] == "sum"
+
+
+def test_select_final_optuna_finalists_rejects_non_top2_rule(tmp_path: Path) -> None:
+    ckpt = tmp_path / "m.pt"
+    ckpt.write_text("ckpt", encoding="utf-8")
+    auto_report = {
+        "champions": {
+            "diffusion": [
+                {
+                    "variant": "PatchTST-None-EntmaxHard",
+                    "algorithm": "diffusion_ql",
+                    "seed": 11,
+                    "structural_id": 1,
+                    "val_sharpe": 1.7,
+                    "checkpoint_path": str(ckpt),
+                },
+                {
+                    "variant": "TCN-DeepSets-EntmaxHard",
+                    "algorithm": "dtql",
+                    "seed": 12,
+                    "structural_id": 2,
+                    "val_sharpe": 1.4,
+                    "checkpoint_path": str(ckpt),
+                },
+            ],
+            "non_diffusion": [
+                {
+                    "variant": "Mamba-Attn-EntmaxHard",
+                    "algorithm": "ppo",
+                    "seed": 21,
+                    "structural_id": 1,
+                    "val_sharpe": 1.6,
+                    "checkpoint_path": str(ckpt),
+                },
+                {
+                    "variant": "PatchTST-None-EntmaxHard",
+                    "algorithm": "sac",
+                    "seed": 22,
+                    "structural_id": 1,
+                    "val_sharpe": 1.2,
+                    "checkpoint_path": str(ckpt),
+                },
+            ],
+        },
+        "trials": [
+            {
+                "variant": "PatchTST-None-EntmaxHard",
+                "algorithm": "diffusion_ql",
+                "seed": 11,
+                "structural_id": 1,
+                "val_sharpe": 1.7,
+                "total_return": 0.03,
+                "checkpoint_path": str(ckpt),
+            },
+        ],
+    }
+    with pytest.raises(ValueError, match="Top-2 diffusion vs Top-2 non-diffusion"):
+        select_final_optuna_finalists(
+            auto_report,
+            top_k_diffusion=1,
+            top_k_non_diffusion=2,
+        )
 
 
 def test_build_final_optuna_trial_specs_keeps_base_candidate_in_dry_run() -> None:

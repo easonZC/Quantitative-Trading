@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from src.train import (
     AutoIterationTrialResult,
     MatrixVariant,
@@ -150,3 +152,68 @@ def test_select_structural_champions_keeps_top_two_diffusion_and_non_diffusion()
 
     assert [item.val_sharpe for item in champions["diffusion"]] == [1.6, 1.1]
     assert [item.val_sharpe for item in champions["non_diffusion"]] == [1.7, 1.2]
+
+
+def test_select_structural_champions_rejects_non_top2_rule() -> None:
+    variant = MatrixVariant(temporal="TCN", mixer="DeepSets", execution_mapping="EntmaxHard")
+    results = [
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="diffusion_ql",
+            seed=1,
+            structural_id=1,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.0,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/d1.pt"),
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="dtql",
+            seed=2,
+            structural_id=2,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=0.9,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/d2.pt"),
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="sac",
+            seed=3,
+            structural_id=3,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.1,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/s1.pt"),
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="ppo",
+            seed=4,
+            structural_id=4,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.2,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/p1.pt"),
+        ),
+    ]
+
+    with pytest.raises(ValueError, match="Top-2 diffusion vs Top-2 non-diffusion"):
+        select_structural_champions(
+            results,
+            top_k_diffusion=1,
+            top_k_non_diffusion=2,
+        )

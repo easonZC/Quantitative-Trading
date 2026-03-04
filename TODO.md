@@ -115,7 +115,7 @@
     - `diffusion_candidates`: `[diffusion_ql, dtql, idql, edp]`（后两者可先标 Planned）
     - `non_diffusion_candidates`: `[sac, ppo, td3_bc, iql]`（后两者可先标 Planned）
   - Phase3 “Plug-and-play RL” 必须只从此文件读取（禁止 train.py 写死算法名）。
-- [ ] **5.3.2 Phase3 产出 Top‑2 vs Top‑2 的规则写死**
+- [x] **5.3.2 Phase3 产出 Top‑2 vs Top‑2 的规则写死**
   - `top_k_diffusion=2`、`top_k_non_diffusion=2`
   - report 必须写明：每个 finalist 属于 diffusion/non-diffusion 哪一组 + 对应 metrics_by_fold + metrics_agg + val_score。
 - [ ] **5.3.3 同步更新 MODEL_ZOO：标注哪些算法是“官方 roster”**

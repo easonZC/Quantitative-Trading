@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -74,6 +74,9 @@ SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS: set[str] = {
     "diffusion_bc_proxy",
     "diffusion_ql_proxy",
 }
+
+PHASE3_TOP_K_DIFFUSION = 2
+PHASE3_TOP_K_NON_DIFFUSION = 2
 
 
 def _resolve_project_path(path_like: str | Path) -> Path:
@@ -146,6 +149,9 @@ class FinalistCandidate:
     total_return: float
     model_overrides: dict[str, Any]
     checkpoint_path: Path
+    metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
+    metrics_agg: dict[str, Any] = field(default_factory=dict)
+    val_score: float = 0.0
 
     @property
     def finalist_id(self) -> str:
@@ -2959,12 +2965,108 @@ def _validate_diffusion_algorithm_mode(
     return normalized
 
 
+def _resolve_phase3_top2_rule(cfg: dict[str, Any], *, stage_name: str) -> tuple[int, int]:
+    configured_diffusion = int(cfg.get("top_k_diffusion", PHASE3_TOP_K_DIFFUSION))
+    configured_non_diffusion = int(cfg.get("top_k_non_diffusion", PHASE3_TOP_K_NON_DIFFUSION))
+    if (
+        configured_diffusion != PHASE3_TOP_K_DIFFUSION
+        or configured_non_diffusion != PHASE3_TOP_K_NON_DIFFUSION
+    ):
+        raise ValueError(
+            f"{stage_name} enforces Top-2 vs Top-2 finalists; "
+            f"got top_k_diffusion={configured_diffusion}, "
+            f"top_k_non_diffusion={configured_non_diffusion}.",
+        )
+    return PHASE3_TOP_K_DIFFUSION, PHASE3_TOP_K_NON_DIFFUSION
+
+
+def _build_phase3_default_metrics(
+    *,
+    val_sharpe: float,
+    total_return: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any], float]:
+    metrics_by_fold = [
+        {
+            "fold_id": "fold_1",
+            "val_sharpe": float(val_sharpe),
+            "total_return": float(total_return),
+        },
+    ]
+    metrics_agg = {
+        "n_folds": 1,
+        "val_sharpe_mean": float(val_sharpe),
+        "total_return_mean": float(total_return),
+    }
+    val_score = float(val_sharpe)
+    return metrics_by_fold, metrics_agg, val_score
+
+
+def _build_phase3_metrics_payload(
+    payload: dict[str, Any],
+    *,
+    fallback_val_sharpe: float,
+    fallback_total_return: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any], float]:
+    metrics_by_fold_raw = payload.get("metrics_by_fold")
+    normalized_metrics_by_fold: list[dict[str, Any]] = []
+    if isinstance(metrics_by_fold_raw, list):
+        for idx, item in enumerate(metrics_by_fold_raw, start=1):
+            if not isinstance(item, dict):
+                continue
+            normalized_metrics_by_fold.append(
+                {
+                    "fold_id": str(item.get("fold_id", f"fold_{idx}")),
+                    "val_sharpe": float(item.get("val_sharpe", fallback_val_sharpe)),
+                    "total_return": float(item.get("total_return", fallback_total_return)),
+                },
+            )
+
+    if not normalized_metrics_by_fold:
+        return _build_phase3_default_metrics(
+            val_sharpe=fallback_val_sharpe,
+            total_return=fallback_total_return,
+        )
+
+    sharpe_values = [float(item["val_sharpe"]) for item in normalized_metrics_by_fold]
+    total_return_values = [float(item["total_return"]) for item in normalized_metrics_by_fold]
+    computed_metrics_agg = {
+        "n_folds": len(normalized_metrics_by_fold),
+        "val_sharpe_mean": float(np.mean(sharpe_values)),
+        "total_return_mean": float(np.mean(total_return_values)),
+    }
+
+    metrics_agg_raw = payload.get("metrics_agg")
+    if isinstance(metrics_agg_raw, dict):
+        normalized_metrics_agg = dict(metrics_agg_raw)
+    else:
+        normalized_metrics_agg = {}
+    normalized_metrics_agg.setdefault("n_folds", computed_metrics_agg["n_folds"])
+    normalized_metrics_agg.setdefault("val_sharpe_mean", computed_metrics_agg["val_sharpe_mean"])
+    normalized_metrics_agg.setdefault("total_return_mean", computed_metrics_agg["total_return_mean"])
+
+    val_score = float(payload.get("val_score", normalized_metrics_agg["val_sharpe_mean"]))
+    return normalized_metrics_by_fold, normalized_metrics_agg, val_score
+
+
+def _score_for_phase3(payload: dict[str, Any]) -> float:
+    if "val_score" in payload:
+        return float(payload["val_score"])
+    return float(payload.get("val_sharpe", float("-inf")))
+
+
 def select_structural_champions(
     results: list[AutoIterationTrialResult],
     *,
     top_k_diffusion: int,
     top_k_non_diffusion: int,
 ) -> dict[str, list[AutoIterationTrialResult]]:
+    if (
+        int(top_k_diffusion) != PHASE3_TOP_K_DIFFUSION
+        or int(top_k_non_diffusion) != PHASE3_TOP_K_NON_DIFFUSION
+    ):
+        raise ValueError(
+            "Phase3 champion selection is fixed to Top-2 diffusion vs Top-2 non-diffusion.",
+        )
     diffusion = sorted(
         [item for item in results if _is_diffusion_algorithm(item.algorithm)],
         key=lambda x: x.val_sharpe,
@@ -3590,8 +3692,10 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     if not results:
         raise RuntimeError("Structural auto-iteration did not produce any trial results.")
 
-    top_k_diffusion = int(auto_cfg.get("top_k_diffusion", 2))
-    top_k_non_diffusion = int(auto_cfg.get("top_k_non_diffusion", 2))
+    top_k_diffusion, top_k_non_diffusion = _resolve_phase3_top2_rule(
+        auto_cfg,
+        stage_name="Phase3 structural_auto_iteration",
+    )
     champions = select_structural_champions(
         results,
         top_k_diffusion=top_k_diffusion,
@@ -3599,45 +3703,57 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     )
     best_overall = max(results, key=lambda x: x.val_sharpe)
 
-    report_trials = [
-        {
+    report_trials = []
+    for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True):
+        metrics_by_fold, metrics_agg, val_score = _build_phase3_default_metrics(
+            val_sharpe=item.val_sharpe,
+            total_return=item.total_return,
+        )
+        report_trials.append(
+            {
+                "variant": item.variant.signature,
+                "algorithm": item.algorithm,
+                "seed": item.seed,
+                "structural_id": item.structural_id,
+                "logit_scale": item.logit_scale,
+                "cash_scale": item.cash_scale,
+                "topk": item.topk,
+                "val_sharpe": item.val_sharpe,
+                "total_return": item.total_return,
+                "metrics_by_fold": metrics_by_fold,
+                "metrics_agg": metrics_agg,
+                "val_score": val_score,
+                "checkpoint_path": str(item.checkpoint_path),
+                "model_overrides": item.model_overrides,
+            },
+        )
+
+    def _champion_item_payload(item: AutoIterationTrialResult, *, group: str) -> dict[str, Any]:
+        metrics_by_fold, metrics_agg, val_score = _build_phase3_default_metrics(
+            val_sharpe=item.val_sharpe,
+            total_return=item.total_return,
+        )
+        return {
+            "group": group,
             "variant": item.variant.signature,
             "algorithm": item.algorithm,
             "seed": item.seed,
             "structural_id": item.structural_id,
-            "logit_scale": item.logit_scale,
-            "cash_scale": item.cash_scale,
-            "topk": item.topk,
             "val_sharpe": item.val_sharpe,
             "total_return": item.total_return,
+            "metrics_by_fold": metrics_by_fold,
+            "metrics_agg": metrics_agg,
+            "val_score": val_score,
             "checkpoint_path": str(item.checkpoint_path),
-            "model_overrides": item.model_overrides,
         }
-        for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True)
-    ]
+
     champions_payload = {
         "diffusion": [
-            {
-                "variant": item.variant.signature,
-                "algorithm": item.algorithm,
-                "seed": item.seed,
-                "structural_id": item.structural_id,
-                "val_sharpe": item.val_sharpe,
-                "total_return": item.total_return,
-                "checkpoint_path": str(item.checkpoint_path),
-            }
+            _champion_item_payload(item, group="diffusion")
             for item in champions["diffusion"]
         ],
         "non_diffusion": [
-            {
-                "variant": item.variant.signature,
-                "algorithm": item.algorithm,
-                "seed": item.seed,
-                "structural_id": item.structural_id,
-                "val_sharpe": item.val_sharpe,
-                "total_return": item.total_return,
-                "checkpoint_path": str(item.checkpoint_path),
-            }
+            _champion_item_payload(item, group="non_diffusion")
             for item in champions["non_diffusion"]
         ],
     }
@@ -3656,6 +3772,11 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             "enabled_statuses": rl_candidates["enabled_statuses"],
             "diffusion_candidates": rl_candidates["diffusion_candidates"],
             "non_diffusion_candidates": rl_candidates["non_diffusion_candidates"],
+        },
+        "selection_rule": {
+            "top_k_diffusion": top_k_diffusion,
+            "top_k_non_diffusion": top_k_non_diffusion,
+            "rule_name": "top2_vs_top2_hardcoded",
         },
         "algorithms": algorithm_names,
         "n_trials": len(results),
@@ -3752,6 +3873,13 @@ def select_final_optuna_finalists(
     top_k_diffusion: int,
     top_k_non_diffusion: int,
 ) -> list[FinalistCandidate]:
+    if (
+        int(top_k_diffusion) != PHASE3_TOP_K_DIFFUSION
+        or int(top_k_non_diffusion) != PHASE3_TOP_K_NON_DIFFUSION
+    ):
+        raise ValueError(
+            "Phase3 finalist selection is fixed to Top-2 diffusion vs Top-2 non-diffusion.",
+        )
     trials = list(auto_report.get("trials", []))
     if not trials:
         raise RuntimeError("Auto-iteration report has empty trials; cannot select final Optuna candidates.")
@@ -3773,13 +3901,13 @@ def select_final_optuna_finalists(
     if top_k_diffusion > 0 and not diffusion_raw:
         diffusion_raw = sorted(
             [item for item in trials if _is_diffusion_algorithm(str(item.get("algorithm", "")))],
-            key=lambda x: float(x.get("val_sharpe", float("-inf"))),
+            key=_score_for_phase3,
             reverse=True,
         )
     if top_k_non_diffusion > 0 and not non_diffusion_raw:
         non_diffusion_raw = sorted(
             [item for item in trials if not _is_diffusion_algorithm(str(item.get("algorithm", "")))],
-            key=lambda x: float(x.get("val_sharpe", float("-inf"))),
+            key=_score_for_phase3,
             reverse=True,
         )
 
@@ -3830,6 +3958,19 @@ def select_final_optuna_finalists(
             ),
         )
 
+        fallback_val_sharpe = float(raw_item.get("val_sharpe", trial_payload.get("val_sharpe", 0.0)))
+        fallback_total_return = float(raw_item.get("total_return", trial_payload.get("total_return", 0.0)))
+        has_raw_metrics = any(
+            key in raw_item
+            for key in ("metrics_by_fold", "metrics_agg", "val_score")
+        )
+        metrics_source = raw_item if has_raw_metrics else trial_payload
+        metrics_by_fold, metrics_agg, val_score = _build_phase3_metrics_payload(
+            dict(metrics_source),
+            fallback_val_sharpe=fallback_val_sharpe,
+            fallback_total_return=fallback_total_return,
+        )
+
         return FinalistCandidate(
             group=group,
             rank=rank,
@@ -3844,10 +3985,13 @@ def select_final_optuna_finalists(
             logit_scale=logit_scale,
             cash_scale=cash_scale,
             topk=topk,
-            val_sharpe=float(raw_item.get("val_sharpe", trial_payload.get("val_sharpe", 0.0))),
-            total_return=float(raw_item.get("total_return", trial_payload.get("total_return", 0.0))),
+            val_sharpe=fallback_val_sharpe,
+            total_return=fallback_total_return,
             model_overrides=model_overrides,
             checkpoint_path=checkpoint_path,
+            metrics_by_fold=metrics_by_fold,
+            metrics_agg=metrics_agg,
+            val_score=val_score,
         )
 
     finalists: list[FinalistCandidate] = []
@@ -4056,8 +4200,10 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     with report_path.open("r", encoding="utf-8") as fp:
         auto_report = json.load(fp)
 
-    top_k_diffusion = int(final_cfg.get("top_k_diffusion", 2))
-    top_k_non_diffusion = int(final_cfg.get("top_k_non_diffusion", 2))
+    top_k_diffusion, top_k_non_diffusion = _resolve_phase3_top2_rule(
+        final_cfg,
+        stage_name="Phase3 final_optuna_tuning",
+    )
     finalists = select_final_optuna_finalists(
         auto_report,
         top_k_diffusion=top_k_diffusion,
@@ -4260,6 +4406,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "group_rank": finalist.rank,
             "variant": finalist.variant.signature,
             "algorithm": finalist.algorithm,
+            "metrics_by_fold": finalist.metrics_by_fold,
+            "metrics_agg": finalist.metrics_agg,
+            "val_score": finalist.val_score,
             "seed": best_item.seed,
             "trial_id": best_item.trial_id,
             "val_sharpe": best_item.val_sharpe,
@@ -4286,31 +4435,39 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             f"dst={destination}",
         )
 
-    report_trials = [
-        {
-            "finalist_id": item.finalist.finalist_id,
-            "group": item.finalist.group,
-            "variant": item.finalist.variant.signature,
-            "algorithm": item.finalist.algorithm,
-            "trial_id": item.trial_id,
-            "seed": item.seed,
-            "logit_scale": item.logit_scale,
-            "cash_scale": item.cash_scale,
-            "topk": item.topk,
-            "lookback": item.lookback,
-            "band_weight": item.band_weight,
-            "band_notional": item.band_notional,
-            "min_trade_notional": item.min_trade_notional,
-            "min_weight": item.min_weight,
-            "rl_overrides": item.rl_overrides,
-            "temporal_override": item.temporal_override,
-            "mixer_override": item.mixer_override,
-            "val_sharpe": item.val_sharpe,
-            "total_return": item.total_return,
-            "checkpoint_path": str(item.checkpoint_path),
-        }
-        for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True)
-    ]
+    report_trials = []
+    for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True):
+        metrics_by_fold, metrics_agg, val_score = _build_phase3_default_metrics(
+            val_sharpe=item.val_sharpe,
+            total_return=item.total_return,
+        )
+        report_trials.append(
+            {
+                "finalist_id": item.finalist.finalist_id,
+                "group": item.finalist.group,
+                "variant": item.finalist.variant.signature,
+                "algorithm": item.finalist.algorithm,
+                "trial_id": item.trial_id,
+                "seed": item.seed,
+                "logit_scale": item.logit_scale,
+                "cash_scale": item.cash_scale,
+                "topk": item.topk,
+                "lookback": item.lookback,
+                "band_weight": item.band_weight,
+                "band_notional": item.band_notional,
+                "min_trade_notional": item.min_trade_notional,
+                "min_weight": item.min_weight,
+                "rl_overrides": item.rl_overrides,
+                "temporal_override": item.temporal_override,
+                "mixer_override": item.mixer_override,
+                "val_sharpe": item.val_sharpe,
+                "total_return": item.total_return,
+                "metrics_by_fold": metrics_by_fold,
+                "metrics_agg": metrics_agg,
+                "val_score": val_score,
+                "checkpoint_path": str(item.checkpoint_path),
+            },
+        )
     report_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
@@ -4318,6 +4475,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "selection_rule": {
             "top_k_diffusion": top_k_diffusion,
             "top_k_non_diffusion": top_k_non_diffusion,
+            "rule_name": "top2_vs_top2_hardcoded",
         },
         "finalists": [
             {
@@ -4330,6 +4488,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 "structural_id": finalist.structural_id,
                 "source_val_sharpe": finalist.val_sharpe,
                 "source_total_return": finalist.total_return,
+                "metrics_by_fold": finalist.metrics_by_fold,
+                "metrics_agg": finalist.metrics_agg,
+                "val_score": finalist.val_score,
                 "source_checkpoint_path": str(finalist.checkpoint_path),
             }
             for finalist in finalists
