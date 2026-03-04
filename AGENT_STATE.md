@@ -5,7 +5,7 @@
 > 2. **禁止自造任务**：你只负责解决当前的具体目标。当目标达成，立刻停止。严禁为了显示工作量而自己主动发散去检查其他代码！
 
 ## 当前正在攻克的 TODO
-- Phase 4 - 4.6 成果总结 (Results Conclusion)（已完成）
+**Phase 5 - 审计纠错与结构重构 (Audit, Refactor & REAL Re-run)**
 
 ## 工作进度草稿 / Checkpoints
 - 开始新的自动化流程
@@ -28,4 +28,4 @@
 - 2026-03-03: 完成 Phase 4 的 `4.6 成果总结 (Results Conclusion)`，重写 `README.md` 形成全链路脉络文档（目标、架构纪律、目录结构、Phase 0-4 里程碑、关键结果、运行命令与报告索引）；同步勾选 `TODO.md` 对应任务并执行 `pytest -q` (36 passed, 2 skipped)。
 
 ## 接下来的任务 (Next Actions)
-- TODO.md 主线任务已全部完成，等待下一轮指令。
+- Follow TODO.md Phase 5
