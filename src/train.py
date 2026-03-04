@@ -808,15 +808,18 @@ def _infer_manifest_window(config: dict[str, Any], *, dry_run: bool) -> tuple[st
 
 def _resolve_run_mode(config: dict[str, Any], *, dry_run: bool) -> str:
     run_cfg = dict(config.get("run", {}))
+    env_cfg = dict(config.get("env", {}))
+    use_tiny_data = bool(env_cfg.get("use_tiny_data", False))
+
     explicit_mode = run_cfg.get("run_mode")
     if explicit_mode is not None:
         mode = str(explicit_mode).strip().upper()
         if mode not in {"SMOKE", "REAL"}:
             raise ValueError(f"Unsupported run mode: {explicit_mode}")
+        if mode == "REAL" and use_tiny_data:
+            raise ValueError("REAL mode forbids env.use_tiny_data=true")
         return mode
 
-    env_cfg = dict(config.get("env", {}))
-    use_tiny_data = bool(env_cfg.get("use_tiny_data", False))
     return "SMOKE" if dry_run or use_tiny_data else "REAL"
 
 
@@ -840,6 +843,8 @@ def _hydrate_manifest(
     ).strip().upper()
     if resolved_mode not in {"SMOKE", "REAL"}:
         raise ValueError(f"Unsupported run mode: {resolved_mode}")
+    if resolved_mode == "REAL" and bool(env_cfg.get("use_tiny_data", False)):
+        raise ValueError("REAL mode forbids env.use_tiny_data=true")
     hydrated["run_mode"] = resolved_mode
     hydrated["dry_run"] = bool(hydrated.get("dry_run", dry_run))
 
@@ -960,6 +965,7 @@ def run_tcn_sac_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
     Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
+    _resolve_run_mode(config, dry_run=dry_run)
 
     import torch
     from gymnasium import spaces
@@ -1143,6 +1149,7 @@ def run_tcn_bc_pretrain(config: dict[str, Any], *, dry_run: bool) -> None:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
     Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
+    _resolve_run_mode(config, dry_run=dry_run)
 
     import torch
     import torch.nn.functional as F
@@ -5952,6 +5959,7 @@ def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
     config = _load_config(args.config)
+    _resolve_run_mode(config, dry_run=bool(args.dry_run))
     runner = str(config.get("runner", "tcn_sac_sanity")).strip().lower()
     if runner == "tcn_sac_sanity":
         run_tcn_sac_sanity(config=config, dry_run=bool(args.dry_run))

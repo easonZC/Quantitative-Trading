@@ -52,7 +52,7 @@
   - **SMOKE（冒烟测试）**：快速验证配置/shape/训练不崩（允许 `--dry-run`、允许 `env.use_tiny_data=true`），**禁止晋级**到 `baseline_models/` 与 `best_models/`。
   - **REAL（正式训练/验证）**：严格走真实数据与 walk-forward folds（禁止 `env.use_tiny_data=true`），**允许晋级**。
   - **DoD**：所有 report JSON 必须包含：`run_mode, dry_run, data_version, start_date, end_date, lookback, trading_days_per_year, seed, git_sha`。
-- [ ] **5.0.2 REAL 安全阀：REAL 运行时禁止 tiny_data**
+- [x] **5.0.2 REAL 安全阀：REAL 运行时禁止 tiny_data**
   - 若 `run_mode==REAL` 且 `env.use_tiny_data==true` → 直接 raise（防误跑）。
   - **DoD**：新增测试 `tests/test_real_mode_forbids_tiny.py`。
 - [ ] **5.0.3 “不得发明模型/算法名”规则（MODEL_ZOO 优先）**
