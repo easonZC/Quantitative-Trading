@@ -122,7 +122,7 @@
   - 在 MODEL_ZOO 增加 “Phase 3 RL Roster (Do not improvise)” 小节，明确仅允许使用 `rl_candidates.yaml` 列出的 keys。
 
 ### 5.4 Walk-forward（REAL 必须执行）：folds、聚合、可复现
-- [ ] **5.4.1 新增 folds 配置 `conf/exec/cv_folds.yaml`（Expanding Window）**
+- [x] **5.4.1 新增 folds 配置 `conf/exec/cv_folds.yaml`（Expanding Window）**
   - 至少 4 折：每折包含 `train_end, val_start, val_end`。
 - [ ] **5.4.2 Env 支持 episode 起止日期（不改变 lookback 可引用更早历史）**
   - 在 `src/envs/stock_env.py` 增加 `episode_start_date/episode_end_date` 控制 episode 边界。
