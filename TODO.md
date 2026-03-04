@@ -170,7 +170,7 @@
   - **DoD**：`src/train.py` 行数 < 500；不包含模型/指标/回测实现。
 - [x] **5.7.2 conf 分层恢复**
   - 落地：`conf/data/ conf/env/ conf/model/ conf/exec/ conf/train/`（不要再只有 conf/train 有用）。
-- [ ] **5.7.3 CI/Tests 最低集（必须全部通过）**
+- [x] **5.7.3 CI/Tests 最低集（必须全部通过）**
   - `tests/test_real_mode_forbids_tiny.py`
   - `tests/test_phase4_requires_model_inference.py`
   - `tests/test_registry_matches_model_zoo.py`
