@@ -1584,7 +1584,7 @@ def _run_single_matrix_trial(
     from stable_baselines3.common.vec_env import DummyVecEnv
 
     from src.envs import StockEnv
-    from src.policies import wrap_online_policy
+    from src.policies import load_policy
 
     _set_seed(seed)
     torch.manual_seed(seed)
@@ -1687,7 +1687,7 @@ def _run_single_matrix_trial(
     finally:
         vec_env.close()
 
-    eval_policy = wrap_online_policy("sac", model)
+    eval_policy = load_policy("sac", checkpoint_path=None, meta={"model": model})
     val_sharpe, total_return = _evaluate_matrix_policy(
         eval_policy,
         env_kwargs=env_kwargs,
@@ -2483,7 +2483,7 @@ def _run_single_structural_sb3_trial(
     from stable_baselines3.common.vec_env import DummyVecEnv
 
     from src.envs import StockEnv
-    from src.policies import wrap_online_policy
+    from src.policies import load_policy
 
     algorithm = _normalize_algorithm_name(algorithm)
     _set_seed(seed)
@@ -2615,7 +2615,7 @@ def _run_single_structural_sb3_trial(
     finally:
         vec_env.close()
 
-    eval_policy = wrap_online_policy(algorithm, model)
+    eval_policy = load_policy(algorithm, checkpoint_path=None, meta={"model": model})
     val_sharpe, total_return = _evaluate_matrix_policy(
         eval_policy,
         env_kwargs=env_kwargs,

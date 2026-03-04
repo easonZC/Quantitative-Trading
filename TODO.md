@@ -64,7 +64,7 @@
   - **DoD**：`src/rl_agents/__init__.py` 必须能列出已实现 agent keys（与 MODEL_ZOO 对齐）。
 
 ### 5.1 可信推理链路：Phase4/PhaseB/Production 必须加载 best_models 推理
-- [ ] **5.1.1 引入统一 PolicyLoader（唯一入口）**
+- [x] **5.1.1 引入统一 PolicyLoader（唯一入口）**
   - 新增目录：`src/policies/`
   - 必须实现：
     - `src/policies/base.py`：`Policy.predict(obs)->action`
