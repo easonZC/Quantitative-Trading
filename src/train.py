@@ -1112,6 +1112,8 @@ def _build_env_kwargs(
         "band_weight": float(env_cfg.get("band_weight", 0.0)),
         "band_notional": float(env_cfg.get("band_notional", 0.0)),
         "min_trade_notional": float(env_cfg.get("min_trade_notional", 0.0)),
+        "episode_start_date": env_cfg.get("episode_start_date"),
+        "episode_end_date": env_cfg.get("episode_end_date"),
     }
 
 

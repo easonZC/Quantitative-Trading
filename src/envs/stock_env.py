@@ -71,6 +71,8 @@ class StockEnv(_EnvBase):
         band_weight: float = 0.01,
         band_notional: float = 50.0,
         min_trade_notional: float = 25.0,
+        episode_start_date: str | pd.Timestamp | None = None,
+        episode_end_date: str | pd.Timestamp | None = None,
     ) -> None:
         if spaces is None:
             raise ImportError("gymnasium is required to instantiate StockEnv")
@@ -109,7 +111,12 @@ class StockEnv(_EnvBase):
             self._prepare_data()
         )
 
-        self.num_steps = len(self._calendar)
+        self._episode_start_index, self._episode_end_index = _resolve_episode_bounds(
+            self._calendar,
+            episode_start_date=episode_start_date,
+            episode_end_date=episode_end_date,
+        )
+        self.num_steps = self._episode_end_index - self._episode_start_index + 1
         self.num_assets = len(self._tickers)
         self.num_features = self._feature_cube.shape[-1]
         self.num_macro = self._macro.shape[-1]
@@ -183,10 +190,10 @@ class StockEnv(_EnvBase):
         if gym is not None:
             super().reset(seed=seed)
 
-        start_index = 0
+        start_index = self._episode_start_index
         if options and "start_index" in options:
             start_index = int(options["start_index"])
-        start_index = max(0, min(start_index, self.num_steps - 1))
+        start_index = max(self._episode_start_index, min(start_index, self._episode_end_index))
 
         self._t = start_index
         self._cash = self.initial_cash
@@ -201,6 +208,8 @@ class StockEnv(_EnvBase):
             "date": self._calendar[self._t],
             "nav": self._last_nav,
             "execution_mode": self.execution_mode,
+            "episode_start_date": self._calendar[self._episode_start_index],
+            "episode_end_date": self._calendar[self._episode_end_index],
         }
         return observation, info
 
@@ -208,7 +217,7 @@ class StockEnv(_EnvBase):
         self,
         action_t: np.ndarray,
     ) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, Any]]:
-        if self._t >= self.num_steps:
+        if self._t > self._episode_end_index:
             raise RuntimeError("Episode already finished; call reset() before step().")
 
         action = np.asarray(action_t, dtype=np.float32)
@@ -248,9 +257,9 @@ class StockEnv(_EnvBase):
         self._last_nav = nav_after_trade
 
         self._t += 1
-        terminated = self._t >= self.num_steps
+        terminated = self._t > self._episode_end_index
         truncated = False
-        obs_index = min(self._t, self.num_steps - 1)
+        obs_index = min(self._t, self._episode_end_index)
 
         info = {
             "date": date_t,
@@ -691,6 +700,65 @@ def _read_table(path: str | Path) -> pd.DataFrame:
     if table_path.suffix.lower() == ".parquet":
         return pd.read_parquet(table_path)
     return pd.read_csv(table_path)
+
+
+def _normalize_optional_date(
+    value: str | pd.Timestamp | None,
+    *,
+    field_name: str,
+) -> pd.Timestamp | None:
+    if value is None:
+        return None
+    parsed = pd.Timestamp(value)
+    if pd.isna(parsed):
+        raise ValueError(f"{field_name} is invalid: {value!r}")
+    if parsed.tzinfo is not None:
+        parsed = parsed.tz_convert(None)
+    return parsed.normalize()
+
+
+def _resolve_episode_bounds(
+    calendar: pd.DatetimeIndex,
+    *,
+    episode_start_date: str | pd.Timestamp | None,
+    episode_end_date: str | pd.Timestamp | None,
+) -> tuple[int, int]:
+    if len(calendar) == 0:
+        raise ValueError("calendar must contain at least one date")
+
+    start_idx = 0
+    end_idx = len(calendar) - 1
+
+    parsed_start = _normalize_optional_date(
+        episode_start_date,
+        field_name="episode_start_date",
+    )
+    if parsed_start is not None:
+        start_candidates = np.flatnonzero(calendar >= parsed_start)
+        if start_candidates.size == 0:
+            raise ValueError(
+                f"episode_start_date={parsed_start.date()} is after available data end={calendar[-1].date()}",
+            )
+        start_idx = int(start_candidates[0])
+
+    parsed_end = _normalize_optional_date(
+        episode_end_date,
+        field_name="episode_end_date",
+    )
+    if parsed_end is not None:
+        end_candidates = np.flatnonzero(calendar <= parsed_end)
+        if end_candidates.size == 0:
+            raise ValueError(
+                f"episode_end_date={parsed_end.date()} is before available data start={calendar[0].date()}",
+            )
+        end_idx = int(end_candidates[-1])
+
+    if start_idx > end_idx:
+        raise ValueError(
+            f"episode_start_date={calendar[start_idx].date()} is after episode_end_date={calendar[end_idx].date()}",
+        )
+
+    return start_idx, end_idx
 
 
 def _sparse_simplex(logits: np.ndarray) -> np.ndarray:
