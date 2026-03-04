@@ -1,3 +1,9 @@
+includes:
+  - conf/data/sp100_adj.yaml
+  - conf/env/intraday_baseline.yaml
+  - conf/exec/lean_local.yaml
+  - conf/exec/moomoo_fee.yaml
+
 runner: four_track_lean_final_backtest
 seed: 20260303
 
@@ -16,34 +22,5 @@ backtest:
   dry_run_max_steps: 40
   dry_run_max_tracks: 2
 
-env:
-  use_tiny_data: false
-  execution_mode: INTRADAY
-  lookback: 20
-  initial_cash: 4000.0
-  constituents_path: data/base/sp100_constituents_history.parquet
-  universe_path: data/base/sp100_superset_cleaned.csv
-  ohlcv_dir: data/base/ohlcv/adj
-  macro_path: data/features/macro/merged_macro_features.parquet
-  intraday_snapshot_path: data/intraday/adj/snapshot_1545_adj.parquet
-  intraday_exec_path: data/intraday/adj/exec_sequence_adj_v2.parquet
-  universe_col: symbol
-  min_weight: 0.01
-  band_weight: 0.01
-  band_notional: 50.0
-  min_trade_notional: 25.0
-  commission_bps: 0.0
-  slippage_bps: 5.0
-  sec_fee_rate: 0.0
-  sec_fee_min: 0.0
-  taf_per_share: 0.000195
-  taf_min: 0.01
-  taf_max: 9.79
-
-lean:
-  root_dir: Lean
-
 run:
   output_dir: runs/reports
-  fee_schedule_id: Moomoo_US_2025_08
-  data_version: sp100_adj_v1

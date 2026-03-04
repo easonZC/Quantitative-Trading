@@ -274,16 +274,70 @@ def _append_local_deps() -> None:
             sys.path.insert(0, fallback_str)
 
 
-def _load_config(path: str | Path) -> dict[str, Any]:
-    config_path = _resolve_project_path(path)
+def _deep_merge_mappings(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = copy.deepcopy(base)
+    for key, value in override.items():
+        base_value = merged.get(key)
+        if isinstance(base_value, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_mappings(base_value, value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _resolve_config_include_path(include_path: str, *, parent_path: Path) -> Path:
+    include = Path(include_path)
+    if include.is_absolute():
+        return include
+
+    relative_to_parent = (parent_path / include).resolve()
+    if relative_to_parent.exists():
+        return relative_to_parent
+
+    return _resolve_project_path(include).resolve()
+
+
+def _load_config(
+    path: str | Path,
+    *,
+    _loading_stack: tuple[Path, ...] = (),
+) -> dict[str, Any]:
+    config_path = _resolve_project_path(path).resolve()
     if not config_path.exists():
         raise FileNotFoundError(f"Config file does not exist: {config_path}")
+    if config_path in _loading_stack:
+        chain = " -> ".join([*(str(item) for item in _loading_stack), str(config_path)])
+        raise ValueError(f"Config include cycle detected: {chain}")
 
     with config_path.open("r", encoding="utf-8") as fp:
-        config = yaml.safe_load(fp) or {}
-    if not isinstance(config, dict):
+        raw_config = yaml.safe_load(fp) or {}
+    if not isinstance(raw_config, dict):
         raise ValueError("Config root must be a mapping/dict.")
-    return config
+
+    include_items_raw: list[Any] = []
+    for include_key in ("includes", "defaults"):
+        if include_key in raw_config:
+            include_payload = raw_config.pop(include_key)
+            if include_payload is None:
+                continue
+            if not isinstance(include_payload, list):
+                raise ValueError(f"Config key `{include_key}` must be a list of include paths.")
+            include_items_raw.extend(include_payload)
+
+    merged_config: dict[str, Any] = {}
+    next_stack = (*_loading_stack, config_path)
+    for include_item in include_items_raw:
+        if isinstance(include_item, dict):
+            include_path_raw = include_item.get("path")
+        else:
+            include_path_raw = include_item
+        if include_path_raw is None:
+            raise ValueError(f"Config include in {config_path} is missing path.")
+        include_path = _resolve_config_include_path(str(include_path_raw), parent_path=config_path.parent)
+        included_config = _load_config(include_path, _loading_stack=next_stack)
+        merged_config = _deep_merge_mappings(merged_config, included_config)
+
+    return _deep_merge_mappings(merged_config, raw_config)
 
 
 def _to_optional_float(value: Any) -> float | None:

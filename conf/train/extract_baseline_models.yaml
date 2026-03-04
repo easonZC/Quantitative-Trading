@@ -1,3 +1,6 @@
+includes:
+  - conf/exec/moomoo_fee.yaml
+
 runner: extract_baseline_models
 
 promotion:

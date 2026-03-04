@@ -1,16 +1,16 @@
+includes:
+  - conf/data/sp100_phase_b_raw.yaml
+  - conf/env/pseudo_moc_baseline.yaml
+  - conf/exec/lean_local.yaml
+  - conf/exec/moomoo_fee.yaml
+  - conf/exec/price_stage_b.yaml
+
 runner: phase_b_paper_trading
 seed: 20260303
 
 input:
   four_track_root: runs/reports
   friction_root: runs/friction_calibration
-
-price:
-  price_regime: stage_b
-  price_mode_train: adjusted
-  price_mode_bt: raw
-  price_mode_exec: raw
-  lean_data_normalization_mode: raw
 
 paper:
   start_date: "2025-01-02"
@@ -24,34 +24,5 @@ paper:
   dry_run_end_date: "2023-12-29"
   dry_run_max_steps: 40
 
-env:
-  use_tiny_data: false
-  execution_mode: PSEUDO_MOC_FRACTIONAL
-  lookback: 20
-  initial_cash: 4000.0
-  constituents_path: data/base/sp100_constituents_history.parquet
-  universe_path: data/base/sp100_superset_cleaned.csv
-  ohlcv_dir: data/base/ohlcv/adj
-  macro_path: data/features/macro/merged_macro_features.parquet
-  intraday_snapshot_path: data/intraday/raw/snapshot_1545.parquet
-  intraday_exec_path: data/intraday/raw/exec_sequence_v2.parquet
-  universe_col: symbol
-  min_weight: 0.01
-  band_weight: 0.01
-  band_notional: 50.0
-  min_trade_notional: 25.0
-  commission_bps: 0.0
-  slippage_bps: 5.0
-  sec_fee_rate: 0.0
-  sec_fee_min: 0.0
-  taf_per_share: 0.000195
-  taf_min: 0.01
-  taf_max: 9.79
-
-lean:
-  root_dir: Lean
-
 run:
   output_dir: runs/paper_trading
-  fee_schedule_id: Moomoo_US_2025_08
-  data_version: sp100_phase_b_raw_v1

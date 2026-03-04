@@ -1,3 +1,9 @@
+includes:
+  - conf/data/tiny_synth.yaml
+  - conf/env/eod_smoke.yaml
+  - conf/model/matrix_core.yaml
+  - conf/exec/moomoo_fee.yaml
+
 runner: final_optuna_tuning
 seed: 20260303
 
@@ -10,61 +16,7 @@ final_optuna:
   best_models_dir: best_models
 
 env:
-  use_tiny_data: true
-  tiny_days: 24
-  execution_mode: EOD
-  lookback: 8
-  initial_cash: 4000.0
-  universe_col: symbol
-  min_weight: 0.0
-  band_weight: 0.0
-  band_notional: 0.0
-  min_trade_notional: 0.0
-  commission_bps: 0.0
-  slippage_bps: 5.0
-  sec_fee_rate: 0.0
-  sec_fee_min: 0.0
-  taf_per_share: 0.0
-  taf_min: 0.0
-  taf_max: 0.0
   topk: 15
-
-model:
-  tcn:
-    channels: [32, 32, 32, 32]
-    kernel_size: 2
-    dropout: 0.2
-  mamba:
-    encoder_impl: fallback_gru
-    fallback_gru:
-      d_model: 64
-      d_conv: 4
-      n_layers: 2
-      dropout: 0.1
-    mamba_ssm:
-      d_model: 64
-      d_state: 16
-      d_conv: 4
-      expand: 2
-      n_layers: 2
-      dropout: 0.1
-  patchtst:
-    d_model: 64
-    patch_len: 8
-    stride: 4
-    n_heads: 4
-    num_layers: 2
-    dropout: 0.1
-    max_patches: 64
-  mixer_attn:
-    n_heads: 4
-    num_layers: 1
-    dropout: 0.1
-  mixer_deepsets:
-    hidden_dim: 64
-    num_layers: 1
-    pool: mean
-    dropout: 0.1
 
 search:
   max_trials_per_model: 4

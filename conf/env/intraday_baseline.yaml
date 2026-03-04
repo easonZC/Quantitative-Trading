@@ -1,0 +1,16 @@
+env:
+  execution_mode: INTRADAY
+  lookback: 20
+  initial_cash: 4000.0
+  universe_col: symbol
+  min_weight: 0.01
+  band_weight: 0.01
+  band_notional: 50.0
+  min_trade_notional: 25.0
+  commission_bps: 0.0
+  slippage_bps: 5.0
+  sec_fee_rate: 0.0
+  sec_fee_min: 0.0
+  taf_per_share: 0.000195
+  taf_min: 0.01
+  taf_max: 9.79
