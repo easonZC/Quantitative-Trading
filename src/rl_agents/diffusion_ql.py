@@ -9,6 +9,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from src.data import read_offline_dataset
+
 from .base import OfflineRLAgent, OfflineRLDataset, Observation, ObservationBatch
 
 
@@ -276,11 +278,12 @@ class DiffusionQLAgent(OfflineRLAgent):
 
     def fit(
         self,
-        dataset: OfflineRLDataset,
+        dataset_path: str | Path,
         *,
         epochs: int,
         batch_size: int,
     ) -> float:
+        dataset: OfflineRLDataset = read_offline_dataset(dataset_path)
         obs_tensor = self._to_tensor_obs(dataset["observations"])
         next_obs_tensor = self._to_tensor_obs(dataset["next_observations"])
         action_tensor = torch.as_tensor(

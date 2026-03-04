@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from .base import OfflineRLAgent, OfflineRLDataset, Observation
+from .base import OfflineRLAgent, Observation
 
 
 class IDQLAgent(OfflineRLAgent):
@@ -14,12 +14,12 @@ class IDQLAgent(OfflineRLAgent):
 
     def fit(
         self,
-        dataset: OfflineRLDataset,
+        dataset_path: str | Path,
         *,
         epochs: int,
         batch_size: int,
     ) -> float:
-        _ = dataset, epochs, batch_size
+        _ = dataset_path, epochs, batch_size
         raise NotImplementedError("IDQLAgent is planned but not implemented yet.")
 
     def predict(

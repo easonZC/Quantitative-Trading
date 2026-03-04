@@ -3097,55 +3097,57 @@ def _collect_behavior_dataset_for_diffusion(
     *,
     env_kwargs: dict[str, Any],
     seed: int,
-) -> dict[str, Any]:
+) -> list[
+    tuple[
+        dict[str, np.ndarray],
+        np.ndarray,
+        float,
+        dict[str, np.ndarray],
+        bool,
+        dict[str, Any],
+    ]
+]:
     from src.envs import StockEnv
 
     env = StockEnv(**env_kwargs)
-    obs_buffer: dict[str, list[np.ndarray]] = {}
-    next_obs_buffer: dict[str, list[np.ndarray]] = {}
-    action_buffer: list[np.ndarray] = []
-    reward_buffer: list[float] = []
-    done_buffer: list[float] = []
+    transitions: list[
+        tuple[
+            dict[str, np.ndarray],
+            np.ndarray,
+            float,
+            dict[str, np.ndarray],
+            bool,
+            dict[str, Any],
+        ]
+    ] = []
     try:
         obs, _ = env.reset(seed=seed)
-        obs_buffer = {key: [] for key in obs}
-        next_obs_buffer = {key: [] for key in obs}
 
         while True:
-            for key, value in obs.items():
-                obs_buffer[key].append(np.asarray(value, dtype=np.float32))
-
             target_weights = build_equal_weight_target(obs["tradeable_mask"])
             expert_action = np.clip(2.0 * target_weights - 1.0, -1.0, 1.0).astype(np.float32)
-            action_buffer.append(expert_action)
 
-            next_obs, reward, terminated, truncated, _ = env.step(expert_action)
-            for key, value in next_obs.items():
-                next_obs_buffer[key].append(np.asarray(value, dtype=np.float32))
-            reward_buffer.append(float(reward))
-            done_buffer.append(float(bool(terminated or truncated)))
+            next_obs, reward, terminated, truncated, info = env.step(expert_action)
+            done = bool(terminated or truncated)
+            transition = (
+                {key: np.asarray(value, dtype=np.float32).copy() for key, value in obs.items()},
+                np.asarray(expert_action, dtype=np.float32).copy(),
+                float(reward),
+                {key: np.asarray(value, dtype=np.float32).copy() for key, value in next_obs.items()},
+                done,
+                dict(info),
+            )
+            transitions.append(transition)
             obs = next_obs
-            if terminated or truncated:
+            if done:
                 break
     finally:
         env.close()
 
-    if not action_buffer:
+    if not transitions:
         raise RuntimeError("Diffusion dataset collection returned zero samples.")
 
-    return {
-        "observations": {
-            key: np.stack(values, axis=0).astype(np.float32)
-            for key, values in obs_buffer.items()
-        },
-        "actions": np.stack(action_buffer, axis=0).astype(np.float32),
-        "rewards": np.asarray(reward_buffer, dtype=np.float32),
-        "next_observations": {
-            key: np.stack(values, axis=0).astype(np.float32)
-            for key, values in next_obs_buffer.items()
-        },
-        "dones": np.asarray(done_buffer, dtype=np.float32),
-    }
+    return transitions
 
 
 def _run_single_diffusion_trial(
@@ -3170,6 +3172,7 @@ def _run_single_diffusion_trial(
 
     import torch
 
+    from src.data import read_offline_dataset, transitions_to_offline_dataset, write_offline_dataset
     from src.rl_agents import get_rl_agent_class
 
     _set_seed(seed)
@@ -3191,10 +3194,23 @@ def _run_single_diffusion_trial(
         topk=topk,
     )
 
-    dataset = _collect_behavior_dataset_for_diffusion(
+    transitions = _collect_behavior_dataset_for_diffusion(
         env_kwargs=env_kwargs,
         seed=seed,
     )
+    dataset_path = (
+        run_dir
+        / "offline_datasets"
+        / (
+            f"{variant.signature}_{normalized_algorithm}_sid{structural_id}_seed{seed}"
+            "_rollout_dataset.npz"
+        )
+    )
+    write_offline_dataset(
+        transitions_to_offline_dataset(transitions),
+        dataset_path,
+    )
+    dataset = read_offline_dataset(dataset_path)
     observations = dict(dataset["observations"])
     x_shape = np.asarray(observations["x_adj"], dtype=np.float32).shape
     input_features = int(x_shape[-1])
@@ -3257,7 +3273,7 @@ def _run_single_diffusion_trial(
 
     agent = agent_cls(**agent_kwargs)
     recon_loss = agent.fit(
-        dataset,
+        dataset_path,
         epochs=epochs,
         batch_size=batch_size,
     )
@@ -3303,6 +3319,7 @@ def _run_single_diffusion_trial(
             "val_sharpe": val_sharpe,
             "total_return": total_return,
             "recon_mse": recon_loss,
+            "offline_dataset_path": str(dataset_path),
             "config": checkpoint_cfg,
             "model_cfg": model_cfg,
         },

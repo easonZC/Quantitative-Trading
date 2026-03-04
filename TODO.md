@@ -105,7 +105,7 @@
     - 要么改名为 `diffusion_bc_proxy` 并限制 `run_mode==SMOKE`
     - 要么彻底从晋级链路移除（REAL 禁止）
   - **DoD**：REAL 模式的 diffusion 候选必须来自真 `diffusion_ql`/`dtql`（非 proxy）。
-- [ ] **5.2.3 Offline Dataset 统一格式（Diffusion/OfflineRL 都要用）**
+- [x] **5.2.3 Offline Dataset 统一格式（Diffusion/OfflineRL 都要用）**
   - 新增 `src/data/offline_dataset.py`：把 env rollout 转成 `(s, a, r, s', done, info)`，支持序列化（parquet/npz）。
   - **DoD**：Diffusion‑QL/DTQL 的 `fit()` 必须只依赖 dataset 文件（不依赖在线 env 交互）。
 

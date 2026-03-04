@@ -4,20 +4,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from typing import TypedDict
 
 import numpy as np
 
+from src.data import OfflineRLDataset
+
 Observation = Mapping[str, np.ndarray]
 ObservationBatch = Mapping[str, np.ndarray]
-
-
-class OfflineRLDataset(TypedDict):
-    observations: ObservationBatch
-    actions: np.ndarray
-    rewards: np.ndarray
-    next_observations: ObservationBatch
-    dones: np.ndarray
 
 
 class OfflineRLAgent(ABC):
@@ -26,7 +19,7 @@ class OfflineRLAgent(ABC):
     @abstractmethod
     def fit(
         self,
-        dataset: OfflineRLDataset,
+        dataset_path: str | Path,
         *,
         epochs: int,
         batch_size: int,
