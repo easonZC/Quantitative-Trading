@@ -1,6 +1,7 @@
 from .encoders import (
     BaseTemporalEncoder,
-    MambaTemporalEncoder,
+    GatedConvGRUTemporalEncoder,
+    MambaSSMTemporalEncoder,
     PatchTSTTemporalEncoder,
     TCNTemporalEncoder,
 )
@@ -18,8 +19,9 @@ __all__ = [
     "BaseTemporalEncoder",
     "CrossAssetAttentionMixer",
     "DeepSetsMixer",
+    "GatedConvGRUTemporalEncoder",
     "IdentityCrossAssetMixer",
-    "MambaTemporalEncoder",
+    "MambaSSMTemporalEncoder",
     "PatchTSTTemporalEncoder",
     "TCNTemporalEncoder",
 ]

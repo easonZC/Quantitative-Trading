@@ -4,14 +4,20 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from src.models.encoders import MambaTemporalEncoder, PatchTSTTemporalEncoder
+from src.models.encoders import GatedConvGRUTemporalEncoder, PatchTSTTemporalEncoder
 from src.models.mixers import CrossAssetAttentionMixer, DeepSetsMixer
 
 
 def test_additional_temporal_encoders_output_b_n_d() -> None:
     x = torch.randn(2, 3, 8, 5)
 
-    mamba = MambaTemporalEncoder(input_features=5, d_model=32, d_conv=4, n_layers=2, dropout=0.0)
+    fallback = GatedConvGRUTemporalEncoder(
+        input_features=5,
+        d_model=32,
+        d_conv=4,
+        n_layers=2,
+        dropout=0.0,
+    )
     patchtst = PatchTSTTemporalEncoder(
         input_features=5,
         d_model=32,
@@ -22,7 +28,7 @@ def test_additional_temporal_encoders_output_b_n_d() -> None:
         dropout=0.0,
     )
 
-    assert mamba(x).shape == (2, 3, 32)
+    assert fallback(x).shape == (2, 3, 32)
     assert patchtst(x).shape == (2, 3, 32)
 
 

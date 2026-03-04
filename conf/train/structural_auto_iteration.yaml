@@ -35,10 +35,19 @@ model:
     kernel_size: 2
     dropout: 0.2
   mamba:
-    d_model: 64
-    d_conv: 4
-    n_layers: 2
-    dropout: 0.1
+    encoder_impl: fallback_gru
+    fallback_gru:
+      d_model: 64
+      d_conv: 4
+      n_layers: 2
+      dropout: 0.1
+    mamba_ssm:
+      d_model: 64
+      d_state: 16
+      d_conv: 4
+      expand: 2
+      n_layers: 2
+      dropout: 0.1
   patchtst:
     d_model: 64
     patch_len: 8

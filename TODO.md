@@ -84,7 +84,7 @@
 ### 5.2 真模型落地（必须在全量重跑前完成）：真 Mamba + 真 Diffusion RL
 > 目的：保证后续 “REAL walk-forward 全量重跑” 只跑一次就把真模型纳入候选池。
 
-- [ ] **5.2.1 Mamba 命名纠错 + 真 Mamba-SSM 编码器落地**
+- [x] **5.2.1 Mamba 命名纠错 + 真 Mamba-SSM 编码器落地**
   - 将现有 `src/models/encoders/mamba_encoder.py`（GRU fallback 风格）重命名为：
     - `src/models/encoders/gated_conv_gru_encoder.py`
     - 并修所有引用（含 config 与 registry key）

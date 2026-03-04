@@ -5,12 +5,12 @@ from torch import Tensor, nn
 from .base_temporal_encoder import BaseTemporalEncoder
 
 
-class MambaTemporalEncoder(BaseTemporalEncoder):
+class GatedConvGRUTemporalEncoder(BaseTemporalEncoder):
     """
-    Lightweight Mamba-style encoder fallback.
+    Lightweight temporal encoder fallback for smoke-mode Mamba slots.
 
-    The project keeps the matrix slot as "Mamba" even when `mamba_ssm` is not
-    installed by using a gated sequence model with linear-time complexity.
+    This is intentionally named by its actual architecture (`gated_conv_gru`)
+    to avoid confusing it with the true `mamba-ssm` implementation.
     """
 
     def __init__(

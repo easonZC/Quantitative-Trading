@@ -26,7 +26,8 @@
 registry_ids:
   encoder:
     - tcn
-    - mamba
+    - mamba_ssm
+    - fallback_gru
     - patchtst
   mixer:
     - none

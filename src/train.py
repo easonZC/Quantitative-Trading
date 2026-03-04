@@ -25,8 +25,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 TEMPORAL_ENCODER_REGISTRY: dict[str, str] = {
     "TCN": "tcn",
-    "Mamba": "mamba",
+    "Mamba": "mamba_ssm",
     "PatchTST": "patchtst",
+}
+
+MAMBA_ENCODER_IMPL_REGISTRY: set[str] = {
+    "mamba_ssm",
+    "fallback_gru",
 }
 
 CROSS_ASSET_MIXER_REGISTRY: dict[str, str] = {
@@ -54,8 +59,10 @@ STRUCTURAL_ALGORITHM_OFFSETS: dict[str, int] = {
 
 
 def get_runtime_registry_ids() -> dict[str, set[str]]:
+    encoder_keys = set(TEMPORAL_ENCODER_REGISTRY.values())
+    encoder_keys.update(MAMBA_ENCODER_IMPL_REGISTRY)
     return {
-        "encoder": set(TEMPORAL_ENCODER_REGISTRY.values()),
+        "encoder": encoder_keys,
         "mixer": set(CROSS_ASSET_MIXER_REGISTRY.values()),
         "mapping": set(EXECUTION_MAPPING_REGISTRY.values()),
         "rl_agent": set(RL_AGENT_REGISTRY.values()),
@@ -1717,12 +1724,53 @@ def _build_temporal_encoder(
     *,
     input_features: int,
     model_cfg: dict[str, Any],
+    run_mode: str | None = None,
 ) -> Any:
     from src.models.encoders import (
-        MambaTemporalEncoder,
+        GatedConvGRUTemporalEncoder,
+        MambaSSMTemporalEncoder,
         PatchTSTTemporalEncoder,
         TCNTemporalEncoder,
     )
+
+    def _normalize_mode(value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = str(value).strip().upper()
+        if normalized not in {"SMOKE", "REAL"}:
+            raise ValueError(f"Unsupported run mode for encoder build: {value}")
+        return normalized
+
+    def _resolve_impl() -> str:
+        mamba_cfg = dict(model_cfg.get("mamba", {}))
+        alias = {
+            "mamba": "mamba_ssm",
+            "gru": "fallback_gru",
+            "gated_conv_gru": "fallback_gru",
+            "gated_conv_gru_encoder": "fallback_gru",
+        }
+        impl_raw = mamba_cfg.get("encoder_impl")
+        normalized_mode = _normalize_mode(run_mode)
+        if impl_raw is None:
+            if normalized_mode == "SMOKE":
+                return "fallback_gru"
+            return "mamba_ssm"
+        impl_key = alias.get(str(impl_raw).strip().lower(), str(impl_raw).strip().lower())
+        if impl_key not in MAMBA_ENCODER_IMPL_REGISTRY:
+            valid = ", ".join(sorted(MAMBA_ENCODER_IMPL_REGISTRY))
+            raise ValueError(
+                f"Unsupported mamba.encoder_impl='{impl_raw}'. Expected one of: {valid}",
+            )
+        return impl_key
+
+    def _resolve_impl_cfg(impl_key: str) -> dict[str, Any]:
+        mamba_cfg = dict(model_cfg.get("mamba", {}))
+        nested_raw = mamba_cfg.get(impl_key, {})
+        nested = dict(nested_raw) if isinstance(nested_raw, dict) else {}
+        for field in ("d_model", "d_state", "d_conv", "expand", "n_layers", "dropout"):
+            if field in mamba_cfg and field not in nested:
+                nested[field] = mamba_cfg[field]
+        return nested
 
     if temporal_name == "TCN":
         tcn_cfg = dict(model_cfg.get("tcn", {}))
@@ -1733,14 +1781,35 @@ def _build_temporal_encoder(
             dropout=float(tcn_cfg.get("dropout", 0.2)),
         )
     if temporal_name == "Mamba":
-        mamba_cfg = dict(model_cfg.get("mamba", {}))
-        return MambaTemporalEncoder(
+        impl_key = _resolve_impl()
+        impl_cfg = _resolve_impl_cfg(impl_key)
+        if impl_key == "fallback_gru":
+            return GatedConvGRUTemporalEncoder(
+                input_features=input_features,
+                d_model=int(impl_cfg.get("d_model", 64)),
+                d_conv=int(impl_cfg.get("d_conv", 4)),
+                n_layers=int(impl_cfg.get("n_layers", 2)),
+                dropout=float(impl_cfg.get("dropout", 0.1)),
+            )
+
+        encoder = MambaSSMTemporalEncoder(
             input_features=input_features,
-            d_model=int(mamba_cfg.get("d_model", 64)),
-            d_conv=int(mamba_cfg.get("d_conv", 4)),
-            n_layers=int(mamba_cfg.get("n_layers", 2)),
-            dropout=float(mamba_cfg.get("dropout", 0.1)),
+            d_model=int(impl_cfg.get("d_model", 64)),
+            d_state=int(impl_cfg.get("d_state", 16)),
+            d_conv=int(impl_cfg.get("d_conv", 4)),
+            expand=int(impl_cfg.get("expand", 2)),
+            n_layers=int(impl_cfg.get("n_layers", 2)),
+            dropout=float(impl_cfg.get("dropout", 0.1)),
         )
+        print(
+            "MAMBA_SSM_CONFIG "
+            f"mamba_ssm_version={encoder.mamba_ssm_version} "
+            f"d_model={int(impl_cfg.get('d_model', 64))} "
+            f"d_state={int(impl_cfg.get('d_state', 16))} "
+            f"d_conv={int(impl_cfg.get('d_conv', 4))} "
+            f"expand={int(impl_cfg.get('expand', 2))}",
+        )
+        return encoder
     if temporal_name == "PatchTST":
         patch_cfg = dict(model_cfg.get("patchtst", {}))
         return PatchTSTTemporalEncoder(
@@ -1878,6 +1947,7 @@ def _run_single_matrix_trial(
 
     _set_seed(seed)
     torch.manual_seed(seed)
+    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
 
     fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
     topk = _resolve_execution_topk(variant.execution_mapping, env_cfg)
@@ -1912,6 +1982,7 @@ def _run_single_matrix_trial(
                 temporal_name=temporal_name,
                 input_features=input_features,
                 model_cfg=model_cfg_local,
+                run_mode=runtime_mode,
             )
             d_model = int(temporal.output_dim)
             features_dim = int((2 * d_model) + macro_dim + w_prev_dim + w_prev_dim)
@@ -2414,7 +2485,17 @@ def _infer_temporal_output_dim(
     if temporal == "Mamba":
         if "d_model" in temporal_cfg:
             return int(temporal_cfg["d_model"])
-        return int(dict(model_cfg.get("mamba", {})).get("d_model", 64))
+        mamba_cfg = dict(model_cfg.get("mamba", {}))
+        impl_raw = str(mamba_cfg.get("encoder_impl", "mamba_ssm")).strip().lower()
+        impl_key = {
+            "mamba": "mamba_ssm",
+            "gru": "fallback_gru",
+            "gated_conv_gru": "fallback_gru",
+        }.get(impl_raw, impl_raw)
+        nested = mamba_cfg.get(impl_key, {})
+        if isinstance(nested, dict) and "d_model" in nested:
+            return int(nested["d_model"])
+        return int(mamba_cfg.get("d_model", 64))
     if temporal == "PatchTST":
         if "d_model" in temporal_cfg:
             return int(temporal_cfg["d_model"])
@@ -2658,6 +2739,26 @@ def _apply_structural_overrides(
         model_cfg["tcn"] = tcn_cfg
     elif variant.temporal == "Mamba":
         mamba_cfg = dict(model_cfg.get("mamba", {}))
+        impl_raw = str(mamba_cfg.get("encoder_impl", "mamba_ssm")).strip().lower()
+        impl_key = {
+            "mamba": "mamba_ssm",
+            "gru": "fallback_gru",
+            "gated_conv_gru": "fallback_gru",
+        }.get(impl_raw, impl_raw)
+        if impl_key not in MAMBA_ENCODER_IMPL_REGISTRY:
+            impl_key = "mamba_ssm"
+        nested_raw = mamba_cfg.get(impl_key, {})
+        nested_cfg = dict(nested_raw) if isinstance(nested_raw, dict) else {}
+        nested_cfg.update(
+            {
+                "d_model": int(temporal_override["d_model"]),
+                "d_conv": int(temporal_override["d_conv"]),
+                "n_layers": int(temporal_override["n_layers"]),
+                "dropout": float(temporal_override["dropout"]),
+            },
+        )
+        mamba_cfg["encoder_impl"] = impl_key
+        mamba_cfg[impl_key] = nested_cfg
         mamba_cfg.update(
             {
                 "d_model": int(temporal_override["d_model"]),
@@ -2778,6 +2879,7 @@ def _run_single_structural_sb3_trial(
     algorithm = _normalize_algorithm_name(algorithm)
     _set_seed(seed)
     torch.manual_seed(seed)
+    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
 
     fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
     env_kwargs = _build_env_kwargs(
@@ -2811,6 +2913,7 @@ def _run_single_structural_sb3_trial(
                 temporal_name=temporal_name,
                 input_features=input_features,
                 model_cfg=model_cfg_local,
+                run_mode=runtime_mode,
             )
             d_model = int(temporal.output_dim)
             features_dim = int((2 * d_model) + macro_dim + w_prev_dim + w_prev_dim)
@@ -3005,6 +3108,7 @@ def _run_single_diffusion_proxy_trial(
     _set_seed(seed)
     torch.manual_seed(seed)
     device = torch.device("cpu")
+    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
 
     fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
     env_kwargs = _build_env_kwargs(
@@ -3037,6 +3141,7 @@ def _run_single_diffusion_proxy_trial(
         temporal_name=variant.temporal,
         input_features=input_features,
         model_cfg=model_cfg,
+        run_mode=runtime_mode,
     )
     d_model = int(temporal.output_dim)
     mixer = _build_cross_asset_mixer(
