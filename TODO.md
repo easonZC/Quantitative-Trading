@@ -127,7 +127,7 @@
 - [x] **5.4.2 Env 支持 episode 起止日期（不改变 lookback 可引用更早历史）**
   - 在 `src/envs/stock_env.py` 增加 `episode_start_date/episode_end_date` 控制 episode 边界。
   - **DoD**：测试 `tests/test_env_episode_bounds.py`：收益统计只发生在 episode 边界内。
-- [ ] **5.4.3 所有 REAL 训练/验证产出 metrics_by_fold**
+- [x] **5.4.3 所有 REAL 训练/验证产出 metrics_by_fold**
   - Phase2 matrix（REAL）、Phase3 auto-iteration（REAL）、Phase3 final tuning（REAL）都必须：
     - 每折跑 val → `metrics_by_fold`
     - 聚合成 `metrics_agg` + `val_score`

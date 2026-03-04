@@ -4,6 +4,7 @@ seed: 20260303
 auto_iteration:
   baseline_report_path: baseline_models/baseline_report.json
   rl_candidates_path: conf/exec/rl_candidates.yaml
+  cv_folds_path: conf/exec/cv_folds.yaml
   top_architectures: 3
   top_k_diffusion: 2
   top_k_non_diffusion: 2

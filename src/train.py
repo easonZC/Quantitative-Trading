@@ -117,6 +117,9 @@ class MatrixTrialResult:
     val_sharpe: float
     total_return: float
     checkpoint_path: Path
+    metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
+    metrics_agg: dict[str, Any] = field(default_factory=dict)
+    val_score: float = 0.0
 
 
 @dataclass
@@ -132,6 +135,9 @@ class AutoIterationTrialResult:
     total_return: float
     model_overrides: dict[str, Any]
     checkpoint_path: Path
+    metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
+    metrics_agg: dict[str, Any] = field(default_factory=dict)
+    val_score: float = 0.0
 
 
 @dataclass
@@ -177,6 +183,9 @@ class FinalOptunaTrialResult:
     val_sharpe: float
     total_return: float
     checkpoint_path: Path
+    metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
+    metrics_agg: dict[str, Any] = field(default_factory=dict)
+    val_score: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1334,6 +1343,127 @@ def _compute_val_sharpe(log_returns: np.ndarray) -> float:
     return float(np.sqrt(252.0) * float(log_returns.mean()) / sigma)
 
 
+def _normalize_fold_date(value: Any, *, field: str) -> str:
+    if value is None:
+        raise ValueError(f"Fold field '{field}' is required.")
+    text = str(value).strip()
+    if not text:
+        raise ValueError(f"Fold field '{field}' is required.")
+    try:
+        return str(pd.Timestamp(text).date())
+    except Exception as exc:  # pragma: no cover - defensive parse guard
+        raise ValueError(f"Invalid fold date for '{field}': {value!r}") from exc
+
+
+def _resolve_validation_folds(
+    stage_cfg: dict[str, Any],
+    *,
+    runtime_mode: str,
+    stage_name: str,
+) -> tuple[str | None, list[dict[str, str]]]:
+    if runtime_mode != "REAL":
+        return None, []
+
+    fold_path_raw = stage_cfg.get("cv_folds_path", "conf/exec/cv_folds.yaml")
+    folds_path = _resolve_project_path(Path(str(fold_path_raw)))
+    if not folds_path.exists():
+        raise FileNotFoundError(f"{stage_name} REAL requires fold config: {folds_path}")
+
+    with folds_path.open("r", encoding="utf-8") as fp:
+        payload = yaml.safe_load(fp) or {}
+
+    folds_raw = payload.get("folds")
+    if not isinstance(folds_raw, list) or not folds_raw:
+        raise ValueError(f"{stage_name} REAL requires non-empty folds list in {folds_path}.")
+
+    normalized_folds: list[dict[str, str]] = []
+    for idx, fold in enumerate(folds_raw, start=1):
+        if not isinstance(fold, dict):
+            raise ValueError(f"{stage_name} fold entry #{idx} must be a mapping.")
+        fold_id = str(fold.get("fold_id", f"fold_{idx}"))
+        val_start = _normalize_fold_date(fold.get("val_start"), field=f"{fold_id}.val_start")
+        val_end = _normalize_fold_date(fold.get("val_end"), field=f"{fold_id}.val_end")
+        normalized_folds.append(
+            {
+                "fold_id": fold_id,
+                "val_start": val_start,
+                "val_end": val_end,
+            },
+        )
+
+    if len(normalized_folds) < 4:
+        raise ValueError(
+            f"{stage_name} REAL requires at least 4 folds, got {len(normalized_folds)} "
+            f"from {folds_path}.",
+        )
+
+    return str(folds_path), normalized_folds
+
+
+def _build_metrics_payload_from_folds(
+    metrics_by_fold: list[dict[str, Any]],
+) -> tuple[dict[str, Any], float]:
+    if not metrics_by_fold:
+        raise ValueError("metrics_by_fold cannot be empty.")
+
+    sharpe_values = [float(item["val_sharpe"]) for item in metrics_by_fold]
+    total_return_values = [float(item["total_return"]) for item in metrics_by_fold]
+    metrics_agg = {
+        "n_folds": len(metrics_by_fold),
+        "val_sharpe_mean": float(np.mean(sharpe_values)),
+        "total_return_mean": float(np.mean(total_return_values)),
+    }
+    val_score = float(metrics_agg["val_sharpe_mean"])
+    return metrics_agg, val_score
+
+
+def _evaluate_policy_with_validation_folds(
+    policy: Any,
+    *,
+    env_kwargs: dict[str, Any],
+    seed: int,
+    validation_folds: list[dict[str, str]],
+) -> tuple[list[dict[str, Any]], dict[str, Any], float]:
+    if not validation_folds:
+        val_sharpe, total_return = _evaluate_matrix_policy(
+            policy,
+            env_kwargs=env_kwargs,
+            seed=seed,
+        )
+        metrics_by_fold = [
+            {
+                "fold_id": "fold_1",
+                "val_sharpe": float(val_sharpe),
+                "total_return": float(total_return),
+            },
+        ]
+        metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
+        return metrics_by_fold, metrics_agg, val_score
+
+    metrics_by_fold: list[dict[str, Any]] = []
+    for idx, fold in enumerate(validation_folds, start=1):
+        fold_env_kwargs = dict(env_kwargs)
+        fold_env_kwargs["episode_start_date"] = fold["val_start"]
+        fold_env_kwargs["episode_end_date"] = fold["val_end"]
+        fold_sharpe, fold_total_return = _evaluate_matrix_policy(
+            policy,
+            env_kwargs=fold_env_kwargs,
+            seed=seed + idx,
+        )
+        metrics_by_fold.append(
+            {
+                "fold_id": fold["fold_id"],
+                "val_start": fold["val_start"],
+                "val_end": fold["val_end"],
+                "val_sharpe": float(fold_sharpe),
+                "total_return": float(fold_total_return),
+            },
+        )
+
+    metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
+    return metrics_by_fold, metrics_agg, val_score
+
+
 def _resolve_execution_topk(
     execution_mapping: str,
     env_cfg: dict[str, Any],
@@ -1977,6 +2107,7 @@ def _run_single_matrix_trial(
     seed: int,
     logit_scale: float,
     cash_scale: float,
+    validation_folds: list[dict[str, str]],
     env_cfg: dict[str, Any],
     model_cfg: dict[str, Any],
     rl_cfg: dict[str, Any],
@@ -2101,11 +2232,14 @@ def _run_single_matrix_trial(
         vec_env.close()
 
     eval_policy = load_policy("sac", checkpoint_path=None, meta={"model": model})
-    val_sharpe, total_return = _evaluate_matrix_policy(
+    metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
         eval_policy,
         env_kwargs=env_kwargs,
         seed=seed + 17,
+        validation_folds=validation_folds,
     )
+    val_sharpe = float(metrics_agg["val_sharpe_mean"])
+    total_return = float(metrics_agg["total_return_mean"])
 
     checkpoint_path = run_dir / "checkpoints" / f"{variant.signature}_seed{seed}_ls{logit_scale:g}_cs{cash_scale:g}.pt"
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2118,6 +2252,9 @@ def _run_single_matrix_trial(
             "cash_scale": cash_scale,
             "val_sharpe": val_sharpe,
             "total_return": total_return,
+            "metrics_by_fold": metrics_by_fold,
+            "metrics_agg": metrics_agg,
+            "val_score": val_score,
         },
         checkpoint_path,
     )
@@ -2129,6 +2266,9 @@ def _run_single_matrix_trial(
         val_sharpe=val_sharpe,
         total_return=total_return,
         checkpoint_path=checkpoint_path,
+        metrics_by_fold=metrics_by_fold,
+        metrics_agg=metrics_agg,
+        val_score=val_score,
     )
 
 
@@ -2145,6 +2285,12 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
     rl_cfg = dict(config.get("rl", {}))
     matrix_cfg = dict(config.get("matrix", {}))
     run_cfg = dict(config.get("run", {}))
+    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    cv_folds_path, validation_folds = _resolve_validation_folds(
+        matrix_cfg,
+        runtime_mode=runtime_mode,
+        stage_name="Phase2 matrix_18_sac",
+    )
 
     variants = build_matrix_variants()
     seed_grid = [seed] if dry_run else [int(v) for v in matrix_cfg.get("seeds", [seed])]
@@ -2188,6 +2334,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
                 seed=trial_seed,
                 logit_scale=logit_scale,
                 cash_scale=cash_scale,
+                validation_folds=validation_folds,
                 env_cfg=env_cfg,
                 model_cfg=model_cfg,
                 rl_cfg=rl_cfg,
@@ -2229,6 +2376,9 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
             "cash_scale": item.cash_scale,
             "val_sharpe": item.val_sharpe,
             "total_return": item.total_return,
+            "metrics_by_fold": item.metrics_by_fold,
+            "metrics_agg": item.metrics_agg,
+            "val_score": item.val_score,
             "checkpoint_path": str(item.checkpoint_path),
         }
         for item in sorted(by_variant.values(), key=lambda x: x.val_sharpe, reverse=True)
@@ -2239,6 +2389,8 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
         "dry_run": bool(dry_run),
         "n_variants": len(variants),
         "n_trials": len(results),
+        "cv_folds_path": cv_folds_path,
+        "validation_folds": validation_folds,
         "trial_grid": {
             "seeds": seed_grid,
             "logit_scales": logit_scales,
@@ -2252,6 +2404,9 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
             "cash_scale": best_overall.cash_scale,
             "val_sharpe": best_overall.val_sharpe,
             "total_return": best_overall.total_return,
+            "metrics_by_fold": best_overall.metrics_by_fold,
+            "metrics_agg": best_overall.metrics_agg,
+            "val_score": best_overall.val_score,
             "checkpoint_path": str(best_overall.checkpoint_path),
         },
         "leaderboard": leaderboard,
@@ -2994,12 +3149,7 @@ def _build_phase3_default_metrics(
             "total_return": float(total_return),
         },
     ]
-    metrics_agg = {
-        "n_folds": 1,
-        "val_sharpe_mean": float(val_sharpe),
-        "total_return_mean": float(total_return),
-    }
-    val_score = float(val_sharpe)
+    metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
     return metrics_by_fold, metrics_agg, val_score
 
 
@@ -3100,13 +3250,14 @@ def _run_single_structural_sb3_trial(
     logit_scale: float,
     cash_scale: float,
     topk: int | None,
+    validation_folds: list[dict[str, str]],
     env_cfg: dict[str, Any],
     model_cfg: dict[str, Any],
     rl_cfg: dict[str, Any],
     tiny_paths: dict[str, Path],
     run_dir: Path,
     dry_run: bool,
-) -> tuple[float, float, Path]:
+) -> tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
     Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
@@ -3253,11 +3404,14 @@ def _run_single_structural_sb3_trial(
         vec_env.close()
 
     eval_policy = load_policy(algorithm, checkpoint_path=None, meta={"model": model})
-    val_sharpe, total_return = _evaluate_matrix_policy(
+    metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
         eval_policy,
         env_kwargs=env_kwargs,
         seed=seed + 19,
+        validation_folds=validation_folds,
     )
+    val_sharpe = float(metrics_agg["val_sharpe_mean"])
+    total_return = float(metrics_agg["total_return_mean"])
 
     checkpoint_name = (
         f"{variant.signature}_{algorithm}_sid{structural_id}_seed{seed}"
@@ -3277,11 +3431,14 @@ def _run_single_structural_sb3_trial(
             "topk": topk,
             "val_sharpe": val_sharpe,
             "total_return": total_return,
+            "metrics_by_fold": metrics_by_fold,
+            "metrics_agg": metrics_agg,
+            "val_score": val_score,
             "model_cfg": model_cfg,
         },
         checkpoint_path,
     )
-    return val_sharpe, total_return, checkpoint_path
+    return val_sharpe, total_return, checkpoint_path, metrics_by_fold, metrics_agg, val_score
 
 
 def _collect_behavior_dataset_for_diffusion(
@@ -3350,13 +3507,14 @@ def _run_single_diffusion_trial(
     logit_scale: float,
     cash_scale: float,
     topk: int | None,
+    validation_folds: list[dict[str, str]],
     env_cfg: dict[str, Any],
     model_cfg: dict[str, Any],
     rl_cfg: dict[str, Any],
     tiny_paths: dict[str, Path],
     run_dir: Path,
     dry_run: bool,
-) -> tuple[float, float, Path]:
+) -> tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
     Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
@@ -3469,11 +3627,14 @@ def _run_single_diffusion_trial(
         batch_size=batch_size,
     )
 
-    val_sharpe, total_return = _evaluate_matrix_policy(
+    metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
         agent,
         env_kwargs=env_kwargs,
         seed=seed + 19,
+        validation_folds=validation_folds,
     )
+    val_sharpe = float(metrics_agg["val_sharpe_mean"])
+    total_return = float(metrics_agg["total_return_mean"])
 
     checkpoint_name = (
         f"{variant.signature}_{normalized_algorithm}_sid{structural_id}_seed{seed}"
@@ -3509,6 +3670,9 @@ def _run_single_diffusion_trial(
             "topk": topk,
             "val_sharpe": val_sharpe,
             "total_return": total_return,
+            "metrics_by_fold": metrics_by_fold,
+            "metrics_agg": metrics_agg,
+            "val_score": val_score,
             "recon_mse": recon_loss,
             "offline_dataset_path": str(dataset_path),
             "config": checkpoint_cfg,
@@ -3516,7 +3680,7 @@ def _run_single_diffusion_trial(
         },
         checkpoint_path,
     )
-    return val_sharpe, total_return, checkpoint_path
+    return val_sharpe, total_return, checkpoint_path, metrics_by_fold, metrics_agg, val_score
 
 
 def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> None:
@@ -3550,6 +3714,11 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     algorithm_names = list(rl_candidates["enabled_algorithms"])
 
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    cv_folds_path, validation_folds = _resolve_validation_folds(
+        auto_cfg,
+        runtime_mode=runtime_mode,
+        stage_name="Phase3 structural_auto_iteration",
+    )
     deduped_algorithms: list[str] = []
     seen_algorithms: set[str] = set()
     for name in algorithm_names:
@@ -3629,7 +3798,14 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                 for algorithm in algorithm_names:
                     trial_seed = seed + baseline_idx * 1_000 + structural_id * 31 + algo_offset.get(algorithm, 17)
                     if _is_diffusion_algorithm(algorithm):
-                        val_sharpe, total_return, checkpoint_path = _run_single_diffusion_trial(
+                        (
+                            val_sharpe,
+                            total_return,
+                            checkpoint_path,
+                            metrics_by_fold,
+                            metrics_agg,
+                            val_score,
+                        ) = _run_single_diffusion_trial(
                             variant=variant,
                             algorithm=algorithm,
                             seed=trial_seed,
@@ -3637,6 +3813,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                             logit_scale=logit_scale,
                             cash_scale=cash_scale,
                             topk=topk_value,
+                            validation_folds=validation_folds,
                             env_cfg=env_cfg,
                             model_cfg=trial_model_cfg,
                             rl_cfg=rl_cfg,
@@ -3645,7 +3822,14 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                             dry_run=dry_run,
                         )
                     else:
-                        val_sharpe, total_return, checkpoint_path = _run_single_structural_sb3_trial(
+                        (
+                            val_sharpe,
+                            total_return,
+                            checkpoint_path,
+                            metrics_by_fold,
+                            metrics_agg,
+                            val_score,
+                        ) = _run_single_structural_sb3_trial(
                             variant=variant,
                             algorithm=algorithm,
                             seed=trial_seed,
@@ -3653,6 +3837,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                             logit_scale=logit_scale,
                             cash_scale=cash_scale,
                             topk=topk_value,
+                            validation_folds=validation_folds,
                             env_cfg=env_cfg,
                             model_cfg=trial_model_cfg,
                             rl_cfg=rl_cfg,
@@ -3674,6 +3859,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                             total_return=total_return,
                             model_overrides=copy.deepcopy(trial_spec),
                             checkpoint_path=checkpoint_path,
+                            metrics_by_fold=metrics_by_fold,
+                            metrics_agg=metrics_agg,
+                            val_score=val_score,
                         ),
                     )
                     print(
@@ -3707,10 +3895,6 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
 
     report_trials = []
     for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True):
-        metrics_by_fold, metrics_agg, val_score = _build_phase3_default_metrics(
-            val_sharpe=item.val_sharpe,
-            total_return=item.total_return,
-        )
         report_trials.append(
             {
                 "variant": item.variant.signature,
@@ -3722,19 +3906,15 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                 "topk": item.topk,
                 "val_sharpe": item.val_sharpe,
                 "total_return": item.total_return,
-                "metrics_by_fold": metrics_by_fold,
-                "metrics_agg": metrics_agg,
-                "val_score": val_score,
+                "metrics_by_fold": item.metrics_by_fold,
+                "metrics_agg": item.metrics_agg,
+                "val_score": item.val_score,
                 "checkpoint_path": str(item.checkpoint_path),
                 "model_overrides": item.model_overrides,
             },
         )
 
     def _champion_item_payload(item: AutoIterationTrialResult, *, group: str) -> dict[str, Any]:
-        metrics_by_fold, metrics_agg, val_score = _build_phase3_default_metrics(
-            val_sharpe=item.val_sharpe,
-            total_return=item.total_return,
-        )
         return {
             "group": group,
             "variant": item.variant.signature,
@@ -3743,9 +3923,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             "structural_id": item.structural_id,
             "val_sharpe": item.val_sharpe,
             "total_return": item.total_return,
-            "metrics_by_fold": metrics_by_fold,
-            "metrics_agg": metrics_agg,
-            "val_score": val_score,
+            "metrics_by_fold": item.metrics_by_fold,
+            "metrics_agg": item.metrics_agg,
+            "val_score": item.val_score,
             "checkpoint_path": str(item.checkpoint_path),
         }
 
@@ -3768,6 +3948,8 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         "manifest": manifest,
         "dry_run": bool(dry_run),
         "source_baseline_report": str(baseline_report_path),
+        "cv_folds_path": cv_folds_path,
+        "validation_folds": validation_folds,
         "selected_baselines": selected_baselines,
         "rl_candidates": {
             "config_path": rl_candidates["config_path"],
@@ -3789,6 +3971,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             "structural_id": best_overall.structural_id,
             "val_sharpe": best_overall.val_sharpe,
             "total_return": best_overall.total_return,
+            "metrics_by_fold": best_overall.metrics_by_fold,
+            "metrics_agg": best_overall.metrics_agg,
+            "val_score": best_overall.val_score,
             "checkpoint_path": str(best_overall.checkpoint_path),
         },
         "champions": champions_payload,
@@ -4197,6 +4382,12 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     search_cfg = dict(config.get("search", {}))
     final_cfg = dict(config.get("final_optuna", {}))
     run_cfg = dict(config.get("run", {}))
+    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    cv_folds_path, validation_folds = _resolve_validation_folds(
+        final_cfg,
+        runtime_mode=runtime_mode,
+        stage_name="Phase3 final_optuna_tuning",
+    )
 
     report_path = _resolve_auto_iteration_report_path(final_cfg)
     with report_path.open("r", encoding="utf-8") as fp:
@@ -4300,7 +4491,14 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             trial_rl_cfg[finalist.algorithm] = algo_cfg
 
             if _is_diffusion_algorithm(finalist.algorithm):
-                val_sharpe, total_return, checkpoint_path = _run_single_diffusion_trial(
+                (
+                    val_sharpe,
+                    total_return,
+                    checkpoint_path,
+                    metrics_by_fold,
+                    metrics_agg,
+                    val_score,
+                ) = _run_single_diffusion_trial(
                     variant=finalist.variant,
                     algorithm=finalist.algorithm,
                     seed=trial_seed,
@@ -4308,6 +4506,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     logit_scale=logit_scale,
                     cash_scale=cash_scale,
                     topk=topk,
+                    validation_folds=validation_folds,
                     env_cfg=trial_env_cfg,
                     model_cfg=trial_model_cfg,
                     rl_cfg=trial_rl_cfg,
@@ -4316,7 +4515,14 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     dry_run=dry_run,
                 )
             else:
-                val_sharpe, total_return, checkpoint_path = _run_single_structural_sb3_trial(
+                (
+                    val_sharpe,
+                    total_return,
+                    checkpoint_path,
+                    metrics_by_fold,
+                    metrics_agg,
+                    val_score,
+                ) = _run_single_structural_sb3_trial(
                     variant=finalist.variant,
                     algorithm=finalist.algorithm,
                     seed=trial_seed,
@@ -4324,6 +4530,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     logit_scale=logit_scale,
                     cash_scale=cash_scale,
                     topk=topk,
+                    validation_folds=validation_folds,
                     env_cfg=trial_env_cfg,
                     model_cfg=trial_model_cfg,
                     rl_cfg=trial_rl_cfg,
@@ -4350,6 +4557,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 val_sharpe=val_sharpe,
                 total_return=total_return,
                 checkpoint_path=checkpoint_path,
+                metrics_by_fold=metrics_by_fold,
+                metrics_agg=metrics_agg,
+                val_score=val_score,
             )
             results.append(result)
 
@@ -4408,9 +4618,12 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "group_rank": finalist.rank,
             "variant": finalist.variant.signature,
             "algorithm": finalist.algorithm,
-            "metrics_by_fold": finalist.metrics_by_fold,
-            "metrics_agg": finalist.metrics_agg,
-            "val_score": finalist.val_score,
+            "source_metrics_by_fold": finalist.metrics_by_fold,
+            "source_metrics_agg": finalist.metrics_agg,
+            "source_val_score": finalist.val_score,
+            "metrics_by_fold": best_item.metrics_by_fold,
+            "metrics_agg": best_item.metrics_agg,
+            "val_score": best_item.val_score,
             "seed": best_item.seed,
             "trial_id": best_item.trial_id,
             "val_sharpe": best_item.val_sharpe,
@@ -4439,10 +4652,6 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
 
     report_trials = []
     for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True):
-        metrics_by_fold, metrics_agg, val_score = _build_phase3_default_metrics(
-            val_sharpe=item.val_sharpe,
-            total_return=item.total_return,
-        )
         report_trials.append(
             {
                 "finalist_id": item.finalist.finalist_id,
@@ -4464,9 +4673,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 "mixer_override": item.mixer_override,
                 "val_sharpe": item.val_sharpe,
                 "total_return": item.total_return,
-                "metrics_by_fold": metrics_by_fold,
-                "metrics_agg": metrics_agg,
-                "val_score": val_score,
+                "metrics_by_fold": item.metrics_by_fold,
+                "metrics_agg": item.metrics_agg,
+                "val_score": item.val_score,
                 "checkpoint_path": str(item.checkpoint_path),
             },
         )
@@ -4474,6 +4683,8 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "manifest": manifest,
         "dry_run": bool(dry_run),
         "source_auto_iteration_report": str(report_path),
+        "cv_folds_path": cv_folds_path,
+        "validation_folds": validation_folds,
         "selection_rule": {
             "top_k_diffusion": top_k_diffusion,
             "top_k_non_diffusion": top_k_non_diffusion,
@@ -4506,6 +4717,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "seed": best_overall.seed,
             "val_sharpe": best_overall.val_sharpe,
             "total_return": best_overall.total_return,
+            "metrics_by_fold": best_overall.metrics_by_fold,
+            "metrics_agg": best_overall.metrics_agg,
+            "val_score": best_overall.val_score,
             "checkpoint_path": str(best_overall.checkpoint_path),
         },
         "best_by_finalist": promoted_models,
