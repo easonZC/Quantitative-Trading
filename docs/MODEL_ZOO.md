@@ -68,14 +68,29 @@ registry_ids:
 
 ## Phase 3 RL Roster (Do not improvise)
 
-**Single source of truth:** `conf/exec/rl_candidates.yaml`
+**Official roster (single source of truth):** `conf/exec/rl_candidates.yaml`
 
-- `diffusion_candidates` (must include at least): `diffusion_ql`, `dtql`  
-  - Optional planned: `idql`, `edp`
-- `non_diffusion_candidates` (recommended minimum set): `sac`, `ppo`  
-  - Optional planned (offline stronger baselines): `td3_bc`, `iql`
+### Official keys (exactly aligned with `rl_candidates.yaml`)
 
-**Rule:** Phase 3 “Plug-and-play RL” is allowed only on these keys. Any new key must be added here first + implemented + tested.
+| Group | Key | Status in roster | Official meaning |
+|---|---|---|---|
+| diffusion_candidates | `diffusion_ql` | `implemented` | ✅ Official diffusion candidate |
+| diffusion_candidates | `dtql` | `implemented` | ✅ Official diffusion candidate |
+| diffusion_candidates | `idql` | `planned` | ⏳ Official but not yet enabled by default |
+| diffusion_candidates | `edp` | `planned` | ⏳ Official but not yet enabled by default |
+| non_diffusion_candidates | `sac` | `implemented` | ✅ Official non-diffusion candidate |
+| non_diffusion_candidates | `ppo` | `implemented` | ✅ Official non-diffusion candidate |
+| non_diffusion_candidates | `td3_bc` | `planned` | ⏳ Official but not yet enabled by default |
+| non_diffusion_candidates | `iql` | `planned` | ⏳ Official but not yet enabled by default |
+
+### Activation rule (for real trial loops)
+
+- Runtime must load candidates only from `conf/exec/rl_candidates.yaml`.
+- Only keys whose `status` is included in `enabled_statuses` are activated for Phase 3 loops.
+- With current default `enabled_statuses: [implemented]`, active keys are:
+  - `diffusion_ql`, `dtql`, `sac`, `ppo`
+
+**Hard rule:** Phase 3 “Plug-and-play RL” may only use keys in this official roster. Do not improvise algorithm names in code/config/report.
 
 ## Reference Links (paper + repo + pip)
 

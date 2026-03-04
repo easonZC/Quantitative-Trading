@@ -118,7 +118,7 @@
 - [x] **5.3.2 Phase3 产出 Top‑2 vs Top‑2 的规则写死**
   - `top_k_diffusion=2`、`top_k_non_diffusion=2`
   - report 必须写明：每个 finalist 属于 diffusion/non-diffusion 哪一组 + 对应 metrics_by_fold + metrics_agg + val_score。
-- [ ] **5.3.3 同步更新 MODEL_ZOO：标注哪些算法是“官方 roster”**
+- [x] **5.3.3 同步更新 MODEL_ZOO：标注哪些算法是“官方 roster”**
   - 在 MODEL_ZOO 增加 “Phase 3 RL Roster (Do not improvise)” 小节，明确仅允许使用 `rl_candidates.yaml` 列出的 keys。
 
 ### 5.4 Walk-forward（REAL 必须执行）：folds、聚合、可复现
