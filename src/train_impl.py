@@ -38,6 +38,9 @@ _SUBPROC_THREAD_ENV_KEYS: tuple[str, ...] = (
 _SUBPROC_THREAD_CAP_ENABLE_ENV = "QTR_SUBPROC_THREAD_CAP"
 _SUBPROC_THREAD_CAP_LOG_ENV = "QTR_SUBPROC_THREAD_CAP_LOG"
 _SUBPROC_THREAD_CAP_LOGGED = False
+_TORCH_ACCEL_ENABLE_ENV = "QTR_TORCH_ACCEL_ENABLE"
+_TORCH_ACCEL_LOG_ENV = "QTR_TORCH_ACCEL_LOG"
+_TORCH_ACCEL_LOGGED = False
 
 TEMPORAL_ENCODER_REGISTRY: dict[str, str] = {
     "TCN": "tcn",
@@ -138,6 +141,7 @@ class MatrixTrialResult:
     metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
     metrics_agg: dict[str, Any] = field(default_factory=dict)
     val_score: float = 0.0
+    deploy_trained: bool = True
 
 
 @dataclass(frozen=True)
@@ -505,6 +509,73 @@ def _configure_subproc_thread_cap(
             f"cap_torch_threads={int(cap_torch_threads)} "
             f"torch_num_threads={torch_num_threads} "
             f"torch_num_interop_threads={torch_num_interop_threads}",
+            flush=True,
+        )
+
+
+def _configure_torch_runtime_acceleration(
+    *,
+    context: str,
+    resolved_device: str,
+) -> None:
+    global _TORCH_ACCEL_LOGGED
+
+    if not _env_flag(_TORCH_ACCEL_ENABLE_ENV, default=True):
+        return
+
+    token = str(resolved_device).strip().lower()
+    if token in {"gpu"}:
+        token = "cuda"
+    if token in {"auto", "default"}:
+        token = _preferred_torch_device()
+    if not (token == "cuda" or token.startswith("cuda:")):
+        return
+
+    try:
+        import torch
+    except Exception:
+        return
+    if not bool(torch.cuda.is_available()):
+        return
+
+    allow_tf32_matmul = "na"
+    allow_tf32_cudnn = "na"
+    cudnn_benchmark = "na"
+    matmul_precision = "na"
+    try:
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = True
+            allow_tf32_matmul = str(int(bool(torch.backends.cuda.matmul.allow_tf32)))
+    except Exception:
+        pass
+    try:
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
+            allow_tf32_cudnn = str(int(bool(torch.backends.cudnn.allow_tf32)))
+            cudnn_benchmark = str(int(bool(torch.backends.cudnn.benchmark)))
+    except Exception:
+        pass
+    try:
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+            if hasattr(torch, "get_float32_matmul_precision"):
+                matmul_precision = str(torch.get_float32_matmul_precision())
+            else:
+                matmul_precision = "high"
+    except Exception:
+        pass
+
+    if not _TORCH_ACCEL_LOGGED and _env_flag(_TORCH_ACCEL_LOG_ENV, default=False):
+        _TORCH_ACCEL_LOGGED = True
+        print(
+            "TORCH_ACCEL_CONFIG "
+            f"context={context} "
+            f"device={resolved_device} "
+            f"allow_tf32_matmul={allow_tf32_matmul} "
+            f"allow_tf32_cudnn={allow_tf32_cudnn} "
+            f"cudnn_benchmark={cudnn_benchmark} "
+            f"float32_matmul_precision={matmul_precision}",
             flush=True,
         )
 
@@ -1047,17 +1118,67 @@ def _resolve_parallel_trial_workers(
     *,
     matrix_cfg: dict[str, Any],
     runtime_mode: str,
+    rl_cfg: dict[str, Any] | None = None,
 ) -> int:
     raw = matrix_cfg.get("parallel_trials", 1)
     if raw is None:
         return 1
 
+    effective_cores = _detect_effective_cpu_cores()
+    if effective_cores is None:
+        effective_cores = float(os.cpu_count() or 1)
+    max_workers_by_cpu = max(1, int(math.floor(effective_cores)))
+
+    max_workers_cap_raw = matrix_cfg.get("parallel_trials_max")
+    if max_workers_cap_raw is not None:
+        try:
+            max_workers_cap = int(max_workers_cap_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"matrix.parallel_trials_max expects integer or null, got {max_workers_cap_raw!r}",
+            ) from exc
+        if max_workers_cap < 1:
+            raise ValueError(f"matrix.parallel_trials_max must be >= 1, got {max_workers_cap}")
+        max_workers_by_cpu = min(max_workers_by_cpu, max_workers_cap)
+
     token = str(raw).strip().lower()
-    if token in {"auto", "max"}:
-        effective_cores = _detect_effective_cpu_cores()
-        if effective_cores is None:
-            effective_cores = float(os.cpu_count() or 1)
-        workers = max(1, int(math.floor(effective_cores)) - 1)
+    if token in {"auto", "max", "autotune"}:
+        candidate_values = [int(value) for value in _as_list(matrix_cfg.get("parallel_trials_candidates", [3, 6, 9]))]
+        normalized_candidates = sorted({value for value in candidate_values if value >= 1})
+        if not normalized_candidates:
+            normalized_candidates = [max_workers_by_cpu]
+        feasible = [value for value in normalized_candidates if value <= max_workers_by_cpu]
+        if not feasible:
+            feasible = [max_workers_by_cpu]
+
+        use_cuda = False
+        if runtime_mode == "REAL":
+            try:
+                resolved_device = _resolve_torch_device(
+                    runtime_mode=runtime_mode,
+                    rl_cfg=rl_cfg or {},
+                    stage_name="matrix_18_sac.parallel_trials",
+                )
+                normalized_device = str(resolved_device).strip().lower()
+                use_cuda = normalized_device == "cuda" or normalized_device.startswith("cuda:")
+            except Exception:
+                use_cuda = False
+
+        default_target = 0.75 if use_cuda else 0.90
+        target_util = float(matrix_cfg.get("parallel_trials_target_utilization", default_target))
+        target_util = min(max(target_util, 0.10), 1.00)
+        target_workers = max(1, int(round(effective_cores * target_util)))
+        workers = min(feasible, key=lambda value: (abs(value - target_workers), -value))
+        print(
+            "MATRIX_PARALLEL_AUTOTUNE "
+            f"effective_cores={effective_cores:.2f} "
+            f"use_cuda={int(use_cuda)} "
+            f"target_util={target_util:.2f} "
+            f"target_workers={target_workers} "
+            f"candidates={feasible} "
+            f"selected={workers}",
+            flush=True,
+        )
     else:
         try:
             workers = int(raw)
@@ -1065,6 +1186,7 @@ def _resolve_parallel_trial_workers(
             raise ValueError(f"matrix.parallel_trials expects integer/auto, got {raw!r}") from exc
         if workers < 1:
             raise ValueError(f"matrix.parallel_trials must be >= 1, got {workers}")
+        workers = min(workers, max_workers_by_cpu)
 
     if runtime_mode != "REAL":
         workers = min(workers, 2)
@@ -1087,7 +1209,8 @@ def _log_matrix_trial_done(
         f"cash_scale={result.cash_scale:.2f} "
         f"val_sharpe={result.val_sharpe:.6f} "
         f"total_return={result.total_return:.6f} "
-        f"elapsed_sec={elapsed_sec:.2f}"
+        f"elapsed_sec={elapsed_sec:.2f} "
+        f"deploy_trained={int(bool(result.deploy_trained))}"
     )
     if task.stage:
         line += f" stage={task.stage}"
@@ -1129,6 +1252,7 @@ def _run_matrix_trial_tasks(
                 dry_run=dry_run,
                 trial_index=task.trial_index,
                 trial_total=task.trial_total,
+                stage=task.stage,
             )
             elapsed_sec = time.perf_counter() - trial_started_at
             results_by_index[int(task.trial_index)] = result
@@ -1171,6 +1295,7 @@ def _run_matrix_trial_tasks(
                 dry_run=dry_run,
                 trial_index=task.trial_index,
                 trial_total=task.trial_total,
+                stage=task.stage,
             )
             future_meta[future] = (task, started_at)
 
@@ -3087,6 +3212,7 @@ def _run_single_matrix_trial(
     dry_run: bool,
     trial_index: int | None = None,
     trial_total: int | None = None,
+    stage: str | None = None,
 ) -> MatrixTrialResult:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
@@ -3094,11 +3220,11 @@ def _run_single_matrix_trial(
 
     import torch
     from gymnasium import spaces
-    from stable_baselines3 import SAC
     from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
     from src.envs import StockEnv
     from src.policies import load_policy
+    from src.rl_agents.fast_sac import FeatureCachedSAC
 
     _set_seed(seed)
     torch.manual_seed(seed)
@@ -3107,6 +3233,10 @@ def _run_single_matrix_trial(
         runtime_mode=runtime_mode,
         rl_cfg=rl_cfg,
         stage_name="matrix_18_sac",
+    )
+    _configure_torch_runtime_acceleration(
+        context="matrix_18_sac",
+        resolved_device=sb3_device,
     )
     sb3_n_envs = _resolve_sb3_n_envs(
         rl_cfg=rl_cfg,
@@ -3174,16 +3304,18 @@ def _run_single_matrix_trial(
 
         def forward(self, observations: dict[str, torch.Tensor]) -> torch.Tensor:
             x_adj = observations["x_adj"]
-            tradeable_mask = observations["tradeable_mask"] > 0.5
+            tradeable_mask = observations["tradeable_mask"].to(dtype=torch.bool)
             macro = observations["macro"]
             w_prev = observations["w_prev"]
             delta_exec = observations["delta_exec"]
 
             h_stock = self.temporal(x_adj)
             h_mixed = self.mixer(h_stock, tradeable_mask)
-            h_final = torch.cat([h_stock, h_mixed], dim=-1)
-            mask_expanded = tradeable_mask.unsqueeze(-1).to(dtype=h_final.dtype)
-            pooled = (h_final * mask_expanded).sum(dim=1) / mask_expanded.sum(dim=1).clamp(min=1.0)
+            mask_expanded = tradeable_mask.unsqueeze(-1).to(dtype=h_stock.dtype)
+            denom = mask_expanded.sum(dim=1).clamp(min=1.0)
+            pooled_stock = (h_stock * mask_expanded).sum(dim=1) / denom
+            pooled_mixed = h_mixed.sum(dim=1) / denom
+            pooled = torch.cat([pooled_stock, pooled_mixed], dim=-1)
             return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
 
     sac_share_features_extractor = _resolve_bool_flag(
@@ -3206,6 +3338,7 @@ def _run_single_matrix_trial(
     total_timesteps = int(
         rl_cfg.get("dry_run_timesteps", 48) if dry_run else rl_cfg.get("total_timesteps", 20_000),
     )
+    skip_deploy_train = bool(validation_folds) and str(stage or "").strip().lower() == "pilot"
     print(
         "MATRIX_TRIAL_START "
         f"idx={trial_label} "
@@ -3220,7 +3353,8 @@ def _run_single_matrix_trial(
         f"folds={len(validation_folds)} "
         f"random_reset_start={random_reset_start} "
         f"min_episode_steps={min_episode_steps} "
-        f"share_features_extractor={sac_share_features_extractor}",
+        f"share_features_extractor={sac_share_features_extractor} "
+        f"skip_deploy_train={int(skip_deploy_train)}",
         flush=True,
     )
 
@@ -3234,7 +3368,7 @@ def _run_single_matrix_trial(
             backend=sb3_vec_env_backend,
             start_method=sb3_vec_env_start_method,
         )
-        model = SAC(
+        model = FeatureCachedSAC(
             policy="MultiInputPolicy",
             env=vec_env,
             learning_rate=float(rl_cfg.get("learning_rate", 3e-4)),
@@ -3258,6 +3392,7 @@ def _run_single_matrix_trial(
 
     if validation_folds:
         metrics_by_fold: list[dict[str, Any]] = []
+        last_fold_model: Any | None = None
         for idx, fold in enumerate(validation_folds, start=1):
             fold_started_at = time.perf_counter()
             print(
@@ -3276,6 +3411,7 @@ def _run_single_matrix_trial(
                 train_env_kwargs=fold_train_env_kwargs,
                 train_seed=seed + (idx * 1_000),
             )
+            last_fold_model = fold_model
 
             fold_eval_policy = load_policy("sac", checkpoint_path=None, meta={"model": fold_model})
             fold_eval_env_kwargs = dict(env_kwargs)
@@ -3313,27 +3449,39 @@ def _run_single_matrix_trial(
         metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
         val_sharpe = float(metrics_agg["val_sharpe_mean"])
         total_return = float(metrics_agg["total_return_mean"])
-
-        deploy_env_kwargs = dict(train_env_base_kwargs)
-        deploy_env_kwargs["episode_end_date"] = validation_folds[-1]["val_end"]
-        deploy_started_at = time.perf_counter()
-        print(
-            "MATRIX_DEPLOY_TRAIN_START "
-            f"idx={trial_label} "
-            f"train_end={validation_folds[-1]['val_end']} "
-            f"seed={seed + 999_001}",
-            flush=True,
-        )
-        model = _train_sac_model(
-            train_env_kwargs=deploy_env_kwargs,
-            train_seed=seed + 999_001,
-        )
-        print(
-            "MATRIX_DEPLOY_TRAIN_DONE "
-            f"idx={trial_label} "
-            f"elapsed_sec={time.perf_counter() - deploy_started_at:.2f}",
-            flush=True,
-        )
+        if skip_deploy_train:
+            if last_fold_model is None:
+                raise RuntimeError("Expected at least one fold model before deploy skip path.")
+            model = last_fold_model
+            deploy_trained = False
+            print(
+                "MATRIX_DEPLOY_TRAIN_SKIPPED "
+                f"idx={trial_label} "
+                "reason=pilot_stage",
+                flush=True,
+            )
+        else:
+            deploy_env_kwargs = dict(train_env_base_kwargs)
+            deploy_env_kwargs["episode_end_date"] = validation_folds[-1]["val_end"]
+            deploy_started_at = time.perf_counter()
+            print(
+                "MATRIX_DEPLOY_TRAIN_START "
+                f"idx={trial_label} "
+                f"train_end={validation_folds[-1]['val_end']} "
+                f"seed={seed + 999_001}",
+                flush=True,
+            )
+            model = _train_sac_model(
+                train_env_kwargs=deploy_env_kwargs,
+                train_seed=seed + 999_001,
+            )
+            deploy_trained = True
+            print(
+                "MATRIX_DEPLOY_TRAIN_DONE "
+                f"idx={trial_label} "
+                f"elapsed_sec={time.perf_counter() - deploy_started_at:.2f}",
+                flush=True,
+            )
     else:
         model = _train_sac_model(
             train_env_kwargs=train_env_base_kwargs,
@@ -3348,6 +3496,7 @@ def _run_single_matrix_trial(
         )
         val_sharpe = float(metrics_agg["val_sharpe_mean"])
         total_return = float(metrics_agg["total_return_mean"])
+        deploy_trained = True
 
     checkpoint_path = run_dir / "checkpoints" / f"{variant.signature}_seed{seed}_ls{logit_scale:g}_cs{cash_scale:g}.pt"
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3363,6 +3512,7 @@ def _run_single_matrix_trial(
             "metrics_by_fold": metrics_by_fold,
             "metrics_agg": metrics_agg,
             "val_score": val_score,
+            "deploy_trained": bool(deploy_trained),
         },
         checkpoint_path,
     )
@@ -3377,6 +3527,7 @@ def _run_single_matrix_trial(
         metrics_by_fold=metrics_by_fold,
         metrics_agg=metrics_agg,
         val_score=val_score,
+        deploy_trained=bool(deploy_trained),
     )
 
 
@@ -3436,6 +3587,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
     parallel_trial_workers = _resolve_parallel_trial_workers(
         matrix_cfg=matrix_cfg,
         runtime_mode=runtime_mode,
+        rl_cfg=rl_cfg,
     )
     if reduction_enabled:
         variants_by_signature = {item.signature: item for item in variants}
@@ -3584,6 +3736,19 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
                 )
                 reused = existing_by_key.get(lookup_key)
                 if reused is not None:
+                    if not bool(reused.deploy_trained):
+                        print(
+                            "MATRIX_TRIAL_REUSE_SKIPPED "
+                            f"idx={trial_counter}/{planned_trials} "
+                            f"variant={reused.variant.signature} "
+                            f"seed={reused.seed} "
+                            f"logit_scale={reused.logit_scale:.2f} "
+                            f"cash_scale={reused.cash_scale:.2f} "
+                            "reason=deploy_train_skipped",
+                            flush=True,
+                        )
+                        reused = None
+                if reused is not None:
                     reused_trials += 1
                     print(
                         "MATRIX_TRIAL_REUSE "
@@ -3685,6 +3850,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
             "metrics_by_fold": item.metrics_by_fold,
             "metrics_agg": item.metrics_agg,
             "val_score": item.val_score,
+            "deploy_trained": bool(item.deploy_trained),
             "checkpoint_path": str(item.checkpoint_path),
         }
         for item in sorted(by_variant.values(), key=lambda x: x.val_sharpe, reverse=True)
@@ -3720,6 +3886,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
             "metrics_by_fold": best_overall.metrics_by_fold,
             "metrics_agg": best_overall.metrics_agg,
             "val_score": best_overall.val_score,
+            "deploy_trained": bool(best_overall.deploy_trained),
             "checkpoint_path": str(best_overall.checkpoint_path),
         },
         "leaderboard": leaderboard,

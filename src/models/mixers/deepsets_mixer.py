@@ -52,4 +52,4 @@ class DeepSetsMixer(BaseCrossAssetMixer):
         global_ctx = self.rho(pooled).unsqueeze(1).expand(-1, h_in.shape[1], -1)
 
         out = self.proj(nn.functional.gelu(torch.cat([h_in, global_ctx], dim=-1)))
-        return out * mask_expanded
+        return out

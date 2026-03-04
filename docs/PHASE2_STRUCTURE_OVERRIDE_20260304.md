@@ -102,3 +102,71 @@ Rationale:
 Approximate update-call comparison:
 - Previous: `(20000 - 4) / 1 * 1 ≈ 19996`
 - New: `(12000 - 1024) / 4 * 1 ≈ 2744`
+
+## Phase 2 Acceleration Change Log (2026-03-04, appended)
+
+This section records the additional REAL-mode performance changes made after the initial structure override.
+
+- Trial-level parallelism was added for Phase 2 in `run_matrix_18_sac`:
+  - `matrix.parallel_trials` now controls concurrent trial workers.
+  - Execution uses `ProcessPoolExecutor` with `spawn` for isolation/stability.
+  - Worker auto-sizing can use effective cgroup CPU quota when configured as `auto`.
+  - Implementation: `src/train_impl.py` (`_resolve_parallel_trial_workers`, `_run_matrix_trial_tasks`).
+
+- Current active Phase 2 REAL runtime profile (`conf/train/matrix_18_sac_real.yaml`):
+  - `rl.n_envs: 1`
+  - `rl.vec_env: dummy`
+  - `matrix.parallel_trials: auto` (candidates `[3, 6, 9]`, cap `9`, target utilization `0.75`)
+  - `rl.total_timesteps: 4000` (about `5 x 4000 = 20000` timesteps per trial with 4 CV folds + deploy train)
+  - `rl.train_freq: 4`
+  - `rl.gradient_steps: 1`
+  - `env.simplex_mode: sparsemax`
+  - `env.skip_data_valid_mask: true`
+
+- Subprocess thread-cap controls were added for SB3 subproc environments:
+  - Sets `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`.
+  - Torch intra/inter-op thread cap is applied in subproc workers only.
+  - Implementation: `src/train_impl.py` (`_configure_subproc_thread_cap`, `_build_sb3_vec_env`).
+  - Shell defaults were added in `scripts/run_real_pipeline.sh`.
+
+- Environment-side allocation pressure was reduced:
+  - Reused buffers in action-to-target conversion path to avoid repeated temporary allocations each step.
+  - Implementation: `src/envs/stock_env.py` (preallocated arrays around `_action_to_target_weights` path).
+
+- Learner/update-side redundant work reductions were implemented for Phase 2 SAC:
+  - Added `FeatureCachedSAC` to reuse critic observation features in shared-extractor mode within each gradient step.
+  - This removes one duplicate feature-extractor pass per update step.
+  - Implementation: `src/rl_agents/fast_sac.py`, wired in `src/train_impl.py` (Phase 2 matrix trainer).
+
+- Feature-extractor/mixer hot-path cleanups:
+  - `MatrixFeatureExtractor.forward` now pools stock/mixed branches directly without materializing an extra concatenated `[B, N, 2D]` tensor.
+  - Base mixer mask path avoids duplicate validate/mask work for already-validated masks.
+  - `DeepSetsMixer` no longer applies a second redundant mask multiply at return (base class already masks output).
+  - Implementation:
+    - `src/train_impl.py` (`MatrixFeatureExtractor.forward`)
+    - `src/models/mixers/base_cross_asset_mixer.py`
+    - `src/models/mixers/deepsets_mixer.py`
+
+- Validation state for the above updates:
+  - `py_compile` passed for modified modules.
+  - Target tests passed:
+    - `tests/test_models_base.py`
+    - `tests/test_matrix_components.py`
+    - `tests/test_matrix_run.py`
+
+## Candidate Execution Status (2026-03-04)
+
+Implemented now:
+
+1. Skip deploy retrain in pilot-logit stage (Stage A) while keeping fold-metric ranking logic unchanged.
+2. Enable CUDA worker fast-path runtime flags (`TF32 matmul`, `TF32 cudnn`, `cudnn benchmark`).
+3. Replace fixed parallel-trial count with auto-tuned worker selection.
+4. Extend env-step allocation cleanup in rebalance/band paths with logic consistency preserved:
+   - fees
+   - minimum trade notional
+   - tradeable mask behavior
+
+Future candidates (pending):
+
+5. Add a lighter Phase-2 search profile (smaller networks / cheaper critic setup) for faster ranking sweeps, with explicit tradeoff tracking.
+6. Further reduce learner update density (`train_freq`/`gradient_steps` tuning) to improve throughput, with controlled validation of ranking stability.

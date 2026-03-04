@@ -21,7 +21,7 @@ class BaseCrossAssetMixer(nn.Module, ABC):
         if h_mixed.shape[0] != h_in.shape[0] or h_mixed.shape[1] != h_in.shape[1]:
             raise ValueError("Cross-asset mixer must preserve [B, N] dimensions.")
 
-        return self.mask_invalid_tokens(h_mixed, mask_bool, fill_value=0.0)
+        return self._mask_invalid_tokens_validated(h_mixed, mask_bool, fill_value=0.0)
 
     def mask_invalid_tokens(
         self,
@@ -34,6 +34,15 @@ class BaseCrossAssetMixer(nn.Module, ABC):
             raise ValueError("h must have shape [B, N, D]")
 
         mask_bool = self._validate_mask(mask=mask, batch=h.shape[0], assets=h.shape[1])
+        return self._mask_invalid_tokens_validated(h, mask_bool, fill_value=fill_value)
+
+    @staticmethod
+    def _mask_invalid_tokens_validated(
+        h: Tensor,
+        mask_bool: Tensor,
+        *,
+        fill_value: float,
+    ) -> Tensor:
         mask_expanded = mask_bool.unsqueeze(-1)
         if fill_value == 0.0:
             return h * mask_expanded.to(dtype=h.dtype)
@@ -43,6 +52,8 @@ class BaseCrossAssetMixer(nn.Module, ABC):
     def _validate_mask(mask: Tensor, batch: int, assets: int) -> Tensor:
         if mask.ndim != 2 or mask.shape[0] != batch or mask.shape[1] != assets:
             raise ValueError("mask shape must match [B, N]")
+        if mask.dtype == torch.bool:
+            return mask
         return mask.to(dtype=torch.bool)
 
     @abstractmethod

@@ -25,7 +25,7 @@ rl:
   min_episode_steps: 252
   sac_share_features_extractor: true
   dry_run_timesteps: 48
-  total_timesteps: 12000
+  total_timesteps: 4000
   learning_rate: 0.0003
   buffer_size: 8192
   learning_starts: 1024
@@ -38,6 +38,9 @@ rl:
 
 matrix:
   parallel_trials: auto
+  parallel_trials_candidates: [3, 6, 9]
+  parallel_trials_max: 9
+  parallel_trials_target_utilization: 0.75
   cv_folds_path: conf/exec/cv_folds.yaml
   seeds: [20260303, 20260304, 20260305]
   logit_scales: [1.0, 5.0, 15.0]

@@ -215,6 +215,28 @@ class StockEnv(_EnvBase):
         self._stock_soft_buf = np.empty(self.num_assets, dtype=np.float64)
         self._topk_stock_buf = np.empty(self.num_assets, dtype=np.float64)
         self._target_weight_buf = np.empty(self.num_assets + 1, dtype=np.float64)
+        self._band_stock_target_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._band_abs_delta_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._band_notional_delta_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._band_keep_mask_buf = np.empty(self.num_assets, dtype=bool)
+        self._band_tiny_mask_buf = np.empty(self.num_assets, dtype=bool)
+        self._band_weight_out_buf = np.empty(self.num_assets + 1, dtype=np.float64)
+        self._safe_prices_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._current_values_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._target_values_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._delta_values_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._sell_values_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._buy_values_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._sell_shares_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._buy_shares_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._sell_notional_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._buy_notional_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._sell_fees_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._buy_fees_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._price_valid_mask_buf = np.empty(self.num_assets, dtype=bool)
+        self._sell_mask_buf = np.empty(self.num_assets, dtype=bool)
+        self._buy_mask_buf = np.empty(self.num_assets, dtype=bool)
+        self._fee_tmp_buf = np.empty(self.num_assets, dtype=np.float64)
 
     @property
     def calendar(self) -> pd.DatetimeIndex:
@@ -624,13 +646,21 @@ class StockEnv(_EnvBase):
     ) -> np.ndarray:
         band = max(self.band_weight, self.band_notional / max(nav, 1e-12))
 
-        stock_target = w_target[:-1].copy()
+        stock_target = self._band_stock_target_buf
+        stock_target[:] = w_target[:-1]
         stock_current = w_current[:-1]
 
-        abs_delta = np.abs(stock_target - stock_current)
-        small_change = abs_delta < band
-        tiny_notional = abs_delta * nav < self.min_trade_notional
-        keep_current = (small_change | tiny_notional) & tradeable_mask
+        abs_delta = self._band_abs_delta_buf
+        np.subtract(stock_target, stock_current, out=abs_delta)
+        np.abs(abs_delta, out=abs_delta)
+        keep_current = self._band_keep_mask_buf
+        np.less(abs_delta, band, out=keep_current)
+        notional_delta = self._band_notional_delta_buf
+        np.multiply(abs_delta, nav, out=notional_delta)
+        tiny_notional = self._band_tiny_mask_buf
+        np.less(notional_delta, self.min_trade_notional, out=tiny_notional)
+        np.logical_or(keep_current, tiny_notional, out=keep_current)
+        np.logical_and(keep_current, tradeable_mask, out=keep_current)
 
         stock_target[keep_current] = stock_current[keep_current]
         stock_target[~tradeable_mask] = 0.0
@@ -638,15 +668,19 @@ class StockEnv(_EnvBase):
         if self.min_weight > 0.0:
             stock_target[stock_target < self.min_weight] = 0.0
 
-        stock_target = np.clip(stock_target, 0.0, 1.0)
-        stock_sum = stock_target.sum()
+        np.clip(stock_target, 0.0, 1.0, out=stock_target)
+        stock_sum = float(stock_target.sum())
 
-        out = np.zeros(self.num_assets + 1, dtype=np.float64)
+        out = self._band_weight_out_buf
+        out.fill(0.0)
         if stock_sum <= 0.0:
             out[-1] = 1.0
             return out
 
-        out[:-1] = stock_target / stock_sum * min(1.0, stock_sum)
+        if stock_sum <= 1.0:
+            out[:-1] = stock_target
+        else:
+            np.divide(stock_target, stock_sum, out=out[:-1])
         out[-1] = max(0.0, 1.0 - out[:-1].sum())
         out /= max(out.sum(), 1e-12)
         return out
@@ -657,60 +691,76 @@ class StockEnv(_EnvBase):
         prices: np.ndarray,
         nav_reference: float,
     ) -> tuple[float, float, float]:
-        safe_prices = np.where(prices > 0.0, prices, 0.0).astype(np.float64, copy=False)
-        current_values = self._shares * safe_prices
-        target_values = w_target[:-1].astype(np.float64, copy=False) * float(nav_reference)
-        delta_values = target_values - current_values
+        safe_prices = self._safe_prices_buf
+        np.maximum(prices, 0.0, out=safe_prices)
 
-        sell_values = np.clip(-delta_values, 0.0, None)
-        buy_values = np.clip(delta_values, 0.0, None)
+        current_values = self._current_values_buf
+        np.multiply(self._shares, safe_prices, out=current_values)
 
-        sell_shares = np.divide(
-            sell_values,
-            safe_prices,
-            out=np.zeros_like(sell_values),
-            where=safe_prices > 0.0,
+        target_values = self._target_values_buf
+        np.multiply(
+            w_target[:-1].astype(np.float64, copy=False),
+            float(nav_reference),
+            out=target_values,
         )
-        buy_shares = np.divide(
-            buy_values,
-            safe_prices,
-            out=np.zeros_like(buy_values),
-            where=safe_prices > 0.0,
-        )
+        delta_values = self._delta_values_buf
+        np.subtract(target_values, current_values, out=delta_values)
 
-        shares_to_sell = np.minimum(sell_shares, self._shares)
-        sell_notional = shares_to_sell * safe_prices
-        sell_mask = sell_notional >= self.min_trade_notional
-        shares_to_sell = shares_to_sell * sell_mask
-        sell_notional = sell_notional * sell_mask
-        sell_fees = self._estimate_trade_fee_vec(sell_notional, shares_to_sell, side="sell")
+        sell_values = self._sell_values_buf
+        np.negative(delta_values, out=sell_values)
+        np.clip(sell_values, 0.0, None, out=sell_values)
+        buy_values = self._buy_values_buf
+        np.clip(delta_values, 0.0, None, out=buy_values)
+
+        valid_price_mask = self._price_valid_mask_buf
+        np.greater(safe_prices, 0.0, out=valid_price_mask)
+        sell_shares = self._sell_shares_buf
+        sell_shares.fill(0.0)
+        np.divide(sell_values, safe_prices, out=sell_shares, where=valid_price_mask)
+        buy_shares = self._buy_shares_buf
+        buy_shares.fill(0.0)
+        np.divide(buy_values, safe_prices, out=buy_shares, where=valid_price_mask)
+
+        shares_to_sell = sell_shares
+        np.minimum(shares_to_sell, self._shares, out=shares_to_sell)
+        sell_notional = self._sell_notional_buf
+        np.multiply(shares_to_sell, safe_prices, out=sell_notional)
+        sell_mask = self._sell_mask_buf
+        np.greater_equal(sell_notional, self.min_trade_notional, out=sell_mask)
+        np.multiply(shares_to_sell, sell_mask, out=shares_to_sell)
+        np.multiply(sell_notional, sell_mask, out=sell_notional)
+        sell_fees = self._sell_fees_buf
+        self._estimate_trade_fee_vec(sell_notional, shares_to_sell, side="sell", out=sell_fees)
 
         self._shares -= shares_to_sell
         self._cash += float(sell_notional.sum() - sell_fees.sum())
 
-        shares_to_buy = np.array(buy_shares, copy=True)
-        buy_notional_raw = shares_to_buy * safe_prices
-        buy_mask = buy_notional_raw >= self.min_trade_notional
-        shares_to_buy = shares_to_buy * buy_mask
-        buy_notional_raw = buy_notional_raw * buy_mask
-        buy_fees_raw = self._estimate_trade_fee_vec(buy_notional_raw, shares_to_buy, side="buy")
+        shares_to_buy = buy_shares
+        buy_notional = self._buy_notional_buf
+        np.multiply(shares_to_buy, safe_prices, out=buy_notional)
+        buy_mask = self._buy_mask_buf
+        np.greater_equal(buy_notional, self.min_trade_notional, out=buy_mask)
+        np.multiply(shares_to_buy, buy_mask, out=shares_to_buy)
+        np.multiply(buy_notional, buy_mask, out=buy_notional)
+        buy_fees = self._buy_fees_buf
+        self._estimate_trade_fee_vec(buy_notional, shares_to_buy, side="buy", out=buy_fees)
 
-        total_required = float(buy_notional_raw.sum() + buy_fees_raw.sum())
+        total_required = float(buy_notional.sum() + buy_fees.sum())
         if total_required > self._cash > 0.0:
             shares_to_buy *= float(self._cash / total_required)
 
-        buy_notional = shares_to_buy * safe_prices
-        buy_mask_after_scale = buy_notional >= self.min_trade_notional
-        shares_to_buy = shares_to_buy * buy_mask_after_scale
-        buy_notional = buy_notional * buy_mask_after_scale
-        buy_fees = self._estimate_trade_fee_vec(buy_notional, shares_to_buy, side="buy")
+        np.multiply(shares_to_buy, safe_prices, out=buy_notional)
+        np.greater_equal(buy_notional, self.min_trade_notional, out=buy_mask)
+        np.multiply(shares_to_buy, buy_mask, out=shares_to_buy)
+        np.multiply(buy_notional, buy_mask, out=buy_notional)
+        self._estimate_trade_fee_vec(buy_notional, shares_to_buy, side="buy", out=buy_fees)
 
         total_cost = float(buy_notional.sum() + buy_fees.sum())
         if total_cost > self._cash > 0.0:
             shrink = float(self._cash / total_cost)
             shares_to_buy *= shrink
             buy_notional *= shrink
-            buy_fees = self._estimate_trade_fee_vec(buy_notional, shares_to_buy, side="buy")
+            self._estimate_trade_fee_vec(buy_notional, shares_to_buy, side="buy", out=buy_fees)
             total_cost = float(buy_notional.sum() + buy_fees.sum())
 
         self._shares += shares_to_buy
@@ -726,27 +776,34 @@ class StockEnv(_EnvBase):
         notional: np.ndarray,
         shares: np.ndarray,
         side: str,
+        out: np.ndarray | None = None,
     ) -> np.ndarray:
         schedule = self._fee_schedule
         notional_64 = np.asarray(notional, dtype=np.float64)
         shares_64 = np.asarray(shares, dtype=np.float64)
+        if out is None:
+            fees = np.empty_like(notional_64, dtype=np.float64)
+        else:
+            fees = out
 
-        commission = notional_64 * schedule.commission_bps / 10_000.0
-        slippage = notional_64 * schedule.slippage_bps / 10_000.0
-        fees = commission + slippage
+        np.multiply(notional_64, schedule.commission_bps / 10_000.0, out=fees)
+        fees += notional_64 * schedule.slippage_bps / 10_000.0
 
         if side != "sell":
             return fees
 
+        tmp = self._fee_tmp_buf
         if schedule.sec_fee_rate > 0.0:
-            sec = np.maximum(schedule.sec_fee_min, notional_64 * schedule.sec_fee_rate)
-            sec = np.where(notional_64 > 0.0, sec, 0.0)
-        else:
-            sec = np.zeros_like(notional_64)
+            np.multiply(notional_64, schedule.sec_fee_rate, out=tmp)
+            np.maximum(tmp, schedule.sec_fee_min, out=tmp)
+            np.copyto(tmp, 0.0, where=notional_64 <= 0.0)
+            fees += tmp
 
-        taf = np.clip(shares_64 * schedule.taf_per_share, schedule.taf_min, schedule.taf_max)
-        taf = np.where(shares_64 > 0.0, taf, 0.0)
-        return fees + sec + taf
+        np.multiply(shares_64, schedule.taf_per_share, out=tmp)
+        np.clip(tmp, schedule.taf_min, schedule.taf_max, out=tmp)
+        np.copyto(tmp, 0.0, where=shares_64 <= 0.0)
+        fees += tmp
+        return fees
 
     def _estimate_trade_fee(self, notional: float, shares: float, side: str) -> float:
         schedule = self._fee_schedule
