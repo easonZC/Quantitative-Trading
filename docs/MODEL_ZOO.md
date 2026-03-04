@@ -18,6 +18,31 @@
    - Online RL inference wrappers (SB3 SAC/PPO) live in `src/policies/` and are loaded via `PolicyLoader`.  
    - Offline/Generative RL implementations (Diffusion‑QL/DTQL/IDQL/EDP/TD3+BC/IQL/DT) live in `src/rl_agents/`.
 
+## Registry IDs (Machine Readable, enforced by tests)
+
+> Source: runtime registry constants in `src/train.py`.
+
+```yaml
+registry_ids:
+  encoder:
+    - tcn
+    - mamba
+    - patchtst
+  mixer:
+    - none
+    - attn
+    - deepsets
+  mapping:
+    - entmax_only
+    - entmax_hard
+  rl_agent:
+    - sac
+    - ppo
+    - diffusion_ql_proxy
+```
+
+> `diffusion_ql_proxy` is marked as `SMOKE_ONLY` and cannot be promoted in REAL mode.
+
 ## Project Implementation Status (Single Source of Truth)
 
 > **Rule:** Any model/agent used in `REAL` runs must appear in this table with `Implemented=True`, a repo-verified reference, and a concrete path in this project.
@@ -773,4 +798,3 @@ timeline
 ```
 
 Key citations: sparsemax , Transformer , TD3 , SAC , entmax , TFT , Autoformer , Decision Transformer , TD3+BC , IQL , Diffusion‑QL , PatchTST , Mamba , IDQL , EDP , iTransformer .
-

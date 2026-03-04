@@ -23,6 +23,44 @@ import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+TEMPORAL_ENCODER_REGISTRY: dict[str, str] = {
+    "TCN": "tcn",
+    "Mamba": "mamba",
+    "PatchTST": "patchtst",
+}
+
+CROSS_ASSET_MIXER_REGISTRY: dict[str, str] = {
+    "None": "none",
+    "Attn": "attn",
+    "DeepSets": "deepsets",
+}
+
+EXECUTION_MAPPING_REGISTRY: dict[str, str] = {
+    "EntmaxOnly": "entmax_only",
+    "EntmaxHard": "entmax_hard",
+}
+
+RL_AGENT_REGISTRY: dict[str, str] = {
+    "sac": "sac",
+    "ppo": "ppo",
+    "diffusion_ql_proxy": "diffusion_ql_proxy",
+}
+
+STRUCTURAL_ALGORITHM_OFFSETS: dict[str, int] = {
+    "sac": 1,
+    "ppo": 2,
+    "diffusion_ql_proxy": 3,
+}
+
+
+def get_runtime_registry_ids() -> dict[str, set[str]]:
+    return {
+        "encoder": set(TEMPORAL_ENCODER_REGISTRY.values()),
+        "mixer": set(CROSS_ASSET_MIXER_REGISTRY.values()),
+        "mapping": set(EXECUTION_MAPPING_REGISTRY.values()),
+        "rl_agent": set(RL_AGENT_REGISTRY.values()),
+    }
+
 
 @dataclass(frozen=True)
 class MatrixVariant:
@@ -312,9 +350,9 @@ def build_equal_weight_target(tradeable_mask: np.ndarray) -> np.ndarray:
 
 
 def build_matrix_variants() -> list[MatrixVariant]:
-    temporal_backbones = ("TCN", "Mamba", "PatchTST")
-    cross_asset_mixers = ("None", "Attn", "DeepSets")
-    execution_mappings = ("EntmaxOnly", "EntmaxHard")
+    temporal_backbones = tuple(TEMPORAL_ENCODER_REGISTRY.keys())
+    cross_asset_mixers = tuple(CROSS_ASSET_MIXER_REGISTRY.keys())
+    execution_mappings = tuple(EXECUTION_MAPPING_REGISTRY.keys())
     return [
         MatrixVariant(temporal=temporal, mixer=mixer, execution_mapping=execution_mapping)
         for temporal in temporal_backbones
@@ -2065,7 +2103,8 @@ def _normalize_algorithm_name(name: str) -> str:
         "idql": "diffusion_ql_proxy",
         "edp": "diffusion_ql_proxy",
     }
-    return aliases.get(normalized, normalized)
+    canonical = aliases.get(normalized, normalized)
+    return RL_AGENT_REGISTRY.get(canonical, canonical)
 
 
 def _infer_temporal_output_dim(
@@ -2904,7 +2943,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
 
     algorithms_cfg = auto_cfg.get("algorithms")
     if algorithms_cfg is None:
-        algorithm_names = ["sac", "ppo", "diffusion_ql_proxy"]
+        algorithm_names = list(RL_AGENT_REGISTRY.keys())
     elif isinstance(algorithms_cfg, (list, tuple)):
         algorithm_names = [str(item) for item in algorithms_cfg]
     else:
@@ -2943,7 +2982,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     )
 
     results: list[AutoIterationTrialResult] = []
-    algo_offset = {"sac": 1, "ppo": 2, "diffusion_ql_proxy": 3}
+    algo_offset = STRUCTURAL_ALGORITHM_OFFSETS
 
     try:
         for baseline_idx, baseline in enumerate(selected_baselines, start=1):
@@ -3551,7 +3590,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     )
 
     results: list[FinalOptunaTrialResult] = []
-    algo_offset = {"sac": 1, "ppo": 2, "diffusion_ql_proxy": 3}
+    algo_offset = STRUCTURAL_ALGORITHM_OFFSETS
     try:
         for finalist_idx, trial_id, finalist, spec in trial_plan:
             trial_seed = (

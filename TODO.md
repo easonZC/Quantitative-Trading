@@ -55,7 +55,7 @@
 - [x] **5.0.2 REAL 安全阀：REAL 运行时禁止 tiny_data**
   - 若 `run_mode==REAL` 且 `env.use_tiny_data==true` → 直接 raise（防误跑）。
   - **DoD**：新增测试 `tests/test_real_mode_forbids_tiny.py`。
-- [ ] **5.0.3 “不得发明模型/算法名”规则（MODEL_ZOO 优先）**
+- [x] **5.0.3 “不得发明模型/算法名”规则（MODEL_ZOO 优先）**
   - 任何新增 `encoder/mixer/mapping/rl_agent` **必须先登记到 `docs/MODEL_ZOO.md`**（含来源、实现路径、状态 Implemented/Planned、关键超参范围），再注册到代码 registry。
   - **DoD**：新增测试 `tests/test_registry_matches_model_zoo.py`：registry 出现 MODEL_ZOO 未登记 key → fail。
 - [ ] **5.0.4 RL 代码归档规范：Online vs Offline/Generative**

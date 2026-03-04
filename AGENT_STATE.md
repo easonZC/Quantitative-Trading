@@ -28,6 +28,7 @@
 - 2026-03-03: 完成 Phase 4 的 `4.6 成果总结 (Results Conclusion)`，重写 `README.md` 形成全链路脉络文档（目标、架构纪律、目录结构、Phase 0-4 里程碑、关键结果、运行命令与报告索引）；同步勾选 `TODO.md` 对应任务并执行 `pytest -q` (36 passed, 2 skipped)。
 - 2026-03-04: 完成 Phase 5 的 `5.0.1 定义 RUN_MODE=SMOKE vs REAL，并写入所有 report manifest`：在 `src/train.py` 新增统一 manifest 水合逻辑（`run_mode` 自动判定、`git_sha` 与必填字段补齐、日期窗口推断），并将 `baseline_report/champions_report/best_models_report/track_report` 全部补入 `manifest`；新增 `tests/test_report_manifest_fields.py`，扩展 `tests/test_baseline_promotion.py` 校验 manifest 字段；执行 `pytest -q` (38 passed, 2 skipped)。
 - 2026-03-04: 完成 Phase 5 的 `5.0.2 REAL 安全阀：REAL 运行时禁止 tiny_data`：在 `src/train.py` 为 `run_mode=REAL` 增加 `env.use_tiny_data=true` 直接报错校验（覆盖显式 run_mode 解析、manifest 水合与 CLI 入口预检），并在 `run_tcn_sac_sanity/run_tcn_bc_pretrain` 增加同源校验；新增 `tests/test_real_mode_forbids_tiny.py`。执行 `python -m src.train --config conf/train/tcn_sac_sanity.yaml --dry-run` 与 `pytest -q`（39 passed, 2 skipped）。
+- 2026-03-04: 完成 Phase 5 的 `5.0.3 “不得发明模型/算法名”规则（MODEL_ZOO 优先）`：在 `src/train.py` 新增统一 registry 常量与 `get_runtime_registry_ids()`（覆盖 encoder/mixer/mapping/rl_agent），并将矩阵变体与 Phase3 默认算法选择复用该 registry；在 `docs/MODEL_ZOO.md` 新增机器可读 `registry_ids` 段；新增 `tests/test_registry_matches_model_zoo.py`，若 runtime registry key 未在 MODEL_ZOO 登记即失败。执行 `pytest -q`（40 passed, 2 skipped）。
 
 ## 接下来的任务 (Next Actions)
 - Follow TODO.md Phase 5
