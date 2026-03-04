@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from src.train import (
+    MatrixTrialResult,
+    MatrixVariant,
     _assert_real_k_train_locked_to_15,
     _build_metrics_payload_from_folds,
     _resolve_torch_device,
     _resolve_validation_folds,
+    _select_best_logit_scale_from_summary,
+    _summarize_logit_pilot_results,
     build_matrix_trial_grid,
     build_matrix_variants,
 )
@@ -28,6 +34,36 @@ def test_matrix_trial_grid_expands_seed_and_temperature_axes() -> None:
         cash_scales=[1.0, 3.0],
     )
     assert len(grid) == 18 * 2 * 3 * 2
+
+
+def test_logit_pilot_summary_and_selection_prefers_best_mean_sharpe() -> None:
+    pilot_variant = MatrixVariant(temporal="TCN", mixer="None", execution_mapping="EntmaxOnly")
+    trial_template = {
+        "variant": pilot_variant,
+        "cash_scale": 1.0,
+        "checkpoint_path": Path("dummy.pt"),
+    }
+    pilot_results = [
+        MatrixTrialResult(seed=1, logit_scale=1.0, val_sharpe=0.5, total_return=0.03, **trial_template),
+        MatrixTrialResult(seed=2, logit_scale=1.0, val_sharpe=0.7, total_return=0.02, **trial_template),
+        MatrixTrialResult(seed=1, logit_scale=5.0, val_sharpe=1.2, total_return=0.05, **trial_template),
+        MatrixTrialResult(seed=2, logit_scale=5.0, val_sharpe=1.0, total_return=0.06, **trial_template),
+        MatrixTrialResult(seed=1, logit_scale=15.0, val_sharpe=0.8, total_return=0.07, **trial_template),
+        MatrixTrialResult(seed=2, logit_scale=15.0, val_sharpe=0.9, total_return=0.06, **trial_template),
+    ]
+
+    summary = _summarize_logit_pilot_results(pilot_results)
+    assert len(summary) == 3
+    selected = _select_best_logit_scale_from_summary(summary)
+    assert selected == 5.0
+
+
+def test_select_best_logit_scale_prefers_lower_logit_on_exact_tie() -> None:
+    summary = [
+        {"logit_scale": 1.0, "val_sharpe_mean": 1.0, "total_return_mean": 0.1},
+        {"logit_scale": 5.0, "val_sharpe_mean": 1.0, "total_return_mean": 0.1},
+    ]
+    assert _select_best_logit_scale_from_summary(summary) == 1.0
 
 
 def test_resolve_validation_folds_loads_real_expanding_window(tmp_path) -> None:

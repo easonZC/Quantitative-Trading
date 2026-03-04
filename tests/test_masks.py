@@ -84,3 +84,37 @@ def test_build_pit_masks_generates_three_layer_masks(tmp_path: Path) -> None:
     assert not tradeable.loc[dates[3], "AAA"]
     assert not tradeable["BBB"].any()
     assert not tradeable["CCC"].any()
+
+
+def test_build_pit_masks_can_skip_data_valid_scan(tmp_path: Path) -> None:
+    dates = pd.date_range("2024-01-02", periods=4, freq="D")
+    constituents = pd.DataFrame(
+        {
+            "date": [*dates, *dates[1:]],
+            "ticker": ["AAA", "AAA", "AAA", "AAA", "BBB", "BBB", "BBB"],
+        },
+    )
+    constituents_path = tmp_path / "constituents.csv"
+    constituents.to_csv(constituents_path, index=False)
+
+    universe_path = tmp_path / "universe.csv"
+    pd.DataFrame({"symbol": ["AAA", "BBB"]}).to_csv(universe_path, index=False)
+
+    ohlcv_dir = tmp_path / "ohlcv"
+    ohlcv_dir.mkdir()
+
+    bundle = build_pit_masks(
+        constituents_path=constituents_path,
+        ohlcv_dir=ohlcv_dir,
+        lookback=2,
+        universe_path=universe_path,
+        include_data_valid_mask=False,
+    )
+
+    assert bundle.data_valid_mask.to_numpy(dtype=bool).all()
+    assert not bundle.min_history_mask.loc[dates[0], "AAA"]
+    assert bundle.min_history_mask.loc[dates[1], "AAA"]
+    assert not bundle.tradeable_mask.loc[dates[0], "AAA"]
+    assert bundle.tradeable_mask.loc[dates[1], "AAA"]
+    assert not bundle.tradeable_mask.loc[dates[0], "BBB"]
+    assert bundle.tradeable_mask.loc[dates[2], "BBB"]

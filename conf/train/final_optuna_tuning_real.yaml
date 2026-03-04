@@ -17,6 +17,7 @@ final_optuna:
 
 env:
   topk: 15
+  skip_data_valid_mask: true
 
 model:
   mamba:

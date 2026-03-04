@@ -50,7 +50,7 @@ class StockEnv(_EnvBase):
 
     metadata = {"render_modes": []}
     _PREPARED_DATA_CACHE: dict[
-        tuple[str, int, str, str, str, str, str, str, str],
+        tuple[str, int, str, str, str, str, str, str, str, int],
         tuple[pd.DatetimeIndex, list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     ] = {}
 
@@ -70,12 +70,15 @@ class StockEnv(_EnvBase):
         fee_schedule: FeeSchedule | None = None,
         logit_scale: float = 5.0,
         cash_scale: float = 1.0,
+        simplex_mode: str = "entmax15",
         topk: int | None = 15,
         min_weight: float = 0.01,
         band_weight: float = 0.01,
         band_notional: float = 50.0,
         min_trade_notional: float = 25.0,
+        skip_data_valid_mask: bool = False,
         enable_data_cache: bool = True,
+        rich_info: bool = True,
         random_reset_start: bool = False,
         min_episode_steps: int | None = None,
         episode_start_date: str | pd.Timestamp | None = None,
@@ -108,12 +111,15 @@ class StockEnv(_EnvBase):
 
         self.logit_scale = float(logit_scale)
         self.cash_scale = float(cash_scale)
+        self.simplex_mode = _canonical_simplex_mode(simplex_mode)
         self.topk = None if topk is None else int(topk)
         self.min_weight = float(min_weight)
         self.band_weight = float(band_weight)
         self.band_notional = float(band_notional)
         self.min_trade_notional = float(min_trade_notional)
+        self.skip_data_valid_mask = bool(skip_data_valid_mask)
         self.enable_data_cache = bool(enable_data_cache)
+        self.rich_info = bool(rich_info)
         self.random_reset_start = bool(random_reset_start)
         if min_episode_steps is None:
             self.min_episode_steps = None
@@ -123,9 +129,12 @@ class StockEnv(_EnvBase):
                 raise ValueError("min_episode_steps must be >= 1 when provided")
             self.min_episode_steps = value
 
-        self._calendar, self._tickers, self._feature_cube, self._macro, self._prices, self._tradeable = (
-            self._prepare_data_cached()
-        )
+        prepared = self._prepare_data_cached()
+        self._calendar, self._tickers = prepared[0], prepared[1]
+        self._feature_cube = np.asarray(prepared[2], dtype=np.float32)
+        self._macro = np.asarray(prepared[3], dtype=np.float32)
+        self._prices = np.asarray(prepared[4], dtype=np.float64)
+        self._tradeable = np.asarray(prepared[5], dtype=bool)
 
         self._episode_start_index, self._episode_end_index = _resolve_episode_bounds(
             self._calendar,
@@ -136,6 +145,19 @@ class StockEnv(_EnvBase):
         self.num_assets = len(self._tickers)
         self.num_features = self._feature_cube.shape[-1]
         self.num_macro = self._macro.shape[-1]
+        self._tradeable_f32 = self._tradeable.astype(np.float32, copy=False)
+        self._macro_f32 = self._macro.astype(np.float32, copy=False)
+        feature_cube_ntf = np.transpose(self._feature_cube, (1, 0, 2))
+        if self.lookback > 1:
+            lookback_pad = np.zeros(
+                (self.num_assets, self.lookback - 1, self.num_features),
+                dtype=np.float32,
+            )
+            self._feature_cube_ntf_padded = np.ascontiguousarray(
+                np.concatenate([lookback_pad, feature_cube_ntf], axis=1),
+            )
+        else:
+            self._feature_cube_ntf_padded = np.ascontiguousarray(feature_cube_ntf)
 
         if self.topk is not None:
             self.topk = max(1, min(self.topk, self.num_assets))
@@ -184,10 +206,15 @@ class StockEnv(_EnvBase):
         self._t = 0
         self._cash = self.initial_cash
         self._shares = np.zeros(self.num_assets, dtype=np.float64)
-        self._w_prev = np.zeros(self.num_assets + 1, dtype=np.float64)
+        self._w_prev = np.zeros(self.num_assets + 1, dtype=np.float32)
         self._w_prev[-1] = 1.0
-        self._delta_exec = np.zeros(self.num_assets + 1, dtype=np.float64)
+        self._delta_exec = np.zeros(self.num_assets + 1, dtype=np.float32)
         self._last_nav = self.initial_cash
+        self._action_clip_buf = np.empty(self.num_assets + 1, dtype=np.float64)
+        self._logits_buf = np.empty(self.num_assets + 1, dtype=np.float64)
+        self._stock_soft_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._topk_stock_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._target_weight_buf = np.empty(self.num_assets + 1, dtype=np.float64)
 
     @property
     def calendar(self) -> pd.DatetimeIndex:
@@ -224,9 +251,9 @@ class StockEnv(_EnvBase):
         self._t = start_index
         self._cash = self.initial_cash
         self._shares = np.zeros(self.num_assets, dtype=np.float64)
-        self._w_prev = np.zeros(self.num_assets + 1, dtype=np.float64)
+        self._w_prev = np.zeros(self.num_assets + 1, dtype=np.float32)
         self._w_prev[-1] = 1.0
-        self._delta_exec = np.zeros(self.num_assets + 1, dtype=np.float64)
+        self._delta_exec = np.zeros(self.num_assets + 1, dtype=np.float32)
         self._last_nav = self.initial_cash
 
         observation = self._build_observation(self._t)
@@ -276,8 +303,9 @@ class StockEnv(_EnvBase):
         nav_after_trade = max(nav_after_trade, 1e-12)
         reward = float(np.log(nav_after_trade / max(self._last_nav, 1e-12)))
 
-        w_hard = self._compute_portfolio_weights(prices_t, nav_after_trade)
-        delta_exec = w_hard - w_target
+        w_hard = self._compute_portfolio_weights(prices_t, nav_after_trade).astype(np.float32, copy=False)
+        w_target_f32 = w_target.astype(np.float32, copy=False)
+        delta_exec = w_hard - w_target_f32
         self._w_prev = w_hard
         self._delta_exec = delta_exec
         self._last_nav = nav_after_trade
@@ -290,17 +318,22 @@ class StockEnv(_EnvBase):
         info = {
             "date": date_t,
             "execution_mode": self.execution_mode,
-            "nav": nav_after_trade,
-            "nav_before_trade": nav_before_trade,
+            "nav": float(nav_after_trade),
+            "nav_before_trade": float(nav_before_trade),
             "turnover_dollar": float(turnover_dollar),
             "turnover_ratio": float(turnover_dollar / max(nav_before_trade, 1e-12)),
             "fees_dollar": float(fees_dollar),
-            "w_target": w_target.astype(np.float32),
-            "w_hard": w_hard.astype(np.float32),
-            "tradeable_mask": mask_t.astype(np.bool_),
-            "fill_prices": prices_t.astype(np.float32),
-            "shares": self._shares.astype(np.float32),
         }
+        if self.rich_info:
+            info.update(
+                {
+                    "w_target": w_target_f32,
+                    "w_hard": w_hard,
+                    "tradeable_mask": mask_t.astype(np.bool_, copy=False),
+                    "fill_prices": prices_t.astype(np.float32, copy=False),
+                    "shares": self._shares.astype(np.float32),
+                },
+            )
 
         return self._build_observation(obs_index), reward, terminated, truncated, info
 
@@ -313,6 +346,7 @@ class StockEnv(_EnvBase):
             lookback=self.lookback,
             universe_path=self._universe_path,
             universe_col=self._universe_col,
+            include_data_valid_mask=not self.skip_data_valid_mask,
         )
 
         calendar = mask_bundle.calendar
@@ -334,9 +368,17 @@ class StockEnv(_EnvBase):
         normalized_macro = self._normalizer.normalize_macro(macro)
         macro_values = normalized_macro.to_numpy(dtype=np.float32)
 
-        tradeable_df = mask_bundle.tradeable_mask.reindex(index=calendar, columns=tickers, fill_value=False)
         valid_price_mask = price_df.notna() & np.isfinite(price_df) & (price_df > 0.0)
-        tradeable_df = tradeable_df & valid_price_mask
+        if self.skip_data_valid_mask:
+            availability_df = mask_bundle.availability_mask.reindex(index=calendar, columns=tickers, fill_value=False)
+            min_history_mask = _build_min_history_mask_from_valid_price_mask(
+                valid_price_mask,
+                lookback=self.lookback,
+            )
+            tradeable_df = availability_df & valid_price_mask & min_history_mask
+        else:
+            tradeable_df = mask_bundle.tradeable_mask.reindex(index=calendar, columns=tickers, fill_value=False)
+            tradeable_df = tradeable_df & valid_price_mask
 
         prices = (
             price_df.replace([np.inf, -np.inf], np.nan)
@@ -348,7 +390,7 @@ class StockEnv(_EnvBase):
 
         return calendar, tickers, feature_cube, macro_values, prices, tradeable
 
-    def _build_data_cache_key(self) -> tuple[str, int, str, str, str, str, str, str, str]:
+    def _build_data_cache_key(self) -> tuple[str, int, str, str, str, str, str, str, str, int]:
         return (
             self.execution_mode,
             int(self.lookback),
@@ -359,6 +401,7 @@ class StockEnv(_EnvBase):
             str(self._constituents_path.resolve()),
             str(self._universe_path.resolve()),
             str(self._universe_col),
+            int(self.skip_data_valid_mask),
         )
 
     def _prepare_data_cached(
@@ -508,40 +551,36 @@ class StockEnv(_EnvBase):
         return macro
 
     def _build_observation(self, index: int) -> dict[str, np.ndarray]:
-        x_adj = self._slice_lookback(index)
-        obs = {
-            "x_adj": x_adj.astype(np.float32),
-            "tradeable_mask": self._tradeable[index].astype(np.float32),
-            "macro": self._macro[index].astype(np.float32),
-            "w_prev": self._w_prev.astype(np.float32),
-            "delta_exec": self._delta_exec.astype(np.float32),
+        return {
+            "x_adj": self._slice_lookback(index),
+            "tradeable_mask": self._tradeable_f32[index],
+            "macro": self._macro_f32[index],
+            "w_prev": self._w_prev,
+            "delta_exec": self._delta_exec,
         }
-        return obs
 
     def _slice_lookback(self, index: int) -> np.ndarray:
-        start = max(0, index - self.lookback + 1)
-        history = self._feature_cube[start : index + 1]  # [T_window, N, F]
-        if history.shape[0] < self.lookback:
-            pad = np.zeros(
-                (self.lookback - history.shape[0], self.num_assets, self.num_features),
-                dtype=np.float32,
-            )
-            history = np.concatenate([pad, history], axis=0)
-        return np.transpose(history, (1, 0, 2))
+        padded_index = int(index) + self.lookback - 1
+        return self._feature_cube_ntf_padded[:, padded_index - self.lookback + 1 : padded_index + 1, :]
 
     def _action_to_target_weights(
         self,
         action: np.ndarray,
         tradeable_mask: np.ndarray,
     ) -> np.ndarray:
-        clipped = np.clip(action.astype(np.float64), -1.0, 1.0)
-        stock_logits = clipped[:-1] * self.logit_scale
-        stock_logits = np.where(tradeable_mask, stock_logits, -1e9)
-        cash_logit = clipped[-1] * self.cash_scale
-        logits = np.concatenate([stock_logits, [cash_logit]])
+        np.clip(action, -1.0, 1.0, out=self._action_clip_buf)
+        np.multiply(
+            self._action_clip_buf[:-1],
+            self.logit_scale,
+            out=self._logits_buf[:-1],
+        )
+        self._logits_buf[:-1][~tradeable_mask] = -1e9
+        self._logits_buf[-1] = self._action_clip_buf[-1] * self.cash_scale
 
-        w_soft = _sparse_simplex(logits)
-        stock_soft = np.where(tradeable_mask, w_soft[:-1], 0.0)
+        w_soft = _sparse_simplex(self._logits_buf, mode=self.simplex_mode)
+        stock_soft = self._stock_soft_buf
+        stock_soft[:] = w_soft[:-1]
+        stock_soft[~tradeable_mask] = 0.0
 
         if self.topk is not None and self.topk < self.num_assets:
             valid_indices = np.flatnonzero(tradeable_mask)
@@ -549,25 +588,31 @@ class StockEnv(_EnvBase):
                 scores = stock_soft[valid_indices]
                 local_idx = np.argpartition(scores, -self.topk)[-self.topk:]
                 keep = valid_indices[local_idx]
-                topk_stock = np.zeros_like(stock_soft)
-                topk_stock[keep] = stock_soft[keep]
-                stock_soft = topk_stock
+                self._topk_stock_buf.fill(0.0)
+                self._topk_stock_buf[keep] = stock_soft[keep]
+                stock_soft[:] = self._topk_stock_buf
 
         if self.min_weight > 0.0:
             stock_soft[stock_soft < self.min_weight] = 0.0
 
-        stock_mass = stock_soft.sum()
+        stock_mass = float(stock_soft.sum())
         cash_weight = float(w_soft[-1])
+        out = self._target_weight_buf
 
         if stock_mass <= 0.0:
-            out = np.zeros(self.num_assets + 1, dtype=np.float64)
+            out.fill(0.0)
             out[-1] = 1.0
             return out
 
-        stock_target = stock_soft / stock_mass * max(0.0, 1.0 - cash_weight)
-        out = np.concatenate([stock_target, [cash_weight]])
-        out = np.clip(out, 0.0, 1.0)
-        out /= max(out.sum(), 1e-12)
+        out[:-1] = stock_soft * (max(0.0, 1.0 - cash_weight) / stock_mass)
+        out[-1] = cash_weight
+        np.clip(out, 0.0, 1.0, out=out)
+        total = float(out.sum())
+        if total <= 0.0:
+            out.fill(0.0)
+            out[-1] = 1.0
+            return out
+        out /= total
         return out
 
     def _apply_rebalance_band(
@@ -612,9 +657,9 @@ class StockEnv(_EnvBase):
         prices: np.ndarray,
         nav_reference: float,
     ) -> tuple[float, float, float]:
-        safe_prices = np.where(prices > 0.0, prices, 0.0)
+        safe_prices = np.where(prices > 0.0, prices, 0.0).astype(np.float64, copy=False)
         current_values = self._shares * safe_prices
-        target_values = w_target[:-1] * nav_reference
+        target_values = w_target[:-1].astype(np.float64, copy=False) * float(nav_reference)
         delta_values = target_values - current_values
 
         sell_values = np.clip(-delta_values, 0.0, None)
@@ -633,54 +678,75 @@ class StockEnv(_EnvBase):
             where=safe_prices > 0.0,
         )
 
-        total_turnover = 0.0
-        total_fees = 0.0
+        shares_to_sell = np.minimum(sell_shares, self._shares)
+        sell_notional = shares_to_sell * safe_prices
+        sell_mask = sell_notional >= self.min_trade_notional
+        shares_to_sell = shares_to_sell * sell_mask
+        sell_notional = sell_notional * sell_mask
+        sell_fees = self._estimate_trade_fee_vec(sell_notional, shares_to_sell, side="sell")
 
-        for idx in np.flatnonzero(sell_shares > 0.0):
-            shares = min(sell_shares[idx], self._shares[idx])
-            if shares <= 0.0:
-                continue
-            notional = float(shares * safe_prices[idx])
-            if notional < self.min_trade_notional:
-                continue
+        self._shares -= shares_to_sell
+        self._cash += float(sell_notional.sum() - sell_fees.sum())
 
-            fee = self._estimate_trade_fee(notional=notional, shares=shares, side="sell")
-            self._shares[idx] -= shares
-            self._cash += notional - fee
-            total_turnover += notional
-            total_fees += fee
+        shares_to_buy = np.array(buy_shares, copy=True)
+        buy_notional_raw = shares_to_buy * safe_prices
+        buy_mask = buy_notional_raw >= self.min_trade_notional
+        shares_to_buy = shares_to_buy * buy_mask
+        buy_notional_raw = buy_notional_raw * buy_mask
+        buy_fees_raw = self._estimate_trade_fee_vec(buy_notional_raw, shares_to_buy, side="buy")
 
-        desired_buy_notional = float((buy_shares * safe_prices).sum())
-        desired_buy_fees = 0.0
-        for idx in np.flatnonzero(buy_shares > 0.0):
-            notional = float(buy_shares[idx] * safe_prices[idx])
-            if notional < self.min_trade_notional:
-                continue
-            desired_buy_fees += self._estimate_trade_fee(notional=notional, shares=buy_shares[idx], side="buy")
-
-        buy_scale = 1.0
-        total_required = desired_buy_notional + desired_buy_fees
+        total_required = float(buy_notional_raw.sum() + buy_fees_raw.sum())
         if total_required > self._cash > 0.0:
-            buy_scale = self._cash / total_required
+            shares_to_buy *= float(self._cash / total_required)
 
-        for idx in np.flatnonzero(buy_shares > 0.0):
-            shares = buy_shares[idx] * buy_scale
-            notional = float(shares * safe_prices[idx])
-            if notional < self.min_trade_notional:
-                continue
+        buy_notional = shares_to_buy * safe_prices
+        buy_mask_after_scale = buy_notional >= self.min_trade_notional
+        shares_to_buy = shares_to_buy * buy_mask_after_scale
+        buy_notional = buy_notional * buy_mask_after_scale
+        buy_fees = self._estimate_trade_fee_vec(buy_notional, shares_to_buy, side="buy")
 
-            fee = self._estimate_trade_fee(notional=notional, shares=shares, side="buy")
-            total_cost = notional + fee
-            if total_cost > self._cash:
-                continue
+        total_cost = float(buy_notional.sum() + buy_fees.sum())
+        if total_cost > self._cash > 0.0:
+            shrink = float(self._cash / total_cost)
+            shares_to_buy *= shrink
+            buy_notional *= shrink
+            buy_fees = self._estimate_trade_fee_vec(buy_notional, shares_to_buy, side="buy")
+            total_cost = float(buy_notional.sum() + buy_fees.sum())
 
-            self._shares[idx] += shares
-            self._cash -= total_cost
-            total_turnover += notional
-            total_fees += fee
+        self._shares += shares_to_buy
+        self._cash -= total_cost
 
         nav_after = self._calculate_nav(safe_prices)
+        total_turnover = float(sell_notional.sum() + buy_notional.sum())
+        total_fees = float(sell_fees.sum() + buy_fees.sum())
         return nav_after, total_turnover, total_fees
+
+    def _estimate_trade_fee_vec(
+        self,
+        notional: np.ndarray,
+        shares: np.ndarray,
+        side: str,
+    ) -> np.ndarray:
+        schedule = self._fee_schedule
+        notional_64 = np.asarray(notional, dtype=np.float64)
+        shares_64 = np.asarray(shares, dtype=np.float64)
+
+        commission = notional_64 * schedule.commission_bps / 10_000.0
+        slippage = notional_64 * schedule.slippage_bps / 10_000.0
+        fees = commission + slippage
+
+        if side != "sell":
+            return fees
+
+        if schedule.sec_fee_rate > 0.0:
+            sec = np.maximum(schedule.sec_fee_min, notional_64 * schedule.sec_fee_rate)
+            sec = np.where(notional_64 > 0.0, sec, 0.0)
+        else:
+            sec = np.zeros_like(notional_64)
+
+        taf = np.clip(shares_64 * schedule.taf_per_share, schedule.taf_min, schedule.taf_max)
+        taf = np.where(shares_64 > 0.0, taf, 0.0)
+        return fees + sec + taf
 
     def _estimate_trade_fee(self, notional: float, shares: float, side: str) -> float:
         schedule = self._fee_schedule
@@ -712,6 +778,32 @@ class StockEnv(_EnvBase):
         return out
 
 
+def _build_min_history_mask_from_valid_price_mask(
+    valid_price_mask: pd.DataFrame,
+    *,
+    lookback: int,
+) -> pd.DataFrame:
+    values = valid_price_mask.to_numpy(dtype=np.int16, copy=False)
+    n_rows, n_cols = values.shape
+    out = np.zeros((n_rows, n_cols), dtype=bool)
+
+    if n_rows == 0:
+        return pd.DataFrame(out, index=valid_price_mask.index, columns=valid_price_mask.columns)
+
+    if lookback <= 1:
+        out = values.astype(bool, copy=False)
+        return pd.DataFrame(out, index=valid_price_mask.index, columns=valid_price_mask.columns)
+
+    if n_rows >= lookback:
+        cumsum = np.cumsum(values, axis=0, dtype=np.int32)
+        rolling = cumsum[lookback - 1 :].copy()
+        if lookback < n_rows:
+            rolling[1:] -= cumsum[:-lookback]
+        out[lookback - 1 :] = rolling == lookback
+
+    return pd.DataFrame(out, index=valid_price_mask.index, columns=valid_price_mask.columns)
+
+
 def _canonical_execution_mode(mode: str) -> str:
     normalized = mode.strip().upper()
     if normalized in {"EOD", "EOD_MOC"}:
@@ -719,6 +811,20 @@ def _canonical_execution_mode(mode: str) -> str:
     if normalized in {"INTRADAY", "INTRADAY_1545_MOC", "PSEUDO_MOC_FRACTIONAL"}:
         return "INTRADAY"
     raise ValueError(f"Unsupported execution_mode: {mode}")
+
+
+def _canonical_simplex_mode(mode: str) -> str:
+    normalized = str(mode).strip().lower()
+    aliases = {
+        "entmax": "entmax15",
+        "entmax15": "entmax15",
+        "sparsemax": "sparsemax",
+        "softmax": "softmax",
+    }
+    resolved = aliases.get(normalized)
+    if resolved is None:
+        raise ValueError(f"Unsupported simplex_mode: {mode}")
+    return resolved
 
 
 def _resolve_ohlcv_columns(columns: pd.Index) -> dict[str, str] | None:
@@ -815,19 +921,57 @@ def _resolve_episode_bounds(
     return start_idx, end_idx
 
 
-def _sparse_simplex(logits: np.ndarray) -> np.ndarray:
-    finite_logits = np.where(np.isfinite(logits), logits, -1e9)
-    if entmax15 is not None and torch is not None:
+def _sparse_simplex(logits: np.ndarray, *, mode: str = "entmax15") -> np.ndarray:
+    if mode in {"entmax15", "sparsemax", "softmax"}:
+        resolved_mode = mode
+    else:
+        resolved_mode = _canonical_simplex_mode(mode)
+    finite_logits = np.where(np.isfinite(logits), logits, -1e9).astype(np.float64, copy=False)
+
+    if resolved_mode == "entmax15" and entmax15 is not None and torch is not None:
         with torch.no_grad():
             tensor = torch.as_tensor(finite_logits, dtype=torch.float32)
             weights = entmax15(tensor, dim=-1).cpu().numpy()
-        return weights.astype(np.float64)
+        weights = weights.astype(np.float64, copy=False)
+        total = float(weights.sum())
+        if total > 0.0:
+            return weights / total
 
+    if resolved_mode in {"entmax15", "sparsemax"}:
+        return _sparsemax_simplex(finite_logits)
+
+    return _softmax_simplex(finite_logits)
+
+
+def _softmax_simplex(finite_logits: np.ndarray) -> np.ndarray:
     shifted = finite_logits - np.max(finite_logits)
     exp = np.exp(shifted)
-    total = exp.sum()
-    if total <= 0:
+    total = float(exp.sum())
+    if total <= 0.0:
         out = np.zeros_like(finite_logits, dtype=np.float64)
         out[-1] = 1.0
         return out
     return (exp / total).astype(np.float64)
+
+
+def _sparsemax_simplex(finite_logits: np.ndarray) -> np.ndarray:
+    z = np.asarray(finite_logits, dtype=np.float64).reshape(-1)
+    z_sorted = np.sort(z)[::-1]
+    cumsum = np.cumsum(z_sorted)
+    ks = np.arange(1, z_sorted.size + 1, dtype=np.float64)
+    tau = (cumsum - 1.0) / ks
+    support = z_sorted > tau
+    if not np.any(support):
+        out = np.zeros_like(z, dtype=np.float64)
+        out[-1] = 1.0
+        return out
+
+    k = int(np.flatnonzero(support)[-1]) + 1
+    tau_k = tau[k - 1]
+    projected = np.maximum(z - tau_k, 0.0)
+    total = float(projected.sum())
+    if total <= 0.0:
+        out = np.zeros_like(z, dtype=np.float64)
+        out[int(np.argmax(z))] = 1.0
+        return out
+    return projected / total

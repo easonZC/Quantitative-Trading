@@ -26,6 +26,16 @@ from src.metrics.scoring import DEFAULT_SCORE_WEIGHTS, SCORING_FORMULA, compute_
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+_SUBPROC_THREAD_ENV_KEYS: tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+_SUBPROC_THREAD_CAP_ENABLE_ENV = "QTR_SUBPROC_THREAD_CAP"
+_SUBPROC_THREAD_CAP_LOG_ENV = "QTR_SUBPROC_THREAD_CAP_LOG"
+_SUBPROC_THREAD_CAP_LOGGED = False
+
 TEMPORAL_ENCODER_REGISTRY: dict[str, str] = {
     "TCN": "tcn",
     "Mamba": "mamba_ssm",
@@ -390,8 +400,11 @@ def _build_sb3_vec_env(
     if resolved_backend != "subproc":
         raise ValueError(f"Unsupported vec env backend: {resolved_backend!r}")
 
+    _configure_subproc_thread_cap(context="parent", emit_log=True)
+
     def _env_fn_factory() -> Callable[[], Any]:
         def _thunk() -> Any:
+            _configure_subproc_thread_cap(context="worker", emit_log=False)
             return make_env()
 
         return _thunk
@@ -400,6 +413,71 @@ def _build_sb3_vec_env(
     if start_method is None:
         return SubprocVecEnv(env_fns)
     return SubprocVecEnv(env_fns, start_method=start_method)
+
+
+def _env_flag(name: str, *, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    token = str(raw).strip().lower()
+    if token in {"1", "true", "yes", "y", "on"}:
+        return True
+    if token in {"0", "false", "no", "n", "off", ""}:
+        return False
+    return default
+
+
+def _configure_subproc_thread_cap(*, context: str, emit_log: bool) -> None:
+    global _SUBPROC_THREAD_CAP_LOGGED
+
+    if not _env_flag(_SUBPROC_THREAD_CAP_ENABLE_ENV, default=True):
+        return
+
+    for key in _SUBPROC_THREAD_ENV_KEYS:
+        os.environ[key] = "1"
+
+    torch_num_threads = "na"
+    torch_num_interop_threads = "na"
+    try:
+        import torch
+
+        try:
+            torch.set_num_threads(1)
+        except Exception:
+            pass
+        try:
+            if hasattr(torch, "set_num_interop_threads"):
+                torch.set_num_interop_threads(1)
+        except Exception:
+            pass
+        try:
+            torch_num_threads = str(int(torch.get_num_threads()))
+        except Exception:
+            pass
+        try:
+            torch_num_interop_threads = str(int(torch.get_num_interop_threads()))
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    if (
+        emit_log
+        and not _SUBPROC_THREAD_CAP_LOGGED
+        and _env_flag(_SUBPROC_THREAD_CAP_LOG_ENV, default=False)
+    ):
+        _SUBPROC_THREAD_CAP_LOGGED = True
+        print(
+            "SUBPROC_THREAD_CAP "
+            f"context={context} "
+            "OMP_NUM_THREADS=1 "
+            "MKL_NUM_THREADS=1 "
+            "OPENBLAS_NUM_THREADS=1 "
+            "NUMEXPR_NUM_THREADS=1 "
+            f"torch_num_threads={torch_num_threads} "
+            f"torch_num_interop_threads={torch_num_interop_threads}",
+            flush=True,
+        )
 
 
 def _resolve_bool_flag(
@@ -445,6 +523,12 @@ def _build_training_env_kwargs(
     stage_name: str,
 ) -> tuple[dict[str, Any], bool, int | None]:
     training_kwargs = dict(env_kwargs)
+    training_kwargs["rich_info"] = _resolve_bool_flag(
+        rl_cfg.get("rich_info", False),
+        stage_name=stage_name,
+        field_name="rich_info",
+        default=False,
+    )
     random_reset_start = _resolve_bool_flag(
         rl_cfg.get("random_reset_start", False),
         stage_name=stage_name,
@@ -901,6 +985,51 @@ def build_matrix_trial_grid(
         for logit_scale in logit_scales
         for cash_scale in cash_scales
     ]
+
+
+def _summarize_logit_pilot_results(
+    pilot_results: list[MatrixTrialResult],
+) -> list[dict[str, Any]]:
+    if not pilot_results:
+        return []
+
+    grouped: dict[float, list[MatrixTrialResult]] = {}
+    for item in pilot_results:
+        grouped.setdefault(float(item.logit_scale), []).append(item)
+
+    summary: list[dict[str, Any]] = []
+    for logit_scale in sorted(grouped):
+        bucket = grouped[logit_scale]
+        sharpe_values = [float(entry.val_sharpe) for entry in bucket]
+        return_values = [float(entry.total_return) for entry in bucket]
+        summary.append(
+            {
+                "logit_scale": float(logit_scale),
+                "n_trials": len(bucket),
+                "n_unique_seeds": len({int(entry.seed) for entry in bucket}),
+                "val_sharpe_mean": float(np.mean(sharpe_values)),
+                "val_sharpe_std": float(np.std(sharpe_values)),
+                "total_return_mean": float(np.mean(return_values)),
+                "total_return_std": float(np.std(return_values)),
+            },
+        )
+    return summary
+
+
+def _select_best_logit_scale_from_summary(
+    logit_summary: list[dict[str, Any]],
+) -> float:
+    if not logit_summary:
+        raise ValueError("logit_summary cannot be empty.")
+    best = max(
+        logit_summary,
+        key=lambda item: (
+            float(item["val_sharpe_mean"]),
+            float(item["total_return_mean"]),
+            -float(item["logit_scale"]),
+        ),
+    )
+    return float(best["logit_scale"])
 
 
 def build_friction_candidates(
@@ -1612,11 +1741,18 @@ def _build_env_kwargs(
         "fee_schedule": fee_schedule,
         "logit_scale": float(logit_scale),
         "cash_scale": float(cash_scale),
+        "simplex_mode": env_cfg.get("simplex_mode", "entmax15"),
         "topk": topk,
         "min_weight": float(env_cfg.get("min_weight", 0.0)),
         "band_weight": float(env_cfg.get("band_weight", 0.0)),
         "band_notional": float(env_cfg.get("band_notional", 0.0)),
         "min_trade_notional": float(env_cfg.get("min_trade_notional", 0.0)),
+        "skip_data_valid_mask": _resolve_bool_flag(
+            env_cfg.get("skip_data_valid_mask", False),
+            stage_name="env",
+            field_name="skip_data_valid_mask",
+            default=False,
+        ),
         "episode_start_date": env_cfg.get("episode_start_date"),
         "episode_end_date": env_cfg.get("episode_end_date"),
     }
@@ -2126,6 +2262,7 @@ def run_tcn_sac_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
         "fee_schedule": fee_schedule,
         "logit_scale": float(env_cfg.get("logit_scale", 5.0)),
         "cash_scale": float(env_cfg.get("cash_scale", 1.0)),
+        "simplex_mode": env_cfg.get("simplex_mode", "entmax15"),
         "topk": env_cfg.get("topk", 2),
         "min_weight": float(env_cfg.get("min_weight", 0.0)),
         "band_weight": float(env_cfg.get("band_weight", 0.0)),
@@ -3065,15 +3202,49 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
         logit_scales=logit_scales,
         cash_scales=cash_scales,
     )
+    reduction_cfg = dict(matrix_cfg.get("reduction", {}))
+    reduction_enabled = (
+        runtime_mode == "REAL"
+        and _resolve_bool_flag(
+            reduction_cfg.get("enabled", False),
+            stage_name="matrix_18_sac",
+            field_name="matrix.reduction.enabled",
+            default=False,
+        )
+    )
+    pilot_variant_signature = str(reduction_cfg.get("pilot_variant", "TCN-None-EntmaxOnly"))
+    pilot_cash_scale = float(reduction_cfg.get("pilot_cash_scale", cash_scales[0]))
+    final_seed = int(reduction_cfg.get("final_seed", seed_grid[0]))
+    final_cash_scale = float(reduction_cfg.get("final_cash_scale", pilot_cash_scale))
+
+    pilot_variant = None
+    pilot_grid: list[tuple[MatrixVariant, int, float, float]] = []
+    planned_trials = len(trial_grid)
+    if reduction_enabled:
+        variants_by_signature = {item.signature: item for item in variants}
+        pilot_variant = variants_by_signature.get(pilot_variant_signature)
+        if pilot_variant is None:
+            known_signatures = sorted(variants_by_signature)
+            raise ValueError(
+                "matrix.reduction.pilot_variant is not part of the official 18-group roster: "
+                f"{pilot_variant_signature}. Known variants={known_signatures}",
+            )
+        pilot_grid = [
+            (pilot_variant, int(seed_item), float(logit_scale_item), float(pilot_cash_scale))
+            for seed_item in seed_grid
+            for logit_scale_item in logit_scales
+        ]
+        planned_trials = len(pilot_grid) + len(variants)
     print(
         "MATRIX_RUN_START "
         f"runtime_mode={runtime_mode} "
-        f"trials={len(trial_grid)} "
+        f"trials={planned_trials} "
         f"variants={len(variants)} "
         f"seeds={seed_grid} "
         f"logit_scales={logit_scales} "
         f"cash_scales={cash_scales} "
-        f"folds={len(validation_folds)}",
+        f"folds={len(validation_folds)} "
+        f"reduction_enabled={reduction_enabled}",
         flush=True,
     )
 
@@ -3101,38 +3272,204 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
     )
 
     results: list[MatrixTrialResult] = []
+    reduction_details: dict[str, Any] | None = None
     try:
-        for index, (variant, trial_seed, logit_scale, cash_scale) in enumerate(trial_grid, start=1):
-            trial_started_at = time.perf_counter()
-            result = _run_single_matrix_trial(
-                variant=variant,
-                seed=trial_seed,
-                logit_scale=logit_scale,
-                cash_scale=cash_scale,
-                validation_folds=validation_folds,
-                env_cfg=env_cfg,
-                model_cfg=model_cfg,
-                rl_cfg=rl_cfg,
-                tiny_paths=tiny_paths,
-                run_dir=run_dir,
-                dry_run=dry_run,
-                trial_index=index,
-                trial_total=len(trial_grid),
-            )
-            results.append(result)
-            trial_elapsed_sec = time.perf_counter() - trial_started_at
+        if reduction_enabled:
+            trial_counter = 0
+            pilot_results: list[MatrixTrialResult] = []
+
+            assert pilot_variant is not None
             print(
-                "MATRIX_TRIAL "
-                f"idx={index}/{len(trial_grid)} "
-                f"variant={result.variant.signature} "
-                f"seed={result.seed} "
-                f"logit_scale={result.logit_scale:.2f} "
-                f"cash_scale={result.cash_scale:.2f} "
-                f"val_sharpe={result.val_sharpe:.6f} "
-                f"total_return={result.total_return:.6f} "
-                f"elapsed_sec={trial_elapsed_sec:.2f}",
+                "MATRIX_REDUCTION_STAGE "
+                "stage=pilot_logit_selection "
+                f"pilot_variant={pilot_variant.signature} "
+                f"pilot_trials={len(pilot_grid)} "
+                f"pilot_cash_scale={pilot_cash_scale:.2f}",
                 flush=True,
             )
+            for variant, trial_seed, logit_scale, cash_scale in pilot_grid:
+                trial_counter += 1
+                trial_started_at = time.perf_counter()
+                result = _run_single_matrix_trial(
+                    variant=variant,
+                    seed=trial_seed,
+                    logit_scale=logit_scale,
+                    cash_scale=cash_scale,
+                    validation_folds=validation_folds,
+                    env_cfg=env_cfg,
+                    model_cfg=model_cfg,
+                    rl_cfg=rl_cfg,
+                    tiny_paths=tiny_paths,
+                    run_dir=run_dir,
+                    dry_run=dry_run,
+                    trial_index=trial_counter,
+                    trial_total=planned_trials,
+                )
+                results.append(result)
+                pilot_results.append(result)
+                trial_elapsed_sec = time.perf_counter() - trial_started_at
+                print(
+                    "MATRIX_TRIAL "
+                    f"idx={trial_counter}/{planned_trials} "
+                    f"variant={result.variant.signature} "
+                    f"seed={result.seed} "
+                    f"logit_scale={result.logit_scale:.2f} "
+                    f"cash_scale={result.cash_scale:.2f} "
+                    f"val_sharpe={result.val_sharpe:.6f} "
+                    f"total_return={result.total_return:.6f} "
+                    f"elapsed_sec={trial_elapsed_sec:.2f} "
+                    "stage=pilot",
+                    flush=True,
+                )
+
+            pilot_logit_summary = _summarize_logit_pilot_results(pilot_results)
+            selected_logit_scale = _select_best_logit_scale_from_summary(pilot_logit_summary)
+            print(
+                "MATRIX_REDUCTION_PICK "
+                f"selected_logit_scale={selected_logit_scale:.2f} "
+                f"final_seed={final_seed} "
+                f"final_cash_scale={final_cash_scale:.2f}",
+                flush=True,
+            )
+
+            for entry in pilot_logit_summary:
+                print(
+                    "MATRIX_REDUCTION_LOGIT "
+                    f"logit_scale={float(entry['logit_scale']):.2f} "
+                    f"n_trials={int(entry['n_trials'])} "
+                    f"n_seeds={int(entry['n_unique_seeds'])} "
+                    f"val_sharpe_mean={float(entry['val_sharpe_mean']):.6f} "
+                    f"total_return_mean={float(entry['total_return_mean']):.6f}",
+                    flush=True,
+                )
+
+            print(
+                "MATRIX_REDUCTION_STAGE "
+                "stage=matrix_full_single_seed "
+                f"variants={len(variants)} "
+                f"final_seed={final_seed} "
+                f"selected_logit_scale={selected_logit_scale:.2f} "
+                f"final_cash_scale={final_cash_scale:.2f}",
+                flush=True,
+            )
+
+            existing_by_key: dict[tuple[str, int, float, float], MatrixTrialResult] = {
+                (
+                    item.variant.signature,
+                    int(item.seed),
+                    float(item.logit_scale),
+                    float(item.cash_scale),
+                ): item
+                for item in results
+            }
+            reused_trials = 0
+            for variant in variants:
+                trial_counter += 1
+                lookup_key = (
+                    variant.signature,
+                    int(final_seed),
+                    float(selected_logit_scale),
+                    float(final_cash_scale),
+                )
+                reused = existing_by_key.get(lookup_key)
+                if reused is not None:
+                    reused_trials += 1
+                    print(
+                        "MATRIX_TRIAL_REUSE "
+                        f"idx={trial_counter}/{planned_trials} "
+                        f"variant={reused.variant.signature} "
+                        f"seed={reused.seed} "
+                        f"logit_scale={reused.logit_scale:.2f} "
+                        f"cash_scale={reused.cash_scale:.2f} "
+                        "stage=matrix",
+                        flush=True,
+                    )
+                    continue
+
+                trial_started_at = time.perf_counter()
+                result = _run_single_matrix_trial(
+                    variant=variant,
+                    seed=final_seed,
+                    logit_scale=selected_logit_scale,
+                    cash_scale=final_cash_scale,
+                    validation_folds=validation_folds,
+                    env_cfg=env_cfg,
+                    model_cfg=model_cfg,
+                    rl_cfg=rl_cfg,
+                    tiny_paths=tiny_paths,
+                    run_dir=run_dir,
+                    dry_run=dry_run,
+                    trial_index=trial_counter,
+                    trial_total=planned_trials,
+                )
+                results.append(result)
+                existing_by_key[
+                    (
+                        result.variant.signature,
+                        int(result.seed),
+                        float(result.logit_scale),
+                        float(result.cash_scale),
+                    )
+                ] = result
+                trial_elapsed_sec = time.perf_counter() - trial_started_at
+                print(
+                    "MATRIX_TRIAL "
+                    f"idx={trial_counter}/{planned_trials} "
+                    f"variant={result.variant.signature} "
+                    f"seed={result.seed} "
+                    f"logit_scale={result.logit_scale:.2f} "
+                    f"cash_scale={result.cash_scale:.2f} "
+                    f"val_sharpe={result.val_sharpe:.6f} "
+                    f"total_return={result.total_return:.6f} "
+                    f"elapsed_sec={trial_elapsed_sec:.2f} "
+                    "stage=matrix",
+                    flush=True,
+                )
+
+            reduction_details = {
+                "enabled": True,
+                "pilot_variant": pilot_variant.signature,
+                "pilot_trial_count": len(pilot_grid),
+                "pilot_cash_scale": float(pilot_cash_scale),
+                "pilot_logit_summary": pilot_logit_summary,
+                "selected_logit_scale": float(selected_logit_scale),
+                "final_seed": int(final_seed),
+                "final_cash_scale": float(final_cash_scale),
+                "final_variant_count": len(variants),
+                "reused_trial_count": int(reused_trials),
+            }
+        else:
+            for index, (variant, trial_seed, logit_scale, cash_scale) in enumerate(trial_grid, start=1):
+                trial_started_at = time.perf_counter()
+                result = _run_single_matrix_trial(
+                    variant=variant,
+                    seed=trial_seed,
+                    logit_scale=logit_scale,
+                    cash_scale=cash_scale,
+                    validation_folds=validation_folds,
+                    env_cfg=env_cfg,
+                    model_cfg=model_cfg,
+                    rl_cfg=rl_cfg,
+                    tiny_paths=tiny_paths,
+                    run_dir=run_dir,
+                    dry_run=dry_run,
+                    trial_index=index,
+                    trial_total=len(trial_grid),
+                )
+                results.append(result)
+                trial_elapsed_sec = time.perf_counter() - trial_started_at
+                print(
+                    "MATRIX_TRIAL "
+                    f"idx={index}/{len(trial_grid)} "
+                    f"variant={result.variant.signature} "
+                    f"seed={result.seed} "
+                    f"logit_scale={result.logit_scale:.2f} "
+                    f"cash_scale={result.cash_scale:.2f} "
+                    f"val_sharpe={result.val_sharpe:.6f} "
+                    f"total_return={result.total_return:.6f} "
+                    f"elapsed_sec={trial_elapsed_sec:.2f}",
+                    flush=True,
+                )
     finally:
         if dataset_holder is not None:
             dataset_holder.cleanup()
@@ -3175,6 +3512,12 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
             "seeds": seed_grid,
             "logit_scales": logit_scales,
             "cash_scales": cash_scales,
+            "planned_trials": planned_trials,
+            "executed_trials": len(results),
+        },
+        "phase2_structure": {
+            "mode": "two_stage_reduction" if reduction_enabled else "full_grid",
+            "reduction": reduction_details,
         },
         "checkpoint_metric": "val_sharpe",
         "best_overall": {
@@ -3216,6 +3559,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
         f"trials={len(results)} "
         f"best_variant={best_overall.variant.signature} "
         f"val_sharpe={best_overall.val_sharpe:.6f} "
+        f"reduction_mode={'two_stage_reduction' if reduction_enabled else 'full_grid'} "
         f"report={report_path}",
         flush=True,
     )

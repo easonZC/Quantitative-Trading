@@ -32,6 +32,7 @@ def build_pit_masks(
     lookback: int,
     universe_path: str | Path | None = None,
     universe_col: str = "symbol",
+    include_data_valid_mask: bool = True,
 ) -> MaskBundle:
     if lookback < 1:
         raise ValueError("lookback must be >= 1")
@@ -45,11 +46,14 @@ def build_pit_masks(
         calendar=calendar,
         tickers=tickers,
     )
-    data_valid_mask = _build_data_valid_mask(
-        calendar=calendar,
-        tickers=tickers,
-        ohlcv_dir=ohlcv_dir,
-    )
+    if include_data_valid_mask:
+        data_valid_mask = _build_data_valid_mask(
+            calendar=calendar,
+            tickers=tickers,
+            ohlcv_dir=ohlcv_dir,
+        )
+    else:
+        data_valid_mask = pd.DataFrame(True, index=calendar, columns=tickers, dtype=bool)
     min_history_mask = _build_min_history_mask(
         data_valid_mask=data_valid_mask,
         lookback=lookback,
@@ -170,14 +174,23 @@ def _build_min_history_mask(
     data_valid_mask: pd.DataFrame,
     lookback: int,
 ) -> pd.DataFrame:
-    values = data_valid_mask.to_numpy(dtype=bool)
-    out = np.zeros_like(values, dtype=bool)
+    values = data_valid_mask.to_numpy(dtype=np.int16, copy=False)
+    n_rows, n_cols = values.shape
+    out = np.zeros((n_rows, n_cols), dtype=bool)
 
-    for column_idx in range(values.shape[1]):
-        streak = 0
-        for row_idx, is_valid in enumerate(values[:, column_idx]):
-            streak = streak + 1 if is_valid else 0
-            out[row_idx, column_idx] = streak >= lookback
+    if n_rows == 0:
+        return pd.DataFrame(out, index=data_valid_mask.index, columns=data_valid_mask.columns)
+
+    if lookback <= 1:
+        out = values.astype(bool, copy=False)
+        return pd.DataFrame(out, index=data_valid_mask.index, columns=data_valid_mask.columns)
+
+    if n_rows >= lookback:
+        cumsum = np.cumsum(values, axis=0, dtype=np.int32)
+        rolling = cumsum[lookback - 1 :].copy()
+        if lookback < n_rows:
+            rolling[1:] -= cumsum[:-lookback]
+        out[lookback - 1 :] = rolling == lookback
 
     return pd.DataFrame(out, index=data_valid_mask.index, columns=data_valid_mask.columns)
 

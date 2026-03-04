@@ -197,6 +197,81 @@ def test_intraday_mode_uses_exec_sequence_fill_prices_and_masking(tmp_path: Path
     assert not bool(step_info["tradeable_mask"][ccc_idx])
 
 
+def test_step_omits_large_info_arrays_when_rich_info_disabled(tmp_path: Path) -> None:
+    paths = _build_tiny_dataset(tmp_path)
+    env = StockEnv(
+        execution_mode="EOD",
+        lookback=2,
+        initial_cash=1_000.0,
+        ohlcv_dir=paths["ohlcv_dir"],
+        macro_path=paths["macro_path"],
+        constituents_path=paths["constituents_path"],
+        universe_path=paths["universe_path"],
+        intraday_snapshot_path=paths["snapshot_path"],
+        intraday_exec_path=paths["exec_path"],
+        topk=2,
+        band_weight=0.0,
+        band_notional=0.0,
+        min_trade_notional=0.0,
+        rich_info=False,
+    )
+
+    env.reset()
+    action = np.array([1.0, -1.0, -1.0, -1.0], dtype=np.float32)
+    _, _, _, _, step_info = env.step(action)
+
+    assert "nav" in step_info
+    assert "turnover_ratio" in step_info
+    assert "w_target" not in step_info
+    assert "w_hard" not in step_info
+    assert "fill_prices" not in step_info
+    assert "tradeable_mask" not in step_info
+    assert "shares" not in step_info
+
+
+def test_skip_data_valid_mask_matches_default_tradeable_mask(tmp_path: Path) -> None:
+    paths = _build_tiny_dataset(tmp_path)
+
+    bbb_path = paths["ohlcv_dir"] / "BBB.csv"
+    bbb = pd.read_csv(bbb_path)
+    bbb.loc[1, "adjClose"] = 0.0
+    bbb.to_csv(bbb_path, index=False)
+
+    common_kwargs = {
+        "execution_mode": "EOD",
+        "lookback": 2,
+        "initial_cash": 1_000.0,
+        "ohlcv_dir": paths["ohlcv_dir"],
+        "macro_path": paths["macro_path"],
+        "constituents_path": paths["constituents_path"],
+        "universe_path": paths["universe_path"],
+        "intraday_snapshot_path": paths["snapshot_path"],
+        "intraday_exec_path": paths["exec_path"],
+        "topk": 2,
+        "band_weight": 0.0,
+        "band_notional": 0.0,
+        "min_trade_notional": 0.0,
+    }
+
+    env_default = StockEnv(**common_kwargs, skip_data_valid_mask=False)
+    env_fast = StockEnv(**common_kwargs, skip_data_valid_mask=True)
+
+    try:
+        np.testing.assert_array_equal(env_default._tradeable, env_fast._tradeable)
+
+        aaa_idx = env_fast.tickers.index("AAA")
+        bbb_idx = env_fast.tickers.index("BBB")
+        assert not bool(env_fast._tradeable[0, aaa_idx])
+        assert bool(env_fast._tradeable[1, aaa_idx])
+        assert bool(env_fast._tradeable[2, aaa_idx])
+        assert not bool(env_fast._tradeable[0, bbb_idx])
+        assert not bool(env_fast._tradeable[1, bbb_idx])
+        assert not bool(env_fast._tradeable[2, bbb_idx])
+    finally:
+        env_default.close()
+        env_fast.close()
+
+
 def test_random_reset_start_respects_min_episode_steps(tmp_path: Path) -> None:
     paths = _build_tiny_dataset(tmp_path)
     env = StockEnv(

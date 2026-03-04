@@ -11,6 +11,14 @@ mkdir -p "$LOG_DIR"
 export PYTHONPATH="$ROOT_DIR/.depslite:$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="/tmp/dotnet:$PATH"
 
+# Cap CPU thread fan-out by default to avoid subproc oversubscription in Phase 3/4.
+: "${OMP_NUM_THREADS:=1}"
+: "${MKL_NUM_THREADS:=1}"
+: "${OPENBLAS_NUM_THREADS:=1}"
+: "${NUMEXPR_NUM_THREADS:=1}"
+: "${QTR_SUBPROC_THREAD_CAP:=1}"
+export OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_NUM_THREADS NUMEXPR_NUM_THREADS QTR_SUBPROC_THREAD_CAP
+
 run_step() {
   local name="$1"
   local config_path="$2"
