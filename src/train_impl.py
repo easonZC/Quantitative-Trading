@@ -228,6 +228,8 @@ class FrictionCalibrationResult:
     mean_turnover_ratio: float
     val_sharpe: float
     total_return: float
+    max_drawdown: float = 0.0
+    fold_id: str = "all"
 
 
 @dataclass
@@ -765,6 +767,7 @@ def select_friction_best_candidate(
                 "mean_turnover_ratio": 0.0,
                 "val_sharpe": 0.0,
                 "total_return": 0.0,
+                "max_drawdown": 0.0,
                 "attempted_orders": 0.0,
                 "failed_orders": 0.0,
             },
@@ -775,6 +778,7 @@ def select_friction_best_candidate(
         bucket["mean_turnover_ratio"] += float(item.mean_turnover_ratio)
         bucket["val_sharpe"] += float(item.val_sharpe)
         bucket["total_return"] += float(item.total_return)
+        bucket["max_drawdown"] += float(item.max_drawdown)
         bucket["attempted_orders"] += float(item.attempted_orders)
         bucket["failed_orders"] += float(item.failed_orders)
 
@@ -786,6 +790,7 @@ def select_friction_best_candidate(
         mean_turnover_ratio = float(bucket["mean_turnover_ratio"] / n_models)
         mean_val_sharpe = float(bucket["val_sharpe"] / n_models)
         mean_total_return = float(bucket["total_return"] / n_models)
+        mean_max_drawdown = float(bucket["max_drawdown"] / n_models)
         score = float((order_weight * avg_orders_per_day) + (failure_weight * execution_failure_rate))
         aggregates.append(
             {
@@ -798,8 +803,14 @@ def select_friction_best_candidate(
                 "mean_turnover_ratio": mean_turnover_ratio,
                 "mean_val_sharpe": mean_val_sharpe,
                 "mean_total_return": mean_total_return,
+                "mean_max_drawdown": mean_max_drawdown,
                 "attempted_orders": int(round(bucket["attempted_orders"])),
                 "failed_orders": int(round(bucket["failed_orders"])),
+                "return": mean_total_return,
+                "sharpe": mean_val_sharpe,
+                "max_drawdown": mean_max_drawdown,
+                "turnover": mean_turnover_ratio,
+                "exec_fail_rate": execution_failure_rate,
                 "score": score,
             },
         )
@@ -5721,7 +5732,9 @@ def _resolve_friction_report_path(input_cfg: dict[str, Any]) -> Path:
         if not report_path.is_absolute():
             report_path = PROJECT_ROOT / report_path
         if report_path.is_dir():
-            report_path = report_path / "friction_calibration_report.json"
+            preferred = report_path / "friction_report.json"
+            legacy = report_path / "friction_calibration_report.json"
+            report_path = preferred if preferred.exists() else legacy
         if not report_path.exists():
             raise FileNotFoundError(f"Friction calibration report does not exist: {report_path}")
         return report_path
@@ -5730,9 +5743,11 @@ def _resolve_friction_report_path(input_cfg: dict[str, Any]) -> Path:
     root = Path(str(root_cfg))
     if not root.is_absolute():
         root = PROJECT_ROOT / root
-    candidates = sorted(root.glob("*/friction_calibration_report.json"))
+    candidates = sorted(
+        set(root.glob("*/friction_report.json")) | set(root.glob("*/friction_calibration_report.json")),
+    )
     if not candidates:
-        raise FileNotFoundError(f"No friction_calibration_report.json found under: {root}")
+        raise FileNotFoundError(f"No friction report found under: {root}")
     return candidates[-1]
 
 
@@ -6438,6 +6453,7 @@ def _run_single_friction_trial(
     start_idx: int,
     end_idx: int,
     max_steps: int | None,
+    fold_id: str = "all",
 ) -> FrictionCalibrationResult:
     from src.envs import StockEnv
 
@@ -6451,6 +6467,7 @@ def _run_single_friction_trial(
             total_steps = max(0, min(total_steps, int(max_steps)))
 
         returns: list[float] = []
+        nav_series: list[float] = [float(env.initial_cash)]
         attempted_orders = 0
         failed_orders = 0
         executed_orders = 0
@@ -6488,6 +6505,7 @@ def _run_single_friction_trial(
             turnover_ratio_sum += float(info["turnover_ratio"])
             returns.append(float(reward))
             nav_end = float(info["nav"])
+            nav_series.append(nav_end)
             prev_w_hard = w_hard
             steps_done += 1
 
@@ -6500,6 +6518,7 @@ def _run_single_friction_trial(
         mean_turnover_ratio = float(turnover_ratio_sum / n_days)
         val_sharpe = _compute_val_sharpe(np.asarray(returns, dtype=np.float64))
         total_return = float(nav_end / max(float(env.initial_cash), 1e-12) - 1.0)
+        max_drawdown = _compute_max_drawdown(np.asarray(nav_series, dtype=np.float64))
     finally:
         env.close()
 
@@ -6518,6 +6537,8 @@ def _run_single_friction_trial(
         mean_turnover_ratio=mean_turnover_ratio,
         val_sharpe=val_sharpe,
         total_return=total_return,
+        max_drawdown=max_drawdown,
+        fold_id=str(fold_id),
     )
 
 
@@ -6686,6 +6707,8 @@ def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) 
             "mean_turnover_ratio": item.mean_turnover_ratio,
             "val_sharpe": item.val_sharpe,
             "total_return": item.total_return,
+            "max_drawdown": item.max_drawdown,
+            "fold_id": item.fold_id,
         }
         for item in results
     ]
@@ -6734,6 +6757,333 @@ def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) 
         f"best_band_notional={float(best_candidate['band_notional']):.2f} "
         f"avg_orders_per_day={float(best_candidate['avg_orders_per_day']):.4f} "
         f"execution_failure_rate={float(best_candidate['execution_failure_rate']):.6f} "
+        f"score={float(best_candidate['score']):.6f} "
+        f"report={report_file}",
+    )
+
+
+def _resolve_phase4_friction_real_folds(
+    calibration_cfg: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]]]:
+    fold_path_raw = calibration_cfg.get("cv_folds_path", "conf/exec/cv_folds.yaml")
+    folds_path = _resolve_project_path(Path(str(fold_path_raw)))
+    if not folds_path.exists():
+        raise FileNotFoundError(f"phase4_friction_calibration_real requires folds config: {folds_path}")
+
+    payload = _load_config(folds_path)
+    folds_raw = payload.get("folds")
+    if not isinstance(folds_raw, list) or not folds_raw:
+        raise ValueError(f"phase4_friction_calibration_real requires non-empty folds in {folds_path}.")
+
+    pre_2024_cutoff = pd.Timestamp("2024-01-01")
+    resolved: list[dict[str, Any]] = []
+    for idx, fold in enumerate(folds_raw, start=1):
+        if not isinstance(fold, dict):
+            raise ValueError(f"Fold entry #{idx} must be a mapping/dict.")
+        fold_id = str(fold.get("fold_id", f"fold_{idx}"))
+        val_start = _parse_calendar_date(fold.get("val_start"), field_name=f"{fold_id}.val_start")
+        val_end = _parse_calendar_date(fold.get("val_end"), field_name=f"{fold_id}.val_end")
+        if val_end < val_start:
+            raise ValueError(
+                f"Fold {fold_id} has val_end before val_start: "
+                f"{val_start.date()} -> {val_end.date()}",
+            )
+        if val_end >= pre_2024_cutoff:
+            raise ValueError(
+                "phase4_friction_calibration_real detected validation window leakage into "
+                "2024-2026 blind test range; calibration must stay strictly pre-2024. "
+                f"offending fold={fold_id}, val_end={val_end.date()}",
+            )
+        resolved.append(
+            {
+                "fold_id": fold_id,
+                "val_start": str(val_start.date()),
+                "val_end": str(val_end.date()),
+                "val_start_ts": val_start,
+                "val_end_ts": val_end,
+            },
+        )
+    return str(folds_path), resolved
+
+
+def _load_friction_grid_config(
+    calibration_cfg: dict[str, Any],
+) -> tuple[str, list[int], list[dict[str, Any]]]:
+    grid_path_raw = calibration_cfg.get("friction_grid_path", "conf/exec/friction_grid.yaml")
+    grid_path = _resolve_project_path(Path(str(grid_path_raw)))
+    if not grid_path.exists():
+        raise FileNotFoundError(f"phase4_friction_calibration_real requires friction grid: {grid_path}")
+
+    payload = _load_config(grid_path)
+    k_live_values = [int(v) for v in payload.get("k_live_grid", [8, 10, 12, 15, 18])]
+    rebalance_bands_raw = payload.get("rebalance_band_grid")
+    if not isinstance(rebalance_bands_raw, list) or not rebalance_bands_raw:
+        raise ValueError(f"friction grid must define non-empty rebalance_band_grid in {grid_path}.")
+
+    rebalance_bands: list[dict[str, Any]] = []
+    for idx, item in enumerate(rebalance_bands_raw, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"rebalance_band_grid entry #{idx} in {grid_path} must be a mapping/dict.")
+        rebalance_bands.append(item)
+    return str(grid_path), k_live_values, rebalance_bands
+
+
+def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: bool) -> None:
+    _append_local_deps()
+    from src.envs import StockEnv
+
+    if dry_run:
+        raise ValueError("phase4_friction_calibration_real forbids --dry-run; run REAL only.")
+
+    runtime_mode = _resolve_run_mode(config, dry_run=bool(dry_run))
+    if runtime_mode != "REAL":
+        raise ValueError("phase4_friction_calibration_real requires run_mode=REAL and env.use_tiny_data=false.")
+
+    seed = int(config.get("seed", 20260304))
+    _set_seed(seed)
+
+    env_cfg = dict(config.get("env", {}))
+    input_cfg = dict(config.get("input", {}))
+    calibration_cfg = dict(config.get("friction_calibration_real", {}))
+    run_cfg = dict(config.get("run", {}))
+
+    folds_path, fold_windows_raw = _resolve_phase4_friction_real_folds(calibration_cfg)
+    friction_grid_path, k_live_values, rebalance_bands = _load_friction_grid_config(calibration_cfg)
+    candidates = build_friction_candidates(
+        k_live_values=k_live_values,
+        rebalance_bands=rebalance_bands,
+    )
+    if not candidates:
+        raise ValueError("No friction candidates were generated from conf/exec/friction_grid.yaml.")
+
+    report_path_raw = input_cfg.get("best_models_report", "best_models/best_models_report.json")
+    report_path = Path(report_path_raw)
+    if not report_path.is_absolute():
+        report_path = PROJECT_ROOT / report_path
+    if not report_path.exists():
+        raise FileNotFoundError(f"best_models report not found: {report_path}")
+
+    with report_path.open("r", encoding="utf-8") as fp:
+        best_models_payload = json.load(fp) or {}
+    source_manifest = best_models_payload.get("manifest", {})
+    source_run_mode = str(source_manifest.get("run_mode", "")).strip().upper()
+    if source_run_mode != "REAL":
+        raise ValueError(
+            "phase4_friction_calibration_real requires best_models_report manifest.run_mode=REAL; "
+            f"got {source_run_mode or '<missing>'}.",
+        )
+    selected_models = best_models_payload.get("selected_models", [])
+    if not isinstance(selected_models, list) or len(selected_models) != 4:
+        raise RuntimeError(
+            "phase4_friction_calibration_real requires exactly 4 selected models from best_models_report; "
+            f"got {len(selected_models) if isinstance(selected_models, list) else '<invalid>'}.",
+        )
+
+    profiles = _load_calibration_model_profiles(
+        report_path,
+        dry_run=False,
+        max_models=4,
+    )
+    if len(profiles) != 4:
+        raise RuntimeError(
+            "phase4_friction_calibration_real requires 4 calibration model profiles; "
+            f"got {len(profiles)}.",
+        )
+
+    max_steps_raw = calibration_cfg.get("max_steps")
+    max_steps = None if max_steps_raw is None else int(max_steps_raw)
+    if max_steps is not None and max_steps <= 0:
+        raise ValueError(
+            f"phase4_friction_calibration_real.max_steps must be positive when set, got {max_steps}.",
+        )
+
+    tiny_paths, dataset_holder = _resolve_dataset_paths(
+        env_cfg,
+        prefix="phase4_friction_calibration_real_",
+    )
+    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
+
+    probe_env_kwargs = _build_env_kwargs(
+        env_cfg,
+        tiny_paths,
+        fee_schedule,
+        logit_scale=float(profiles[0]["logit_scale"]),
+        cash_scale=float(profiles[0]["cash_scale"]),
+        topk=int(candidates[0].k_live),
+    )
+
+    probe_env = StockEnv(**probe_env_kwargs)
+    try:
+        calendar = probe_env.calendar
+        fold_windows: list[dict[str, Any]] = []
+        for fold in fold_windows_raw:
+            start_idx, end_idx = _resolve_eval_window_indices(
+                calendar=calendar,
+                start_date=pd.Timestamp(fold["val_start_ts"]),
+                end_date=pd.Timestamp(fold["val_end_ts"]),
+            )
+            resolved_start = pd.Timestamp(calendar[start_idx]).date()
+            resolved_end = pd.Timestamp(calendar[end_idx]).date()
+            if pd.Timestamp(resolved_end) >= pd.Timestamp("2024-01-01"):
+                raise ValueError(
+                    "phase4_friction_calibration_real resolved fold into 2024+ interval; "
+                    "strictly forbidden for calibration. "
+                    f"fold={fold['fold_id']}, resolved_end={resolved_end}",
+                )
+            fold_windows.append(
+                {
+                    "fold_id": str(fold["fold_id"]),
+                    "val_start": str(resolved_start),
+                    "val_end": str(resolved_end),
+                    "start_index": int(start_idx),
+                    "end_index": int(end_idx),
+                    "n_calendar_days": int(end_idx - start_idx + 1),
+                },
+            )
+    finally:
+        probe_env.close()
+
+    results: list[FrictionCalibrationResult] = []
+    try:
+        for candidate in candidates:
+            for fold in fold_windows:
+                for profile in profiles:
+                    env_kwargs = _build_env_kwargs(
+                        env_cfg,
+                        tiny_paths,
+                        fee_schedule,
+                        logit_scale=float(profile["logit_scale"]),
+                        cash_scale=float(profile["cash_scale"]),
+                        topk=int(candidate.k_live),
+                    )
+                    env_kwargs["band_weight"] = float(candidate.band_weight)
+                    env_kwargs["band_notional"] = float(candidate.band_notional)
+
+                    trial = _run_single_friction_trial(
+                        env_kwargs=env_kwargs,
+                        profile=profile,
+                        candidate=candidate,
+                        start_idx=int(fold["start_index"]),
+                        end_idx=int(fold["end_index"]),
+                        max_steps=max_steps,
+                        fold_id=str(fold["fold_id"]),
+                    )
+                    results.append(trial)
+    finally:
+        if dataset_holder is not None:
+            dataset_holder.cleanup()
+
+    objective_cfg = dict(calibration_cfg.get("objective", {}))
+    order_weight = float(objective_cfg.get("order_weight", 0.05))
+    failure_weight = float(objective_cfg.get("failure_weight", 1.0))
+    best_candidate, aggregate_results = select_friction_best_candidate(
+        results,
+        order_weight=order_weight,
+        failure_weight=failure_weight,
+    )
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_cfg.get("output_dir", "runs/friction_calibration")) / run_id
+    if not run_dir.is_absolute():
+        run_dir = PROJECT_ROOT / run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    start_date = min(pd.Timestamp(item["val_start"]).date() for item in fold_windows)
+    end_date = max(pd.Timestamp(item["val_end"]).date() for item in fold_windows)
+    data_version = str(run_cfg.get("data_version", "sp100_adj_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase4_friction_calibration_real",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+        dry_run=False,
+        start_date=start_date,
+        end_date=end_date,
+        run_mode="REAL",
+    )
+
+    per_trial_payload = [
+        {
+            "model_id": item.model_id,
+            "variant": item.variant,
+            "algorithm": item.algorithm,
+            "fold_id": item.fold_id,
+            "k_live": item.k_live,
+            "band_weight": item.band_weight,
+            "band_notional": item.band_notional,
+            "n_days": item.n_days,
+            "return": item.total_return,
+            "sharpe": item.val_sharpe,
+            "max_drawdown": item.max_drawdown,
+            "turnover": item.mean_turnover_ratio,
+            "exec_fail_rate": item.execution_failure_rate,
+            "avg_orders_per_day": item.avg_orders_per_day,
+            "attempted_orders": item.attempted_orders,
+            "failed_orders": item.failed_orders,
+        }
+        for item in results
+    ]
+
+    report_payload = {
+        "manifest": manifest,
+        "run_mode": "REAL",
+        "dry_run": False,
+        "source_best_models_report": str(report_path),
+        "source_best_models_run_mode": source_run_mode,
+        "cv_folds_path": folds_path,
+        "friction_grid_path": friction_grid_path,
+        "validation_folds": fold_windows,
+        "guardrails": {
+            "strict_pre_2024_only": True,
+            "max_allowed_end_date": "2023-12-31",
+            "hard_error_on_2024_plus": True,
+            "message": "严禁在 2024-2026 测试区间拟合，检测到越界将直接报错。",
+        },
+        "objective": {
+            "order_weight": order_weight,
+            "failure_weight": failure_weight,
+            "score_formula": "score = order_weight * avg_orders_per_day + failure_weight * execution_failure_rate",
+        },
+        "candidate_grid_size": int(len(candidates)),
+        "model_profiles": profiles,
+        "best_candidate": best_candidate,
+        "selected_friction_params": {
+            "K_live": int(best_candidate["k_live"]),
+            "rebalance_band": {
+                "band_weight": float(best_candidate["band_weight"]),
+                "band_notional": float(best_candidate["band_notional"]),
+            },
+        },
+        "aggregate_results": aggregate_results,
+        "per_trial_results": per_trial_payload,
+    }
+
+    report_file = run_dir / "friction_report.json"
+    with report_file.open("w", encoding="utf-8") as fp:
+        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
+
+    legacy_report_file = run_dir / "friction_calibration_report.json"
+    with legacy_report_file.open("w", encoding="utf-8") as fp:
+        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
+
+    pd.DataFrame(aggregate_results).to_csv(run_dir / "friction_aggregate.csv", index=False)
+    pd.DataFrame(per_trial_payload).to_csv(run_dir / "friction_per_trial.csv", index=False)
+
+    manifest_path = run_dir / "run_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as fp:
+        json.dump(manifest, fp, ensure_ascii=True, indent=2)
+
+    print(
+        "FRICTION_CALIBRATION_REAL "
+        f"models={len(profiles)} "
+        f"folds={len(fold_windows)} "
+        f"candidates={len(candidates)} "
+        f"best_k_live={int(best_candidate['k_live'])} "
+        f"best_band_weight={float(best_candidate['band_weight']):.6f} "
+        f"best_band_notional={float(best_candidate['band_notional']):.2f} "
         f"score={float(best_candidate['score']):.6f} "
         f"report={report_file}",
     )
@@ -8189,6 +8539,9 @@ def main() -> None:
         return
     if runner == "phase4_lean_sanity_real":
         run_phase4_lean_sanity_real(config=config, dry_run=bool(args.dry_run))
+        return
+    if runner == "phase4_friction_calibration_real":
+        run_phase4_friction_calibration_real(config=config, dry_run=bool(args.dry_run))
         return
     if runner == "four_track_lean_final_backtest":
         run_four_track_lean_final_backtest(config=config, dry_run=bool(args.dry_run))

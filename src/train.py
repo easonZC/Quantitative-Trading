@@ -7,6 +7,7 @@ from src.runners.phase2_matrix import run_matrix_18_sac
 from src.runners.phase3_auto_iteration import run_structural_auto_iteration
 from src.runners.phase3_final_optuna import run_final_optuna_tuning
 from src.runners.phase4_four_track import run_four_track_lean_final_backtest
+from src.runners.phase4_friction_calibration_real import run_phase4_friction_calibration_real
 from src.runners.phase4_lean_sanity_real import run_phase4_lean_sanity_real
 from src.runners.phase4_paper import run_phase_b_paper_trading
 from src.runners.phase4_production_report import run_production_report
@@ -23,6 +24,7 @@ _RUNNER_DISPATCH: dict[str, RunnerCallable] = {
     "physical_friction_calibration": _impl.run_physical_friction_calibration,
     "local_lean_sanity": _impl.run_local_lean_sanity,
     "phase4_lean_sanity_real": run_phase4_lean_sanity_real,
+    "phase4_friction_calibration_real": run_phase4_friction_calibration_real,
     "four_track_lean_final_backtest": run_four_track_lean_final_backtest,
     "phase_b_paper_trading": run_phase_b_paper_trading,
     "production_report": run_production_report,

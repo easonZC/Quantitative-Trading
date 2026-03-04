@@ -198,7 +198,7 @@
     - `sanity_report.json` 内含 `model_id, best_model_path, git_sha, run_mode=REAL`
     - 若 tracking_error >= 10%：runner 必须返回非 0（阻止后续步骤继续）
 
-- [ ] **5.8.2 物理摩擦参数标定必须在 2024 之前的 Val 区间（REAL）**
+- [x] **5.8.2 物理摩擦参数标定必须在 2024 之前的 Val 区间（REAL）**
   - 新增/完善 runner：`src/runners/phase4_friction_calibration_real.py`
   - 规则：
     - 标定区间必须来自 `conf/exec/cv_folds.yaml` 的 Val 段，且结束日期 < 2024-01-01

@@ -1,0 +1,9 @@
+k_live_grid: [8, 10, 12, 15, 18]
+
+rebalance_band_grid:
+  - band_weight: 0.005
+    band_notional: 25.0
+  - band_weight: 0.010
+    band_notional: 50.0
+  - band_weight: 0.015
+    band_notional: 75.0
