@@ -149,7 +149,7 @@
   - **DoD**：Phase3 选择冠军/四强必须按 `val_score` 排序（禁止仅按 Sharpe）。
 
 ### 5.6 Phase2/3 归档纪律（baseline_models 18 全归档，best_models 4 强阵容）
-- [ ] **5.6.1 baseline_models：18 组全量归档（不可缩水）**
+- [x] **5.6.1 baseline_models：18 组全量归档（不可缩水）**
   - 从 matrix_report 逐 variant 复制 best checkpoint 到 `baseline_models/`
   - 命名：`{Temporal}_{Mixer}_{Mapping}_{RL}_base.pth`（18 个必须齐全）
   - **DoD**：`baseline_models/baseline_report.json` 列出 18 项并验证文件存在。

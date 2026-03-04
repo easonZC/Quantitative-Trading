@@ -2741,35 +2741,9 @@ def _parse_variant_signature(signature: str) -> tuple[str, str, str]:
     return temporal, mixer, execution_mapping
 
 
-def _select_group_key(
-    *,
-    temporal: str,
-    mixer: str,
-    execution_mapping: str,
-    signature: str,
-    group_by: str,
-) -> str:
-    if group_by == "temporal":
-        return temporal
-    if group_by == "mixer":
-        return mixer
-    if group_by == "execution_mapping":
-        return execution_mapping
-    if group_by == "variant":
-        return signature
-    raise ValueError(f"Unsupported group_by setting: {group_by}")
-
-
 def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> None:
     promotion_cfg = dict(config.get("promotion", {}))
     hard_filters = _load_promotion_hard_filters(promotion_cfg)
-    group_by = str(promotion_cfg.get("group_by", "temporal"))
-    top_k_per_group = int(promotion_cfg.get("top_k_per_group", 1))
-    min_val_sharpe = float(promotion_cfg.get("min_val_sharpe", 0.0))
-    min_total_return = float(promotion_cfg.get("min_total_return", -np.inf))
-
-    if top_k_per_group <= 0:
-        raise ValueError("top_k_per_group must be >= 1")
 
     report_path = _resolve_matrix_report_path(promotion_cfg)
     with report_path.open("r", encoding="utf-8") as fp:
@@ -2789,38 +2763,24 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
         reverse=True,
     )
 
-    selected: list[dict[str, Any]] = []
-    hard_filter_rejections: list[str] = []
-    selected_counts: dict[str, int] = {}
+    required_variants = build_matrix_variants()
+    required_signatures = [variant.signature for variant in required_variants]
+    required_signature_set = set(required_signatures)
+
+    selected_by_variant: dict[str, dict[str, Any]] = {}
     for item in leaderboard:
         signature = str(item["variant"])
-        temporal, mixer, execution_mapping = _parse_variant_signature(signature)
-        group_key = _select_group_key(
-            temporal=temporal,
-            mixer=mixer,
-            execution_mapping=execution_mapping,
-            signature=signature,
-            group_by=group_by,
-        )
-        if selected_counts.get(group_key, 0) >= top_k_per_group:
+        if signature in selected_by_variant:
             continue
+        if signature not in required_signature_set:
+            raise RuntimeError(
+                "Matrix report contains variant outside the official 18-group roster: "
+                f"{signature}",
+            )
+        temporal, mixer, execution_mapping = _parse_variant_signature(signature)
 
         val_sharpe = float(item.get("val_sharpe", float("-inf")))
         total_return = float(item.get("total_return", float("-inf")))
-        if val_sharpe < min_val_sharpe or total_return < min_total_return:
-            continue
-        hard_passed, hard_reason = _passes_promotion_hard_filters(
-            identifier=signature,
-            runtime_mode=source_run_mode,
-            hard_filters=hard_filters,
-            total_return=total_return,
-            metrics_agg=dict(item.get("metrics_agg", {})),
-            payload=item,
-        )
-        if not hard_passed:
-            if hard_reason is not None:
-                hard_filter_rejections.append(hard_reason)
-            continue
 
         checkpoint_path = Path(str(item["checkpoint_path"]))
         if not checkpoint_path.is_absolute():
@@ -2828,34 +2788,28 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
         if not checkpoint_path.exists():
             raise FileNotFoundError(f"Checkpoint missing for {signature}: {checkpoint_path}")
 
-        rank = selected_counts.get(group_key, 0) + 1
-        selected_counts[group_key] = rank
-        selected.append(
-            {
-                "group_key": group_key,
-                "group_rank": rank,
-                "variant": signature,
-                "temporal": temporal,
-                "mixer": mixer,
-                "execution_mapping": execution_mapping,
-                "seed": int(item["seed"]),
-                "logit_scale": float(item["logit_scale"]),
-                "cash_scale": float(item["cash_scale"]),
-                "val_sharpe": val_sharpe,
-                "total_return": total_return,
-                "checkpoint_path": checkpoint_path,
-            },
-        )
+        selected_by_variant[signature] = {
+            "group_key": signature,
+            "group_rank": 1,
+            "variant": signature,
+            "temporal": temporal,
+            "mixer": mixer,
+            "execution_mapping": execution_mapping,
+            "seed": int(item["seed"]),
+            "logit_scale": float(item["logit_scale"]),
+            "cash_scale": float(item["cash_scale"]),
+            "val_sharpe": val_sharpe,
+            "total_return": total_return,
+            "checkpoint_path": checkpoint_path,
+        }
 
-    if not selected:
-        hard_filter_msg = ""
-        if hard_filter_rejections:
-            hard_filter_msg = f" hard_filter_rejections={hard_filter_rejections[:3]}"
+    missing_signatures = [sig for sig in required_signatures if sig not in selected_by_variant]
+    if missing_signatures:
         raise RuntimeError(
-            "No eligible baseline models found after filtering "
-            f"(min_val_sharpe={min_val_sharpe}, min_total_return={min_total_return})."
-            f"{hard_filter_msg}",
+            "Baseline archiving requires all 18 matrix variants; missing variants: "
+            f"{missing_signatures}",
         )
+    selected = [selected_by_variant[sig] for sig in required_signatures]
 
     output_dir = Path(promotion_cfg.get("output_dir", "baseline_models"))
     if not output_dir.is_absolute():
@@ -2864,16 +2818,13 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
 
     promoted_records: list[dict[str, Any]] = []
     for item in selected:
-        suffix = ""
-        if top_k_per_group > 1:
-            suffix = f"_r{item['group_rank']}"
-        destination_name = (
-            f"{item['temporal']}_{item['mixer']}_{item['execution_mapping']}_SAC_base{suffix}.pth"
-        )
+        destination_name = f"{item['temporal']}_{item['mixer']}_{item['execution_mapping']}_SAC_base.pth"
         destination_path = output_dir / destination_name
 
         if not dry_run:
             shutil.copy2(item["checkpoint_path"], destination_path)
+            if not destination_path.exists():
+                raise FileNotFoundError(f"Baseline checkpoint copy failed: {destination_path}")
 
         promoted_records.append(
             {
@@ -2924,11 +2875,13 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "dry_run": bool(dry_run),
         "selection_rule": {
-            "group_by": group_by,
-            "top_k_per_group": top_k_per_group,
-            "min_val_sharpe": min_val_sharpe,
-            "min_total_return": min_total_return,
+            "rule_name": "archive_all_matrix_18_variants_hardcoded",
+            "required_variant_count": len(required_signatures),
+            "required_variants": required_signatures,
+            "checkpoint_metric": "val_sharpe",
             "hard_filters": _hard_filter_rule_payload(hard_filters),
+            "hard_filters_applied": False,
+            "hard_filters_note": "Phase 5.6.1 requires full 18-variant baseline archiving without shrinkage.",
         },
         "selected_models": promoted_records,
     }
@@ -2939,7 +2892,7 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
     print(
         "BASELINE_DONE "
         f"selected={len(promoted_records)} "
-        f"group_by={group_by} "
+        "group_by=variant "
         f"output={output_dir} "
         f"report={report_path}",
     )
