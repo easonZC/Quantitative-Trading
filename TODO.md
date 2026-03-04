@@ -58,7 +58,7 @@
 - [x] **5.0.3 “不得发明模型/算法名”规则（MODEL_ZOO 优先）**
   - 任何新增 `encoder/mixer/mapping/rl_agent` **必须先登记到 `docs/MODEL_ZOO.md`**（含来源、实现路径、状态 Implemented/Planned、关键超参范围），再注册到代码 registry。
   - **DoD**：新增测试 `tests/test_registry_matches_model_zoo.py`：registry 出现 MODEL_ZOO 未登记 key → fail。
-- [ ] **5.0.4 RL 代码归档规范：Online vs Offline/Generative**
+- [x] **5.0.4 RL 代码归档规范：Online vs Offline/Generative**
   - **Online RL（SB3：SAC/PPO 等）**：推理侧统一放在 `src/policies/`（PolicyLoader 负责加载与 predict）。
   - **Offline / Generative RL（Diffusion‑QL/DTQL/IDQL/EDP/TD3+BC/IQL 等）**：训练与推理主逻辑统一归档到 `src/rl_agents/`（该目录必须不再为空）。
   - **DoD**：`src/rl_agents/__init__.py` 必须能列出已实现 agent keys（与 MODEL_ZOO 对齐）。

@@ -1584,6 +1584,7 @@ def _run_single_matrix_trial(
     from stable_baselines3.common.vec_env import DummyVecEnv
 
     from src.envs import StockEnv
+    from src.policies import wrap_online_policy
 
     _set_seed(seed)
     torch.manual_seed(seed)
@@ -1686,8 +1687,9 @@ def _run_single_matrix_trial(
     finally:
         vec_env.close()
 
+    eval_policy = wrap_online_policy("sac", model)
     val_sharpe, total_return = _evaluate_matrix_policy(
-        model,
+        eval_policy,
         env_kwargs=env_kwargs,
         seed=seed + 17,
     )
@@ -2481,6 +2483,7 @@ def _run_single_structural_sb3_trial(
     from stable_baselines3.common.vec_env import DummyVecEnv
 
     from src.envs import StockEnv
+    from src.policies import wrap_online_policy
 
     algorithm = _normalize_algorithm_name(algorithm)
     _set_seed(seed)
@@ -2612,8 +2615,9 @@ def _run_single_structural_sb3_trial(
     finally:
         vec_env.close()
 
+    eval_policy = wrap_online_policy(algorithm, model)
     val_sharpe, total_return = _evaluate_matrix_policy(
-        model,
+        eval_policy,
         env_kwargs=env_kwargs,
         seed=seed + 19,
     )
@@ -2705,8 +2709,8 @@ def _run_single_diffusion_proxy_trial(
     Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
 
     import torch
-    import torch.nn.functional as F
-    from torch import nn
+
+    from src.rl_agents import DiffusionQLProxyAgent
 
     _set_seed(seed)
     torch.manual_seed(seed)
@@ -2726,20 +2730,11 @@ def _run_single_diffusion_proxy_trial(
         env_kwargs=env_kwargs,
         seed=seed,
     )
-    obs_tensor = {
-        key: torch.as_tensor(value, dtype=torch.float32, device=device)
-        for key, value in obs_np.items()
-    }
-    action_tensor = torch.as_tensor(actions_np, dtype=torch.float32, device=device)
-    reward_tensor = torch.as_tensor(rewards_np, dtype=torch.float32, device=device)
-
-    x_shape = obs_tensor["x_adj"].shape
-    num_samples = int(x_shape[0])
-    num_assets = int(x_shape[1])
+    x_shape = np.asarray(obs_np["x_adj"], dtype=np.float32).shape
     input_features = int(x_shape[-1])
-    macro_dim = int(obs_tensor["macro"].shape[-1])
-    w_prev_dim = int(obs_tensor["w_prev"].shape[-1])
-    action_dim = int(action_tensor.shape[-1])
+    macro_dim = int(np.asarray(obs_np["macro"], dtype=np.float32).shape[-1])
+    w_prev_dim = int(np.asarray(obs_np["w_prev"], dtype=np.float32).shape[-1])
+    action_dim = int(np.asarray(actions_np, dtype=np.float32).shape[-1])
 
     diffusion_cfg = dict(rl_cfg.get("diffusion_ql_proxy", {}))
     hidden_dim = int(diffusion_cfg.get("hidden_dim", 128))
@@ -2759,131 +2754,29 @@ def _run_single_diffusion_proxy_trial(
         d_model=d_model,
         model_cfg=model_cfg,
     )
-
-    class DiffusionQLProxyPolicy(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.temporal = temporal
-            self.mixer = mixer
-            obs_dim = int((2 * d_model) + macro_dim + w_prev_dim + w_prev_dim)
-            self.timestep_embed = nn.Embedding(diffusion_steps + 1, hidden_dim)
-            self.obs_proj = nn.Sequential(
-                nn.Linear(obs_dim, hidden_dim),
-                nn.GELU(),
-                nn.Linear(hidden_dim, hidden_dim),
-            )
-            self.action_proj = nn.Sequential(
-                nn.Linear(action_dim, hidden_dim),
-                nn.GELU(),
-            )
-            self.head = nn.Sequential(
-                nn.Linear(hidden_dim * 3, hidden_dim),
-                nn.GELU(),
-                nn.Linear(hidden_dim, action_dim),
-            )
-
-        def _encode_obs(self, observations: dict[str, torch.Tensor]) -> torch.Tensor:
-            x_adj = observations["x_adj"]
-            tradeable_mask = observations["tradeable_mask"] > 0.5
-            macro = observations["macro"]
-            w_prev = observations["w_prev"]
-            delta_exec = observations["delta_exec"]
-
-            h_stock = self.temporal(x_adj)
-            h_mixed = self.mixer(h_stock, tradeable_mask)
-            h_final = torch.cat([h_stock, h_mixed], dim=-1)
-            mask_expanded = tradeable_mask.unsqueeze(-1).to(dtype=h_final.dtype)
-            pooled = (h_final * mask_expanded).sum(dim=1) / mask_expanded.sum(dim=1).clamp(min=1.0)
-            return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
-
-        def forward(
-            self,
-            observations: dict[str, torch.Tensor],
-            noisy_action: torch.Tensor,
-            timesteps: torch.Tensor,
-        ) -> torch.Tensor:
-            obs_feat = self._encode_obs(observations)
-            t_idx = timesteps.to(dtype=torch.long).clamp(min=0, max=diffusion_steps)
-            t_embed = self.timestep_embed(t_idx)
-            h_obs = self.obs_proj(obs_feat)
-            h_action = self.action_proj(noisy_action)
-            logits = self.head(torch.cat([h_obs, h_action, t_embed], dim=-1))
-            return torch.tanh(logits)
-
-    model = DiffusionQLProxyPolicy().to(device)
-    optimizer = torch.optim.Adam(
-        model.parameters(),
-        lr=float(diffusion_cfg.get("learning_rate", 1e-3)),
+    agent = DiffusionQLProxyAgent(
+        temporal=temporal,
+        mixer=mixer,
+        macro_dim=macro_dim,
+        w_prev_dim=w_prev_dim,
+        action_dim=action_dim,
+        hidden_dim=hidden_dim,
+        diffusion_steps=diffusion_steps,
+        reward_weight=reward_weight,
+        learning_rate=float(diffusion_cfg.get("learning_rate", 1e-3)),
         weight_decay=float(diffusion_cfg.get("weight_decay", 0.0)),
+        device=device,
+    )
+    recon_loss = agent.fit(
+        obs_np,
+        actions_np,
+        rewards_np,
+        epochs=epochs,
+        batch_size=batch_size,
     )
 
-    for _ in range(epochs):
-        permutation = torch.randperm(num_samples, device=device)
-        model.train()
-        for start in range(0, num_samples, batch_size):
-            idx = permutation[start : start + batch_size]
-            batch_obs = {key: value[idx] for key, value in obs_tensor.items()}
-            clean_action = action_tensor[idx]
-            reward_local = reward_tensor[idx]
-            local_batch = int(clean_action.shape[0])
-            steps = torch.randint(
-                low=1,
-                high=diffusion_steps + 1,
-                size=(local_batch,),
-                device=device,
-            )
-            alpha = steps.to(dtype=torch.float32).unsqueeze(-1) / float(diffusion_steps)
-            noise = torch.randn_like(clean_action)
-            noisy_action = torch.sqrt(1.0 - alpha) * clean_action + torch.sqrt(alpha) * noise
-            pred_action = model(batch_obs, noisy_action, steps)
-
-            sample_weight = 1.0 + reward_weight * torch.relu(reward_local).unsqueeze(-1)
-            loss = ((pred_action - clean_action) ** 2 * sample_weight).mean()
-
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-
-    model.eval()
-    with torch.no_grad():
-        zero_steps = torch.zeros(num_samples, dtype=torch.long, device=device)
-        recon = model(obs_tensor, action_tensor, zero_steps)
-        recon_loss = float(F.mse_loss(recon, action_tensor).item())
-    if not np.isfinite(recon_loss):
-        raise RuntimeError("Diffusion proxy produced non-finite reconstruction loss.")
-
-    class DiffusionPredictor:
-        def __init__(self, policy: nn.Module) -> None:
-            self.policy = policy
-
-        @torch.no_grad()
-        def predict(
-            self,
-            observation: dict[str, np.ndarray],
-            deterministic: bool = True,
-        ) -> tuple[np.ndarray, None]:
-            obs_batch = {
-                key: torch.as_tensor(
-                    np.asarray(value, dtype=np.float32),
-                    dtype=torch.float32,
-                    device=device,
-                ).unsqueeze(0)
-                for key, value in observation.items()
-            }
-            if deterministic:
-                action = torch.zeros((1, action_dim), dtype=torch.float32, device=device)
-            else:
-                action = torch.randn((1, action_dim), dtype=torch.float32, device=device)
-
-            for step in range(diffusion_steps, 0, -1):
-                t = torch.full((1,), step, dtype=torch.long, device=device)
-                action = self.policy(obs_batch, action, t)
-            action = action.clamp(-1.0, 1.0)
-            return action.cpu().numpy().astype(np.float32).reshape(-1), None
-
-    predictor = DiffusionPredictor(model)
     val_sharpe, total_return = _evaluate_matrix_policy(
-        predictor,
+        agent,
         env_kwargs=env_kwargs,
         seed=seed + 19,
     )
@@ -2897,7 +2790,7 @@ def _run_single_diffusion_proxy_trial(
     torch.save(
         {
             "algorithm": "diffusion_ql_proxy",
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": agent.state_dict(),
             "seed": seed,
             "variant": variant.signature,
             "structural_id": structural_id,
