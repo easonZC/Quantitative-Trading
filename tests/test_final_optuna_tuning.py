@@ -8,6 +8,7 @@ from src.train import (
     FinalistCandidate,
     MatrixVariant,
     PromotionHardFilters,
+    _assert_finalists_use_phase3_roster,
     build_final_optuna_trial_specs,
     select_final_optuna_finalists,
 )
@@ -534,3 +535,78 @@ def test_build_final_optuna_trial_specs_keeps_base_candidate_in_dry_run() -> Non
     assert specs[0]["temporal"]["num_layers"] == 6
     assert specs[0]["mixer"]["hidden_dim"] == 128
     assert specs[0]["mapping"]["logit_scale"] == 5.0
+
+
+def test_final_optuna_roster_guard_rejects_algorithm_outside_candidates(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "mock.pt"
+    checkpoint.write_text("ckpt", encoding="utf-8")
+
+    finalists = [
+        FinalistCandidate(
+            group="diffusion",
+            rank=1,
+            variant=MatrixVariant(temporal="TCN", mixer="DeepSets", execution_mapping="EntmaxHard"),
+            algorithm="diffusion_ql",
+            seed=1,
+            structural_id=1,
+            logit_scale=5.0,
+            cash_scale=1.0,
+            topk=15,
+            val_sharpe=1.0,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=checkpoint,
+        ),
+        FinalistCandidate(
+            group="diffusion",
+            rank=2,
+            variant=MatrixVariant(temporal="PatchTST", mixer="None", execution_mapping="EntmaxHard"),
+            algorithm="diffusion_bc_proxy",
+            seed=2,
+            structural_id=2,
+            logit_scale=5.0,
+            cash_scale=1.0,
+            topk=15,
+            val_sharpe=0.9,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=checkpoint,
+        ),
+        FinalistCandidate(
+            group="non_diffusion",
+            rank=1,
+            variant=MatrixVariant(temporal="Mamba", mixer="Attn", execution_mapping="EntmaxHard"),
+            algorithm="ppo",
+            seed=3,
+            structural_id=1,
+            logit_scale=5.0,
+            cash_scale=1.0,
+            topk=15,
+            val_sharpe=0.8,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=checkpoint,
+        ),
+        FinalistCandidate(
+            group="non_diffusion",
+            rank=2,
+            variant=MatrixVariant(temporal="PatchTST", mixer="None", execution_mapping="EntmaxHard"),
+            algorithm="sac",
+            seed=4,
+            structural_id=1,
+            logit_scale=5.0,
+            cash_scale=1.0,
+            topk=15,
+            val_sharpe=0.7,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=checkpoint,
+        ),
+    ]
+    rl_candidates = {
+        "enabled_diffusion": ["diffusion_ql", "dtql"],
+        "enabled_non_diffusion": ["sac", "ppo"],
+    }
+
+    with pytest.raises(RuntimeError, match="not allowed by conf/exec/rl_candidates.yaml"):
+        _assert_finalists_use_phase3_roster(finalists, rl_candidates=rl_candidates)

@@ -1,21 +1,70 @@
 {
-  "generated_at_utc": "2026-03-03T10:53:42.878879+00:00",
+  "manifest": {
+    "run_id": "20260304-031630",
+    "seed": 20260303,
+    "git_sha": "7c4ca60727ae065172da131633b9ada2014e06ca",
+    "git_hash": "7c4ca60727ae065172da131633b9ada2014e06ca",
+    "data_version": "tiny_synth_v1",
+    "config_hash": "49f84e89f935f290",
+    "model_signature": "phase3_final_optuna_tuning",
+    "fee_schedule_id": "Moomoo_US_2025_08",
+    "run_mode": "SMOKE",
+    "dry_run": true,
+    "lookback": 8,
+    "trading_days_per_year": 252,
+    "start_date": null,
+    "end_date": null
+  },
+  "generated_at_utc": "2026-03-04T03:16:47.759692+00:00",
   "dry_run": true,
-  "source_final_optuna_report": "/workspace/Quantitative-Trading/runs/final_optuna/20260303-105330/final_optuna_report.json",
+  "source_final_optuna_report": "/workspace/Quantitative-Trading/runs/final_optuna/20260304-031630/final_optuna_report.json",
   "selected_models": [
     {
-      "finalist_id": "diffusion_r1_PatchTST-None-EntmaxHard_diffusion_ql_proxy",
+      "finalist_id": "diffusion_r1_Mamba-Attn-EntmaxHard_dtql",
       "group": "diffusion",
       "group_rank": 1,
-      "variant": "PatchTST-None-EntmaxHard",
-      "algorithm": "diffusion_ql_proxy",
-      "seed": 20270437,
+      "variant": "Mamba-Attn-EntmaxHard",
+      "encoder": "Mamba",
+      "mixer": "Attn",
+      "mapping": "EntmaxHard",
+      "algorithm": "dtql",
+      "source_metrics_by_fold": [
+        {
+          "fold_id": "fold_1",
+          "val_sharpe": 12.286955171397027,
+          "total_return": 0.05033791710865798
+        }
+      ],
+      "source_metrics_agg": {
+        "n_folds": 1,
+        "val_sharpe_mean": 12.286955171397027,
+        "total_return_mean": 0.05033791710865798
+      },
+      "source_val_score": 5.0,
+      "metrics_by_fold": [
+        {
+          "fold_id": "fold_1",
+          "val_sharpe": -4.073812799820994,
+          "total_return": -0.0001306881464425702,
+          "max_drawdown": 0.00014192253796285748,
+          "turnover": 0.0017454936721457398
+        }
+      ],
+      "metrics_agg": {
+        "n_folds": 1,
+        "val_sharpe_mean": -4.073812799820994,
+        "total_return_mean": -0.0001306881464425702,
+        "max_drawdown_mean": 0.00014192253796285748,
+        "turnover_mean": 0.0017454936721457398
+      },
+      "val_score": 8.0,
+      "seed": 20270438,
       "trial_id": 1,
-      "val_sharpe": 8.496715178813249,
-      "total_return": 0.007980055327175828,
-      "logit_scale": 5.0,
+      "val_sharpe": -4.073812799820994,
+      "total_return": -0.0001306881464425702,
+      "logit_scale": 15.0,
       "cash_scale": 1.0,
-      "topk": 50,
+      "topk": 20,
       "lookback": 8,
       "band_weight": 0.0,
       "band_notional": 0.0,
@@ -25,23 +74,63 @@
         "learning_rate": 0.001,
         "batch_size": 16,
         "hidden_dim": 128,
-        "diffusion_steps": 6,
+        "diffusion_steps": 4,
         "reward_weight": 1.0,
-        "weight_decay": 0.0
+        "weight_decay": 0.0,
+        "gamma": 0.99,
+        "tau": 0.01,
+        "q_weight": 1.0,
+        "bc_weight": 1.0,
+        "trust_region_weight": 0.5,
+        "trust_noise_std": 0.05
       },
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/final_optuna/20260303-105330/checkpoints/PatchTST-None-EntmaxHard_diffusion_ql_proxy_sid1_seed20270437_ls5_cs1.pt",
-      "best_model_path": "/workspace/Quantitative-Trading/best_models/PatchTST_None_EntmaxHard_diffusion_ql_proxy_final.pth"
+      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/final_optuna/20260304-031630/checkpoints/Mamba-Attn-EntmaxHard_dtql_sid1_seed20270438_ls15_cs1.pt",
+      "checkpoint_path": "/workspace/Quantitative-Trading/best_models/Mamba_Attn_EntmaxHard_dtql_final.pth",
+      "best_model_path": "/workspace/Quantitative-Trading/best_models/Mamba_Attn_EntmaxHard_dtql_final.pth"
     },
     {
-      "finalist_id": "diffusion_r2_TCN-DeepSets-EntmaxHard_diffusion_ql_proxy",
+      "finalist_id": "diffusion_r2_TCN-DeepSets-EntmaxHard_diffusion_ql",
       "group": "diffusion",
       "group_rank": 2,
       "variant": "TCN-DeepSets-EntmaxHard",
-      "algorithm": "diffusion_ql_proxy",
+      "encoder": "TCN",
+      "mixer": "DeepSets",
+      "mapping": "EntmaxHard",
+      "algorithm": "diffusion_ql",
+      "source_metrics_by_fold": [
+        {
+          "fold_id": "fold_1",
+          "val_sharpe": 7.214652894254101,
+          "total_return": 0.03955997412356882
+        }
+      ],
+      "source_metrics_agg": {
+        "n_folds": 1,
+        "val_sharpe_mean": 7.214652894254101,
+        "total_return_mean": 0.03955997412356882
+      },
+      "source_val_score": 7.0,
+      "metrics_by_fold": [
+        {
+          "fold_id": "fold_1",
+          "val_sharpe": 6.012446610997427,
+          "total_return": 0.03026436045433889,
+          "max_drawdown": 0.009656262277769612,
+          "turnover": 0.04583388471091477
+        }
+      ],
+      "metrics_agg": {
+        "n_folds": 1,
+        "val_sharpe_mean": 6.012446610997427,
+        "total_return_mean": 0.03026436045433889,
+        "max_drawdown_mean": 0.009656262277769612,
+        "turnover_mean": 0.04583388471091477
+      },
+      "val_score": 7.0,
       "seed": 20280437,
       "trial_id": 1,
-      "val_sharpe": 6.969260174296093,
-      "total_return": 0.03625093308524985,
+      "val_sharpe": 6.012446610997427,
+      "total_return": 0.03026436045433889,
       "logit_scale": 1.0,
       "cash_scale": 1.0,
       "topk": 50,
@@ -56,17 +145,55 @@
         "hidden_dim": 128,
         "diffusion_steps": 6,
         "reward_weight": 1.0,
-        "weight_decay": 0.0
+        "weight_decay": 0.0,
+        "gamma": 0.99,
+        "tau": 0.01,
+        "q_weight": 1.0,
+        "bc_weight": 1.0
       },
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/final_optuna/20260303-105330/checkpoints/TCN-DeepSets-EntmaxHard_diffusion_ql_proxy_sid1_seed20280437_ls1_cs1.pt",
-      "best_model_path": "/workspace/Quantitative-Trading/best_models/TCN_DeepSets_EntmaxHard_diffusion_ql_proxy_final.pth"
+      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/final_optuna/20260304-031630/checkpoints/TCN-DeepSets-EntmaxHard_diffusion_ql_sid1_seed20280437_ls1_cs1.pt",
+      "checkpoint_path": "/workspace/Quantitative-Trading/best_models/TCN_DeepSets_EntmaxHard_diffusion_ql_final.pth",
+      "best_model_path": "/workspace/Quantitative-Trading/best_models/TCN_DeepSets_EntmaxHard_diffusion_ql_final.pth"
     },
     {
       "finalist_id": "non_diffusion_r1_Mamba-Attn-EntmaxHard_ppo",
       "group": "non_diffusion",
       "group_rank": 1,
       "variant": "Mamba-Attn-EntmaxHard",
+      "encoder": "Mamba",
+      "mixer": "Attn",
+      "mapping": "EntmaxHard",
       "algorithm": "ppo",
+      "source_metrics_by_fold": [
+        {
+          "fold_id": "fold_1",
+          "val_sharpe": 8.680111105896355,
+          "total_return": 0.062493085945961147
+        }
+      ],
+      "source_metrics_agg": {
+        "n_folds": 1,
+        "val_sharpe_mean": 8.680111105896355,
+        "total_return_mean": 0.062493085945961147
+      },
+      "source_val_score": 5.0,
+      "metrics_by_fold": [
+        {
+          "fold_id": "fold_1",
+          "val_sharpe": -7.914530019628309,
+          "total_return": -0.032874530924707046,
+          "max_drawdown": 0.032874530924707046,
+          "turnover": 0.037898901554156365
+        }
+      ],
+      "metrics_agg": {
+        "n_folds": 1,
+        "val_sharpe_mean": -7.914530019628309,
+        "total_return_mean": -0.032874530924707046,
+        "max_drawdown_mean": 0.032874530924707046,
+        "turnover_mean": 0.037898901554156365
+      },
+      "val_score": 14.0,
       "seed": 20290436,
       "trial_id": 1,
       "val_sharpe": -7.914530019628309,
@@ -89,7 +216,8 @@
         "clip_range": 0.2,
         "gamma": 0.99
       },
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/final_optuna/20260303-105330/checkpoints/Mamba-Attn-EntmaxHard_ppo_sid1_seed20290436_ls15_cs1.pt",
+      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/final_optuna/20260304-031630/checkpoints/Mamba-Attn-EntmaxHard_ppo_sid1_seed20290436_ls15_cs1.pt",
+      "checkpoint_path": "/workspace/Quantitative-Trading/best_models/Mamba_Attn_EntmaxHard_ppo_final.pth",
       "best_model_path": "/workspace/Quantitative-Trading/best_models/Mamba_Attn_EntmaxHard_ppo_final.pth"
     },
     {
@@ -97,7 +225,40 @@
       "group": "non_diffusion",
       "group_rank": 2,
       "variant": "PatchTST-None-EntmaxHard",
+      "encoder": "PatchTST",
+      "mixer": "None",
+      "mapping": "EntmaxHard",
       "algorithm": "sac",
+      "source_metrics_by_fold": [
+        {
+          "fold_id": "fold_1",
+          "val_sharpe": 6.7684097116105395,
+          "total_return": 0.023152410266692902
+        }
+      ],
+      "source_metrics_agg": {
+        "n_folds": 1,
+        "val_sharpe_mean": 6.7684097116105395,
+        "total_return_mean": 0.023152410266692902
+      },
+      "source_val_score": 7.0,
+      "metrics_by_fold": [
+        {
+          "fold_id": "fold_1",
+          "val_sharpe": 2.2121674432842906,
+          "total_return": 0.008934125759153755,
+          "max_drawdown": 0.011865341396666174,
+          "turnover": 0.142813771335783
+        }
+      ],
+      "metrics_agg": {
+        "n_folds": 1,
+        "val_sharpe_mean": 2.2121674432842906,
+        "total_return_mean": 0.008934125759153755,
+        "max_drawdown_mean": 0.011865341396666174,
+        "turnover_mean": 0.142813771335783
+      },
+      "val_score": 11.0,
       "seed": 20300435,
       "trial_id": 1,
       "val_sharpe": 2.2121674432842906,
@@ -118,7 +279,8 @@
         "train_freq": 1,
         "gradient_steps": 1
       },
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/final_optuna/20260303-105330/checkpoints/PatchTST-None-EntmaxHard_sac_sid1_seed20300435_ls5_cs1.pt",
+      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/final_optuna/20260304-031630/checkpoints/PatchTST-None-EntmaxHard_sac_sid1_seed20300435_ls5_cs1.pt",
+      "checkpoint_path": "/workspace/Quantitative-Trading/best_models/PatchTST_None_EntmaxHard_sac_final.pth",
       "best_model_path": "/workspace/Quantitative-Trading/best_models/PatchTST_None_EntmaxHard_sac_final.pth"
     }
   ]

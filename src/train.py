@@ -2991,6 +2991,8 @@ def _load_phase3_rl_candidates(auto_cfg: dict[str, Any]) -> dict[str, Any]:
         "enabled_statuses": sorted(enabled_statuses),
         "diffusion_candidates": diffusion_candidates,
         "non_diffusion_candidates": non_diffusion_candidates,
+        "enabled_diffusion": enabled_diffusion,
+        "enabled_non_diffusion": enabled_non_diffusion,
         "enabled_algorithms": enabled_algorithms,
     }
 
@@ -4768,6 +4770,150 @@ def select_final_optuna_finalists(
     return finalists
 
 
+def _assert_finalists_use_phase3_roster(
+    finalists: list[FinalistCandidate],
+    *,
+    rl_candidates: dict[str, Any],
+) -> None:
+    required_count = PHASE3_TOP_K_DIFFUSION + PHASE3_TOP_K_NON_DIFFUSION
+    if len(finalists) != required_count:
+        raise RuntimeError(
+            "Phase3 final promotion requires exactly 4 finalists "
+            f"(Top-2 diffusion + Top-2 non-diffusion); got {len(finalists)}.",
+        )
+
+    allowed_diffusion = {
+        _normalize_algorithm_name(name)
+        for name in rl_candidates.get("enabled_diffusion", [])
+    }
+    allowed_non_diffusion = {
+        _normalize_algorithm_name(name)
+        for name in rl_candidates.get("enabled_non_diffusion", [])
+    }
+    if not allowed_diffusion or not allowed_non_diffusion:
+        raise RuntimeError(
+            "Phase3 RL roster is empty; check conf/exec/rl_candidates.yaml enabled_statuses.",
+        )
+
+    for finalist in finalists:
+        algorithm = _normalize_algorithm_name(finalist.algorithm)
+        if finalist.group == "diffusion":
+            if algorithm not in allowed_diffusion:
+                raise RuntimeError(
+                    "Finalist algorithm is not allowed by conf/exec/rl_candidates.yaml "
+                    f"(group=diffusion, algorithm={algorithm}).",
+                )
+            continue
+        if finalist.group == "non_diffusion":
+            if algorithm not in allowed_non_diffusion:
+                raise RuntimeError(
+                    "Finalist algorithm is not allowed by conf/exec/rl_candidates.yaml "
+                    f"(group=non_diffusion, algorithm={algorithm}).",
+                )
+            continue
+        raise RuntimeError(f"Unknown finalist group: {finalist.group!r}")
+
+
+def _clear_existing_best_model_artifacts(best_models_dir: Path) -> None:
+    for path in sorted(best_models_dir.glob("*_final*.pth")):
+        if path.is_file():
+            path.unlink()
+
+
+def _assert_best_models_dir_integrity(
+    *,
+    best_models_dir: Path,
+    promoted_models: list[dict[str, Any]],
+) -> None:
+    expected_count = PHASE3_TOP_K_DIFFUSION + PHASE3_TOP_K_NON_DIFFUSION
+    if len(promoted_models) != expected_count:
+        raise RuntimeError(
+            "Best-model promotion must produce exactly 4 models; "
+            f"got {len(promoted_models)}.",
+        )
+
+    promoted_paths = [
+        _resolve_project_path(str(item["best_model_path"]))
+        for item in promoted_models
+    ]
+    missing = [str(path) for path in promoted_paths if not path.exists()]
+    if missing:
+        raise FileNotFoundError(f"Promoted best_model_path does not exist: {missing}")
+
+    final_paths = sorted(path.resolve() for path in best_models_dir.glob("*_final*.pth") if path.is_file())
+    if len(final_paths) != expected_count:
+        raise RuntimeError(
+            "best_models directory must contain exactly 4 '*_final*.pth' files; "
+            f"got {len(final_paths)} under {best_models_dir}.",
+        )
+
+    promoted_resolved = sorted(path.resolve() for path in promoted_paths)
+    if final_paths != promoted_resolved:
+        unexpected = [str(path) for path in final_paths if path not in promoted_resolved]
+        missing_from_dir = [str(path) for path in promoted_resolved if path not in final_paths]
+        raise RuntimeError(
+            "best_models directory contains stale or missing final checkpoints. "
+            f"unexpected={unexpected} missing={missing_from_dir}",
+        )
+
+
+def _assert_promoted_models_policy_loadable(
+    *,
+    promoted_models: list[dict[str, Any]],
+    env_cfg: dict[str, Any],
+) -> None:
+    _append_local_deps()
+    from src.envs import StockEnv
+
+    tiny_paths, dataset_holder = _resolve_dataset_paths(
+        env_cfg,
+        prefix="best_models_policy_loader_check_",
+    )
+    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
+    try:
+        for item in promoted_models:
+            topk_raw = item.get("topk")
+            topk = None if topk_raw is None else int(topk_raw)
+            env_kwargs = _build_env_kwargs(
+                env_cfg=env_cfg,
+                tiny_paths=tiny_paths,
+                fee_schedule=fee_schedule,
+                logit_scale=float(item.get("logit_scale", 5.0)),
+                cash_scale=float(item.get("cash_scale", 1.0)),
+                topk=topk,
+            )
+            env = StockEnv(**env_kwargs)
+            try:
+                profile = {
+                    "model_id": str(item.get("finalist_id", "best_model")),
+                    "variant": str(item["variant"]),
+                    "algorithm": str(item["algorithm"]),
+                    "seed": int(item.get("seed", 20260303)),
+                    "best_model_path": str(item["best_model_path"]),
+                    "source_checkpoint_path": str(item.get("source_checkpoint_path", "")),
+                }
+                policy, _ = _load_phase4_track_policy(profile, env=env)
+                observation, _ = env.reset(seed=int(profile["seed"]))
+                action_raw, _ = policy.predict(observation, deterministic=True)
+                action = np.asarray(action_raw, dtype=np.float32).reshape(-1)
+                expected_dim = int(np.prod(env.action_space.shape))
+                if action.shape[0] != expected_dim:
+                    raise RuntimeError(
+                        "PolicyLoader action dimension mismatch for best model: "
+                        f"model_id={profile['model_id']} expected={expected_dim} got={action.shape[0]}",
+                    )
+                if not np.isfinite(action).all():
+                    raise RuntimeError(
+                        "PolicyLoader produced non-finite action for best model: "
+                        f"model_id={profile['model_id']}",
+                    )
+            finally:
+                env.close()
+    finally:
+        if dataset_holder is not None:
+            dataset_holder.cleanup()
+
+
 def build_final_optuna_trial_specs(
     finalist: FinalistCandidate,
     *,
@@ -4974,6 +5120,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         final_cfg,
         stage_name="Phase3 final_optuna_tuning",
     )
+    rl_candidates = _load_phase3_rl_candidates(final_cfg)
     finalists = select_final_optuna_finalists(
         auto_report,
         top_k_diffusion=top_k_diffusion,
@@ -4981,6 +5128,10 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         hard_filters=hard_filters,
         runtime_mode=runtime_mode,
         score_weights=score_weights,
+    )
+    _assert_finalists_use_phase3_roster(
+        finalists,
+        rl_candidates=rl_candidates,
     )
     if not finalists:
         raise RuntimeError("No finalists selected for final Optuna tuning.")
@@ -5203,6 +5354,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     if not best_models_dir.is_absolute():
         best_models_dir = PROJECT_ROOT / best_models_dir
     best_models_dir.mkdir(parents=True, exist_ok=True)
+    _clear_existing_best_model_artifacts(best_models_dir)
 
     name_counter: dict[str, int] = {}
     promoted_models: list[dict[str, Any]] = []
@@ -5244,6 +5396,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "group": finalist.group,
             "group_rank": finalist.rank,
             "variant": finalist.variant.signature,
+            "encoder": finalist.variant.temporal,
+            "mixer": finalist.variant.mixer,
+            "mapping": finalist.variant.execution_mapping,
             "algorithm": finalist.algorithm,
             "source_metrics_by_fold": finalist.metrics_by_fold,
             "source_metrics_agg": finalist.metrics_agg,
@@ -5265,6 +5420,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "min_weight": best_item.min_weight,
             "rl_overrides": best_item.rl_overrides,
             "source_checkpoint_path": str(best_item.checkpoint_path),
+            "checkpoint_path": str(destination),
             "best_model_path": str(destination),
         }
         promoted_models.append(record)
@@ -5276,6 +5432,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             f"val_sharpe={best_item.val_sharpe:.6f} "
             f"dst={destination}",
         )
+
+    _assert_best_models_dir_integrity(
+        best_models_dir=best_models_dir,
+        promoted_models=promoted_models,
+    )
+    _assert_promoted_models_policy_loadable(
+        promoted_models=promoted_models,
+        env_cfg=env_cfg,
+    )
 
     report_trials = []
     for item in sorted(
@@ -5330,6 +5495,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 weights=score_weights,
                 promotion_rules_path=promotion_rules_path,
             ),
+            "roster_config_path": rl_candidates["config_path"],
+            "enabled_diffusion": rl_candidates["enabled_diffusion"],
+            "enabled_non_diffusion": rl_candidates["enabled_non_diffusion"],
         },
         "finalists": [
             {

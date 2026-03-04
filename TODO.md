@@ -153,7 +153,7 @@
   - 从 matrix_report 逐 variant 复制 best checkpoint 到 `baseline_models/`
   - 命名：`{Temporal}_{Mixer}_{Mapping}_{RL}_base.pth`（18 个必须齐全）
   - **DoD**：`baseline_models/baseline_report.json` 列出 18 项并验证文件存在。
-- [ ] **5.6.2 best_models：Top‑2 diffusion + Top‑2 non-diffusion（共 4 个）**
+- [x] **5.6.2 best_models：Top‑2 diffusion + Top‑2 non-diffusion（共 4 个）**
   - 只允许从 `conf/exec/rl_candidates.yaml` 指定的算法产生 finalist
   - Promotion 写：`best_models/best_models_report.json`（含 algorithm、encoder/mixer/mapping、fold 指标、checkpoint_path、git_sha）
   - **DoD**：`best_models/` 必须恰好 4 个 `*_final.pth`，并且每个都能被 `PolicyLoader` 加载推理。
