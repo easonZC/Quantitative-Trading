@@ -4395,26 +4395,15 @@ def build_period_return_comparison(
 
 
 def _prepare_ledger_frame(ledger_df: pd.DataFrame) -> pd.DataFrame:
-    required_cols = {
-        "date",
-        "nav_before_trade",
-        "nav_after_trade",
-        "turnover_dollar",
-        "fees_dollar",
-    }
-    missing = sorted(required_cols.difference(ledger_df.columns))
-    if missing:
-        raise ValueError(f"Ledger CSV is missing required columns: {', '.join(missing)}")
+    from src.metrics import normalize_ledger_frame
 
-    frame = ledger_df.copy()
-    frame["date"] = pd.to_datetime(frame["date"]).dt.normalize()
-    frame = frame.sort_values("date", kind="mergesort")
-    frame = frame.drop_duplicates("date", keep="last")
-    for col in ("nav_before_trade", "nav_after_trade", "turnover_dollar", "fees_dollar"):
-        frame[col] = frame[col].astype(float)
-    frame["turnover_ratio"] = frame["turnover_dollar"] / frame["nav_before_trade"].abs().clip(lower=1e-12)
-    frame["fee_ratio"] = frame["fees_dollar"] / frame["nav_before_trade"].abs().clip(lower=1e-12)
-    return frame.reset_index(drop=True)
+    return normalize_ledger_frame(ledger_df)
+
+
+def _read_ledger_artifact(path: Path) -> pd.DataFrame:
+    from src.metrics import read_ledger
+
+    return read_ledger(path)
 
 
 def _escape_svg_text(value: str) -> str:
@@ -5877,8 +5866,8 @@ def run_production_report(config: dict[str, Any], *, dry_run: bool) -> None:
         label="local_ledger",
     )
 
-    lean_ledger = _prepare_ledger_frame(pd.read_csv(lean_ledger_path))
-    local_ledger = _prepare_ledger_frame(pd.read_csv(local_ledger_path))
+    lean_ledger = _read_ledger_artifact(lean_ledger_path)
+    local_ledger = _read_ledger_artifact(local_ledger_path)
 
     strategy_source = str(report_cfg.get("strategy_source", "lean_ledger")).strip().lower()
     if strategy_source == "local_ledger":

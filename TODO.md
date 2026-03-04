@@ -76,7 +76,7 @@
     - 禁止调用 `_build_calibration_action` / `_deterministic_policy_action` / 任何 heuristic action 生成函数
     - 若必须保留：只能放 `src/policies/calibration_policy.py`，且只允许 `run_mode==SMOKE` 或 “摩擦标定专用流程”使用
   - **DoD**：新增测试 `tests/test_phase4_requires_model_inference.py`：若未调用 `PolicyLoader.load(best_model_path)` → fail。
-- [ ] **5.1.3 统一 ledger schema（便于 metrics 一致计算）**
+- [x] **5.1.3 统一 ledger schema（便于 metrics 一致计算）**
   - 定义 `runs/**/ledger/*.parquet` schema（至少包含）：
     - `date, nav, log_return, turnover, costs_total, weights_cash, weights_assets`
   - **DoD**：Phase4/PhaseB 输出 ledger 必须可被 `src/metrics/` 读取，不允许各 runner 私自写格式。

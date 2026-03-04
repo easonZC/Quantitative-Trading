@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from src.envs import FeeSchedule
+from src.metrics import normalize_ledger_frame, write_ledger
 
 
 @dataclass
@@ -278,7 +279,7 @@ def export_reconciliation_artifacts(
 ) -> dict[str, str]:
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    local_df = pd.DataFrame(
+    local_df_raw = pd.DataFrame(
         [
             {
                 "step": record.step,
@@ -287,19 +288,22 @@ def export_reconciliation_artifacts(
                 "nav_after_trade": record.nav_after_trade,
                 "turnover_dollar": record.turnover_dollar,
                 "fees_dollar": record.fees_dollar,
+                "w_hard": np.asarray(record.w_hard, dtype=np.float64),
             }
             for record in local_steps
         ],
     )
-    lean_df = pd.DataFrame(lean_rows)
-    lean_df = lean_df.drop(columns=["w_hard"], errors="ignore")
+    lean_df_raw = pd.DataFrame(lean_rows)
+
+    local_df = normalize_ledger_frame(local_df_raw)
+    lean_df = normalize_ledger_frame(lean_df_raw)
 
     tracking_df = pd.DataFrame(
         {
             "step": local_df["step"],
             "date": local_df["date"],
-            "local_nav": local_df["nav_after_trade"],
-            "lean_nav": lean_df["nav_after_trade"],
+            "local_nav": local_df["nav"],
+            "lean_nav": lean_df["nav"],
         },
     )
     tracking_df["nav_abs_diff"] = (tracking_df["lean_nav"] - tracking_df["local_nav"]).abs()
@@ -307,13 +311,20 @@ def export_reconciliation_artifacts(
         tracking_df["nav_abs_diff"] / tracking_df["local_nav"].abs().clip(lower=1e-12) * 100.0
     )
 
-    local_path = run_dir / "local_ledger.csv"
-    lean_path = run_dir / "lean_ledger.csv"
+    ledger_dir = run_dir / "ledger"
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+
+    local_path = ledger_dir / "local_ledger.parquet"
+    lean_path = ledger_dir / "lean_ledger.parquet"
     tracking_path = run_dir / "tracking_error.csv"
     metrics_path = run_dir / "tracking_metrics.json"
+    local_csv_path = run_dir / "local_ledger.csv"
+    lean_csv_path = run_dir / "lean_ledger.csv"
 
-    local_df.to_csv(local_path, index=False)
-    lean_df.to_csv(lean_path, index=False)
+    write_ledger(local_df, local_path)
+    write_ledger(lean_df, lean_path)
+    write_ledger(local_df, local_csv_path)
+    write_ledger(lean_df, lean_csv_path)
     tracking_df.to_csv(tracking_path, index=False)
     pd.Series(metrics).to_json(metrics_path, force_ascii=True, indent=2)
 
@@ -354,8 +365,11 @@ def export_reconciliation_artifacts(
     weights_df.to_csv(weights_path, index=False)
 
     return {
+        "ledger_dir": str(ledger_dir),
         "local_ledger": str(local_path),
         "lean_ledger": str(lean_path),
+        "local_ledger_legacy_csv": str(local_csv_path),
+        "lean_ledger_legacy_csv": str(lean_csv_path),
         "tracking_error": str(tracking_path),
         "tracking_metrics": str(metrics_path),
         "weights_bridge": str(weights_path),
