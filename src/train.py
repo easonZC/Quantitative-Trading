@@ -48,13 +48,31 @@ EXECUTION_MAPPING_REGISTRY: dict[str, str] = {
 RL_AGENT_REGISTRY: dict[str, str] = {
     "sac": "sac",
     "ppo": "ppo",
-    "diffusion_ql_proxy": "diffusion_ql_proxy",
+    "diffusion_ql": "diffusion_ql",
+    "dtql": "dtql",
+    "diffusion_bc_proxy": "diffusion_bc_proxy",
 }
 
 STRUCTURAL_ALGORITHM_OFFSETS: dict[str, int] = {
     "sac": 1,
     "ppo": 2,
-    "diffusion_ql_proxy": 3,
+    "diffusion_ql": 3,
+    "dtql": 4,
+    "diffusion_bc_proxy": 5,
+}
+
+DIFFUSION_ALGORITHM_KEYS: set[str] = {
+    "diffusion_ql",
+    "dtql",
+    "idql",
+    "edp",
+    "diffusion_bc_proxy",
+    "diffusion_ql_proxy",
+}
+
+SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS: set[str] = {
+    "diffusion_bc_proxy",
+    "diffusion_ql_proxy",
 }
 
 
@@ -885,15 +903,16 @@ def _build_structural_sb3_policy_from_checkpoint(
     return load_policy(algorithm, checkpoint_path=None, meta={"model": model})
 
 
-def _build_diffusion_proxy_policy_from_checkpoint(
+def _build_offline_diffusion_policy_from_checkpoint(
     *,
+    algorithm: str,
     checkpoint_path: Path,
     profile: dict[str, Any],
     env: Any,
 ) -> Any:
     import torch
 
-    from src.rl_agents import DiffusionQLProxyAgent
+    from src.rl_agents import get_rl_agent_class
 
     payload = torch.load(checkpoint_path, map_location="cpu")
     if not isinstance(payload, dict):
@@ -914,19 +933,26 @@ def _build_diffusion_proxy_policy_from_checkpoint(
     w_prev_dim = int(env.observation_space.spaces["w_prev"].shape[0])
     action_dim = int(env.action_space.shape[0])
 
-    hidden_shape = state_dict.get("obs_proj.0.weight")
-    if hidden_shape is None or hidden_shape.ndim != 2:
-        raise RuntimeError(
-            "Diffusion checkpoint is missing obs_proj.0.weight; cannot infer hidden_dim.",
-        )
-    hidden_dim = int(hidden_shape.shape[0])
+    config = payload.get("config", {})
+    if not isinstance(config, dict):
+        config = {}
 
-    timestep_embed = state_dict.get("timestep_embed.weight")
+    state_for_shape = state_dict
+    nested_policy = state_dict.get("policy_network")
+    if isinstance(nested_policy, dict):
+        state_for_shape = nested_policy
+
+    hidden_shape = state_for_shape.get("obs_proj.0.weight")
+    if hidden_shape is None or hidden_shape.ndim != 2:
+        hidden_dim = int(config.get("hidden_dim", 128))
+    else:
+        hidden_dim = int(hidden_shape.shape[0])
+
+    timestep_embed = state_for_shape.get("timestep_embed.weight")
     if timestep_embed is None or timestep_embed.ndim != 2:
-        raise RuntimeError(
-            "Diffusion checkpoint is missing timestep_embed.weight; cannot infer diffusion_steps.",
-        )
-    diffusion_steps = int(timestep_embed.shape[0] - 1)
+        diffusion_steps = int(config.get("diffusion_steps", 6))
+    else:
+        diffusion_steps = int(timestep_embed.shape[0] - 1)
 
     temporal = _build_temporal_encoder(
         temporal_name=temporal_name,
@@ -938,20 +964,32 @@ def _build_diffusion_proxy_policy_from_checkpoint(
         d_model=int(temporal.output_dim),
         model_cfg=model_cfg,
     )
-    agent = DiffusionQLProxyAgent(
-        temporal=temporal,
-        mixer=mixer,
-        macro_dim=macro_dim,
-        w_prev_dim=w_prev_dim,
-        action_dim=action_dim,
-        hidden_dim=hidden_dim,
-        diffusion_steps=diffusion_steps,
-        reward_weight=1.0,
-        learning_rate=1e-3,
-        weight_decay=0.0,
-        device="cpu",
-    )
-    agent.network.load_state_dict(state_dict, strict=True)
+    normalized_algorithm = _normalize_algorithm_name(algorithm)
+    agent_cls = get_rl_agent_class(normalized_algorithm, allow_planned=False)
+    init_kwargs: dict[str, Any] = {
+        "temporal": temporal,
+        "mixer": mixer,
+        "macro_dim": macro_dim,
+        "w_prev_dim": w_prev_dim,
+        "action_dim": action_dim,
+        "hidden_dim": hidden_dim,
+        "diffusion_steps": diffusion_steps,
+        "reward_weight": float(config.get("reward_weight", 1.0)),
+        "learning_rate": float(config.get("learning_rate", 1e-3)),
+        "weight_decay": float(config.get("weight_decay", 0.0)),
+        "device": "cpu",
+    }
+    if normalized_algorithm in {"diffusion_ql", "dtql"}:
+        init_kwargs["gamma"] = float(config.get("gamma", 0.99))
+        init_kwargs["tau"] = float(config.get("tau", 0.01))
+        init_kwargs["q_weight"] = float(config.get("q_weight", 1.0))
+        init_kwargs["bc_weight"] = float(config.get("bc_weight", 1.0))
+    if normalized_algorithm == "dtql":
+        init_kwargs["trust_region_weight"] = float(config.get("trust_region_weight", 0.5))
+        init_kwargs["trust_noise_std"] = float(config.get("trust_noise_std", 0.05))
+
+    agent = agent_cls(**init_kwargs)
+    agent.load_state_dict(state_dict)
     return agent
 
 
@@ -979,8 +1017,9 @@ def _load_phase4_track_policy(
                 env=env,
             )
             return policy, checkpoint_path
-        if algorithm == "diffusion_ql_proxy":
-            policy = _build_diffusion_proxy_policy_from_checkpoint(
+        if _is_diffusion_algorithm(algorithm):
+            policy = _build_offline_diffusion_policy_from_checkpoint(
+                algorithm=algorithm,
                 checkpoint_path=checkpoint_path,
                 profile=profile,
                 env=env,
@@ -2461,10 +2500,10 @@ def _resolve_baseline_report_path(auto_cfg: dict[str, Any]) -> Path:
 def _normalize_algorithm_name(name: str) -> str:
     normalized = str(name).strip().lower().replace("-", "_")
     aliases = {
-        "diffusionql": "diffusion_ql_proxy",
-        "diffusion_ql": "diffusion_ql_proxy",
-        "idql": "diffusion_ql_proxy",
-        "edp": "diffusion_ql_proxy",
+        "diffusionql": "diffusion_ql",
+        "diffusion_ql_proxy": "diffusion_bc_proxy",
+        "diffusionbcproxy": "diffusion_bc_proxy",
+        "diffusion_bc": "diffusion_bc_proxy",
     }
     canonical = aliases.get(normalized, normalized)
     return RL_AGENT_REGISTRY.get(canonical, canonical)
@@ -2816,7 +2855,21 @@ def _safe_float_tag(value: float) -> str:
 
 
 def _is_diffusion_algorithm(name: str) -> bool:
-    return str(name).strip().lower().startswith("diffusion")
+    normalized = _normalize_algorithm_name(name)
+    return normalized in DIFFUSION_ALGORITHM_KEYS
+
+
+def _validate_diffusion_algorithm_mode(
+    *,
+    algorithm: str,
+    runtime_mode: str,
+) -> str:
+    normalized = _normalize_algorithm_name(algorithm)
+    if normalized in {"idql", "edp"}:
+        raise ValueError(f"Diffusion algorithm is planned but not implemented: {normalized}")
+    if runtime_mode == "REAL" and normalized in SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS:
+        raise ValueError(f"REAL mode forbids smoke-only diffusion algorithm: {normalized}")
+    return normalized
 
 
 def select_structural_champions(
@@ -3044,16 +3097,19 @@ def _collect_behavior_dataset_for_diffusion(
     *,
     env_kwargs: dict[str, Any],
     seed: int,
-) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+) -> dict[str, Any]:
     from src.envs import StockEnv
 
     env = StockEnv(**env_kwargs)
     obs_buffer: dict[str, list[np.ndarray]] = {}
+    next_obs_buffer: dict[str, list[np.ndarray]] = {}
     action_buffer: list[np.ndarray] = []
     reward_buffer: list[float] = []
+    done_buffer: list[float] = []
     try:
         obs, _ = env.reset(seed=seed)
         obs_buffer = {key: [] for key in obs}
+        next_obs_buffer = {key: [] for key in obs}
 
         while True:
             for key, value in obs.items():
@@ -3063,28 +3119,39 @@ def _collect_behavior_dataset_for_diffusion(
             expert_action = np.clip(2.0 * target_weights - 1.0, -1.0, 1.0).astype(np.float32)
             action_buffer.append(expert_action)
 
-            obs, reward, terminated, truncated, _ = env.step(expert_action)
+            next_obs, reward, terminated, truncated, _ = env.step(expert_action)
+            for key, value in next_obs.items():
+                next_obs_buffer[key].append(np.asarray(value, dtype=np.float32))
             reward_buffer.append(float(reward))
+            done_buffer.append(float(bool(terminated or truncated)))
+            obs = next_obs
             if terminated or truncated:
                 break
     finally:
         env.close()
 
     if not action_buffer:
-        raise RuntimeError("Diffusion proxy dataset collection returned zero samples.")
+        raise RuntimeError("Diffusion dataset collection returned zero samples.")
 
-    obs_tensor = {
-        key: np.stack(values, axis=0).astype(np.float32)
-        for key, values in obs_buffer.items()
+    return {
+        "observations": {
+            key: np.stack(values, axis=0).astype(np.float32)
+            for key, values in obs_buffer.items()
+        },
+        "actions": np.stack(action_buffer, axis=0).astype(np.float32),
+        "rewards": np.asarray(reward_buffer, dtype=np.float32),
+        "next_observations": {
+            key: np.stack(values, axis=0).astype(np.float32)
+            for key, values in next_obs_buffer.items()
+        },
+        "dones": np.asarray(done_buffer, dtype=np.float32),
     }
-    actions = np.stack(action_buffer, axis=0).astype(np.float32)
-    rewards = np.asarray(reward_buffer, dtype=np.float32)
-    return obs_tensor, actions, rewards
 
 
-def _run_single_diffusion_proxy_trial(
+def _run_single_diffusion_trial(
     *,
     variant: MatrixVariant,
+    algorithm: str,
     seed: int,
     structural_id: int,
     logit_scale: float,
@@ -3103,12 +3170,16 @@ def _run_single_diffusion_proxy_trial(
 
     import torch
 
-    from src.rl_agents import DiffusionQLProxyAgent
+    from src.rl_agents import get_rl_agent_class
 
     _set_seed(seed)
     torch.manual_seed(seed)
     device = torch.device("cpu")
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    normalized_algorithm = _validate_diffusion_algorithm_mode(
+        algorithm=algorithm,
+        runtime_mode=runtime_mode,
+    )
 
     fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
     env_kwargs = _build_env_kwargs(
@@ -3120,22 +3191,34 @@ def _run_single_diffusion_proxy_trial(
         topk=topk,
     )
 
-    obs_np, actions_np, rewards_np = _collect_behavior_dataset_for_diffusion(
+    dataset = _collect_behavior_dataset_for_diffusion(
         env_kwargs=env_kwargs,
         seed=seed,
     )
-    x_shape = np.asarray(obs_np["x_adj"], dtype=np.float32).shape
+    observations = dict(dataset["observations"])
+    x_shape = np.asarray(observations["x_adj"], dtype=np.float32).shape
     input_features = int(x_shape[-1])
-    macro_dim = int(np.asarray(obs_np["macro"], dtype=np.float32).shape[-1])
-    w_prev_dim = int(np.asarray(obs_np["w_prev"], dtype=np.float32).shape[-1])
-    action_dim = int(np.asarray(actions_np, dtype=np.float32).shape[-1])
+    macro_dim = int(np.asarray(observations["macro"], dtype=np.float32).shape[-1])
+    w_prev_dim = int(np.asarray(observations["w_prev"], dtype=np.float32).shape[-1])
+    action_dim = int(np.asarray(dataset["actions"], dtype=np.float32).shape[-1])
 
-    diffusion_cfg = dict(rl_cfg.get("diffusion_ql_proxy", {}))
+    cfg_key = normalized_algorithm
+    if normalized_algorithm == "diffusion_bc_proxy" and cfg_key not in rl_cfg and "diffusion_ql_proxy" in rl_cfg:
+        cfg_key = "diffusion_ql_proxy"
+    diffusion_cfg = dict(rl_cfg.get(cfg_key, {}))
     hidden_dim = int(diffusion_cfg.get("hidden_dim", 128))
     diffusion_steps = int(diffusion_cfg.get("diffusion_steps", 6))
     reward_weight = float(diffusion_cfg.get("reward_weight", 1.0))
+    learning_rate = float(diffusion_cfg.get("learning_rate", 1e-3))
+    weight_decay = float(diffusion_cfg.get("weight_decay", 0.0))
     batch_size = max(1, int(diffusion_cfg.get("batch_size", 16)))
     epochs = int(diffusion_cfg.get("dry_run_epochs", 8) if dry_run else diffusion_cfg.get("epochs", 128))
+    gamma = float(diffusion_cfg.get("gamma", 0.99))
+    tau = float(diffusion_cfg.get("tau", 0.01))
+    q_weight = float(diffusion_cfg.get("q_weight", 1.0))
+    bc_weight = float(diffusion_cfg.get("bc_weight", 1.0))
+    trust_region_weight = float(diffusion_cfg.get("trust_region_weight", 0.5))
+    trust_noise_std = float(diffusion_cfg.get("trust_noise_std", 0.05))
 
     temporal = _build_temporal_encoder(
         temporal_name=variant.temporal,
@@ -3149,23 +3232,32 @@ def _run_single_diffusion_proxy_trial(
         d_model=d_model,
         model_cfg=model_cfg,
     )
-    agent = DiffusionQLProxyAgent(
-        temporal=temporal,
-        mixer=mixer,
-        macro_dim=macro_dim,
-        w_prev_dim=w_prev_dim,
-        action_dim=action_dim,
-        hidden_dim=hidden_dim,
-        diffusion_steps=diffusion_steps,
-        reward_weight=reward_weight,
-        learning_rate=float(diffusion_cfg.get("learning_rate", 1e-3)),
-        weight_decay=float(diffusion_cfg.get("weight_decay", 0.0)),
-        device=device,
-    )
+    agent_cls = get_rl_agent_class(normalized_algorithm, allow_planned=False)
+    agent_kwargs: dict[str, Any] = {
+        "temporal": temporal,
+        "mixer": mixer,
+        "macro_dim": macro_dim,
+        "w_prev_dim": w_prev_dim,
+        "action_dim": action_dim,
+        "hidden_dim": hidden_dim,
+        "diffusion_steps": diffusion_steps,
+        "reward_weight": reward_weight,
+        "learning_rate": learning_rate,
+        "weight_decay": weight_decay,
+        "device": device,
+    }
+    if normalized_algorithm in {"diffusion_ql", "dtql"}:
+        agent_kwargs["gamma"] = gamma
+        agent_kwargs["tau"] = tau
+        agent_kwargs["q_weight"] = q_weight
+        agent_kwargs["bc_weight"] = bc_weight
+    if normalized_algorithm == "dtql":
+        agent_kwargs["trust_region_weight"] = trust_region_weight
+        agent_kwargs["trust_noise_std"] = trust_noise_std
+
+    agent = agent_cls(**agent_kwargs)
     recon_loss = agent.fit(
-        obs_np,
-        actions_np,
-        rewards_np,
+        dataset,
         epochs=epochs,
         batch_size=batch_size,
     )
@@ -3177,14 +3269,30 @@ def _run_single_diffusion_proxy_trial(
     )
 
     checkpoint_name = (
-        f"{variant.signature}_diffusion_ql_proxy_sid{structural_id}_seed{seed}"
+        f"{variant.signature}_{normalized_algorithm}_sid{structural_id}_seed{seed}"
         f"_ls{_safe_float_tag(logit_scale)}_cs{_safe_float_tag(cash_scale)}.pt"
     )
     checkpoint_path = run_dir / "checkpoints" / checkpoint_name
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint_cfg = {
+        "hidden_dim": hidden_dim,
+        "diffusion_steps": diffusion_steps,
+        "reward_weight": reward_weight,
+        "learning_rate": learning_rate,
+        "weight_decay": weight_decay,
+    }
+    if normalized_algorithm in {"diffusion_ql", "dtql"}:
+        checkpoint_cfg["gamma"] = gamma
+        checkpoint_cfg["tau"] = tau
+        checkpoint_cfg["q_weight"] = q_weight
+        checkpoint_cfg["bc_weight"] = bc_weight
+    if normalized_algorithm == "dtql":
+        checkpoint_cfg["trust_region_weight"] = trust_region_weight
+        checkpoint_cfg["trust_noise_std"] = trust_noise_std
+
     torch.save(
         {
-            "algorithm": "diffusion_ql_proxy",
+            "algorithm": normalized_algorithm,
             "model_state_dict": agent.state_dict(),
             "seed": seed,
             "variant": variant.signature,
@@ -3195,6 +3303,7 @@ def _run_single_diffusion_proxy_trial(
             "val_sharpe": val_sharpe,
             "total_return": total_return,
             "recon_mse": recon_loss,
+            "config": checkpoint_cfg,
             "model_cfg": model_cfg,
         },
         checkpoint_path,
@@ -3231,7 +3340,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
 
     algorithms_cfg = auto_cfg.get("algorithms")
     if algorithms_cfg is None:
-        algorithm_names = list(RL_AGENT_REGISTRY.keys())
+        algorithm_names = [
+            key for key in RL_AGENT_REGISTRY.keys() if key not in SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS
+        ]
     elif isinstance(algorithms_cfg, (list, tuple)):
         algorithm_names = [str(item) for item in algorithms_cfg]
     else:
@@ -3242,7 +3353,23 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             algorithm_names = [str(item) for item in dry_algos]
         else:
             algorithm_names = [str(dry_algos)]
-    algorithm_names = [_normalize_algorithm_name(name) for name in algorithm_names]
+    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    deduped_algorithms: list[str] = []
+    seen_algorithms: set[str] = set()
+    for name in algorithm_names:
+        normalized = _normalize_algorithm_name(name)
+        if normalized in seen_algorithms:
+            continue
+        if _is_diffusion_algorithm(normalized):
+            normalized = _validate_diffusion_algorithm_mode(
+                algorithm=normalized,
+                runtime_mode=runtime_mode,
+            )
+        elif normalized not in {"sac", "ppo"}:
+            raise ValueError(f"Unsupported algorithm for structural auto-iteration: {normalized}")
+        seen_algorithms.add(normalized)
+        deduped_algorithms.append(normalized)
+    algorithm_names = deduped_algorithms
     if not algorithm_names:
         raise RuntimeError("No algorithms configured for structural auto-iteration.")
 
@@ -3306,8 +3433,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                 for algorithm in algorithm_names:
                     trial_seed = seed + baseline_idx * 1_000 + structural_id * 31 + algo_offset.get(algorithm, 17)
                     if _is_diffusion_algorithm(algorithm):
-                        val_sharpe, total_return, checkpoint_path = _run_single_diffusion_proxy_trial(
+                        val_sharpe, total_return, checkpoint_path = _run_single_diffusion_trial(
                             variant=variant,
+                            algorithm=algorithm,
                             seed=trial_seed,
                             structural_id=structural_id,
                             logit_scale=logit_scale,
@@ -3702,7 +3830,7 @@ def build_final_optuna_trial_specs(
         ):
             if key in algo_cfg:
                 base_rl[key] = algo_cfg[key]
-    elif finalist.algorithm == "diffusion_ql_proxy":
+    elif finalist.algorithm in {"diffusion_ql", "dtql", "diffusion_bc_proxy"}:
         for key in (
             "learning_rate",
             "batch_size",
@@ -3713,6 +3841,14 @@ def build_final_optuna_trial_specs(
         ):
             if key in algo_cfg:
                 base_rl[key] = algo_cfg[key]
+        if finalist.algorithm in {"diffusion_ql", "dtql"}:
+            for key in ("gamma", "tau", "q_weight", "bc_weight"):
+                if key in algo_cfg:
+                    base_rl[key] = algo_cfg[key]
+        if finalist.algorithm == "dtql":
+            for key in ("trust_region_weight", "trust_noise_std"):
+                if key in algo_cfg:
+                    base_rl[key] = algo_cfg[key]
 
     env_search = dict(search_cfg.get("env", {}))
     lookback_choices = [int(v) for v in _as_list(env_search.get("lookback"))] or [base_env["lookback"]]
@@ -3918,8 +4054,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             trial_rl_cfg[finalist.algorithm] = algo_cfg
 
             if _is_diffusion_algorithm(finalist.algorithm):
-                val_sharpe, total_return, checkpoint_path = _run_single_diffusion_proxy_trial(
+                val_sharpe, total_return, checkpoint_path = _run_single_diffusion_trial(
                     variant=finalist.variant,
+                    algorithm=finalist.algorithm,
                     seed=trial_seed,
                     structural_id=trial_id,
                     logit_scale=logit_scale,

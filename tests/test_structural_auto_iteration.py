@@ -64,7 +64,7 @@ def test_select_structural_champions_keeps_top_two_diffusion_and_non_diffusion()
     results = [
         AutoIterationTrialResult(
             variant=variant,
-            algorithm="diffusion_ql_proxy",
+            algorithm="diffusion_ql",
             seed=1,
             structural_id=1,
             logit_scale=1.0,
@@ -77,7 +77,7 @@ def test_select_structural_champions_keeps_top_two_diffusion_and_non_diffusion()
         ),
         AutoIterationTrialResult(
             variant=variant,
-            algorithm="diffusion_ql_proxy",
+            algorithm="dtql",
             seed=2,
             structural_id=2,
             logit_scale=1.0,
@@ -90,7 +90,7 @@ def test_select_structural_champions_keeps_top_two_diffusion_and_non_diffusion()
         ),
         AutoIterationTrialResult(
             variant=variant,
-            algorithm="diffusion_ql_proxy",
+            algorithm="diffusion_ql",
             seed=3,
             structural_id=3,
             logit_scale=1.0,

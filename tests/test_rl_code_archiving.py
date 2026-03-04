@@ -23,7 +23,7 @@ class _DummySB3Model:
 def test_rl_agents_init_lists_implemented_keys_that_exist_in_runtime_registry() -> None:
     implemented = set(get_implemented_rl_agent_keys())
     runtime_keys = get_runtime_registry_ids()["rl_agent"]
-    assert implemented == {"diffusion_ql_proxy"}
+    assert implemented == {"diffusion_ql", "dtql", "diffusion_bc_proxy"}
     assert implemented.issubset(runtime_keys)
 
 

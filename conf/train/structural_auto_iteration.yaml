@@ -4,8 +4,8 @@ seed: 20260303
 auto_iteration:
   baseline_report_path: baseline_models/baseline_report.json
   top_architectures: 3
-  algorithms: [sac, ppo, diffusion_ql_proxy]
-  dry_run_algorithms: [sac, ppo, diffusion_ql_proxy]
+  algorithms: [sac, ppo, diffusion_ql, dtql]
+  dry_run_algorithms: [sac, ppo, diffusion_ql, dtql]
   top_k_diffusion: 2
   top_k_non_diffusion: 2
 
@@ -134,7 +134,37 @@ rl:
     ent_coef: 0.005
     clip_range: 0.2
 
-  diffusion_ql_proxy:
+  diffusion_ql:
+    dry_run_epochs: 8
+    epochs: 128
+    batch_size: 16
+    learning_rate: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 6
+    reward_weight: 1.0
+    gamma: 0.99
+    tau: 0.01
+    q_weight: 1.0
+    bc_weight: 1.0
+
+  dtql:
+    dry_run_epochs: 8
+    epochs: 128
+    batch_size: 16
+    learning_rate: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 4
+    reward_weight: 1.0
+    gamma: 0.99
+    tau: 0.01
+    q_weight: 1.0
+    bc_weight: 1.0
+    trust_region_weight: 0.5
+    trust_noise_std: 0.05
+
+  diffusion_bc_proxy:
     dry_run_epochs: 8
     epochs: 128
     batch_size: 16

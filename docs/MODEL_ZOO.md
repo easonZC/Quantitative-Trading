@@ -39,10 +39,12 @@ registry_ids:
   rl_agent:
     - sac
     - ppo
-    - diffusion_ql_proxy
+    - diffusion_ql
+    - dtql
+    - diffusion_bc_proxy
 ```
 
-> `diffusion_ql_proxy` is marked as `SMOKE_ONLY` and cannot be promoted in REAL mode.
+> `diffusion_bc_proxy` is marked as `SMOKE_ONLY` and cannot be promoted in REAL mode.
 
 ## Project Implementation Status (Single Source of Truth)
 
@@ -54,6 +56,7 @@ registry_ids:
 | Encoder | `fallback_gru` | ✅ | `src/models/encoders/gated_conv_gru_encoder.py` | Internal fallback (SMOKE ok; REAL discouraged) |
 | Diffusion RL | `diffusion_ql` | ✅ | `src/rl_agents/diffusion_ql.py` | Repo: `Zhendong-Wang/Diffusion-Policies-for-Offline-RL`; Paper: `arXiv:2208.06193` |
 | Diffusion RL | `dtql` | ✅ | `src/rl_agents/dtql.py` | Repo: `TianyuCodings/Diffusion_Trusted_Q_Learning`; Paper: `arXiv:2405.19690` |
+| Diffusion RL | `diffusion_bc_proxy` | ✅ (SMOKE_ONLY) | `src/rl_agents/diffusion_bc_proxy.py` | Internal smoke proxy; REAL promotion forbidden |
 | Diffusion RL | `idql` | ⏳ | `src/rl_agents/idql.py` | Repo: `philippe-eecs/IDQL` (planned) |
 | Diffusion RL | `edp` | ⏳ | `src/rl_agents/edp.py` | (planned; add repo+paper when ready) |
 | Online RL | `sac` | ✅ | `src/policies/sb3_sac.py` | Stable-Baselines3 |

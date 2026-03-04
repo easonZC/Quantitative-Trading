@@ -23,7 +23,7 @@ def test_select_final_optuna_finalists_reads_champions_and_trial_payload(tmp_pat
             "diffusion": [
                 {
                     "variant": "PatchTST-None-EntmaxHard",
-                    "algorithm": "diffusion_ql_proxy",
+                    "algorithm": "diffusion_ql",
                     "seed": 11,
                     "structural_id": 1,
                     "val_sharpe": 1.7,
@@ -31,7 +31,7 @@ def test_select_final_optuna_finalists_reads_champions_and_trial_payload(tmp_pat
                 },
                 {
                     "variant": "TCN-DeepSets-EntmaxHard",
-                    "algorithm": "diffusion_ql_proxy",
+                    "algorithm": "dtql",
                     "seed": 12,
                     "structural_id": 2,
                     "val_sharpe": 1.4,
@@ -60,7 +60,7 @@ def test_select_final_optuna_finalists_reads_champions_and_trial_payload(tmp_pat
         "trials": [
             {
                 "variant": "PatchTST-None-EntmaxHard",
-                "algorithm": "diffusion_ql_proxy",
+                "algorithm": "diffusion_ql",
                 "seed": 11,
                 "structural_id": 1,
                 "logit_scale": 5.0,
@@ -84,7 +84,7 @@ def test_select_final_optuna_finalists_reads_champions_and_trial_payload(tmp_pat
             },
             {
                 "variant": "TCN-DeepSets-EntmaxHard",
-                "algorithm": "diffusion_ql_proxy",
+                "algorithm": "dtql",
                 "seed": 12,
                 "structural_id": 2,
                 "logit_scale": 10.0,
@@ -172,7 +172,7 @@ def test_select_final_optuna_finalists_reads_champions_and_trial_payload(tmp_pat
     assert [item.group for item in finalists[:2]] == ["diffusion", "diffusion"]
     assert [item.group for item in finalists[2:]] == ["non_diffusion", "non_diffusion"]
     assert finalists[0].variant.signature == "PatchTST-None-EntmaxHard"
-    assert finalists[0].algorithm == "diffusion_ql_proxy"
+    assert finalists[0].algorithm == "diffusion_ql"
     assert finalists[0].logit_scale == 5.0
     assert finalists[1].model_overrides["mixer"]["pool"] == "sum"
 

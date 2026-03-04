@@ -130,13 +130,30 @@ search:
       gae_lambda: [0.9, 0.95, 0.98]
       ent_coef: [0.0, 0.005, 0.01]
       clip_range: [0.1, 0.2, 0.3]
-    diffusion_ql_proxy:
+    diffusion_ql:
       learning_rate: [0.0005, 0.001]
       batch_size: [8, 16]
       hidden_dim: [64, 128, 256]
       diffusion_steps: [4, 6, 8]
       reward_weight: [0.5, 1.0, 1.5]
       weight_decay: [0.0, 0.0001]
+      gamma: [0.97, 0.99]
+      tau: [0.005, 0.01]
+      q_weight: [0.5, 1.0, 1.5]
+      bc_weight: [0.5, 1.0, 1.5]
+    dtql:
+      learning_rate: [0.0005, 0.001]
+      batch_size: [8, 16]
+      hidden_dim: [64, 128, 256]
+      diffusion_steps: [2, 4, 6]
+      reward_weight: [0.5, 1.0, 1.5]
+      weight_decay: [0.0, 0.0001]
+      gamma: [0.97, 0.99]
+      tau: [0.005, 0.01]
+      q_weight: [0.5, 1.0, 1.5]
+      bc_weight: [0.5, 1.0, 1.5]
+      trust_region_weight: [0.25, 0.5, 0.75]
+      trust_noise_std: [0.01, 0.05]
 
 rl:
   net_arch: [128, 128]
@@ -165,7 +182,37 @@ rl:
     ent_coef: 0.005
     clip_range: 0.2
 
-  diffusion_ql_proxy:
+  diffusion_ql:
+    dry_run_epochs: 8
+    epochs: 160
+    batch_size: 16
+    learning_rate: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 6
+    reward_weight: 1.0
+    gamma: 0.99
+    tau: 0.01
+    q_weight: 1.0
+    bc_weight: 1.0
+
+  dtql:
+    dry_run_epochs: 8
+    epochs: 160
+    batch_size: 16
+    learning_rate: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 4
+    reward_weight: 1.0
+    gamma: 0.99
+    tau: 0.01
+    q_weight: 1.0
+    bc_weight: 1.0
+    trust_region_weight: 0.5
+    trust_noise_std: 0.05
+
+  diffusion_bc_proxy:
     dry_run_epochs: 8
     epochs: 160
     batch_size: 16

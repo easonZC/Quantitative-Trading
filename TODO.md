@@ -95,7 +95,7 @@
     - **REAL 默认**：`mamba_ssm`
     - **SMOKE 允许**：`fallback_gru`
   - **DoD**：`encoder_impl=mamba_ssm` 时日志打印 `mamba-ssm` 版本号 + 关键超参（d_model/d_state/d_conv/expand）。
-- [ ] **5.2.2 真 Diffusion RL：至少实现 Diffusion‑QL + DTQL（并预留 IDQL/EDP 插槽）**
+- [x] **5.2.2 真 Diffusion RL：至少实现 Diffusion‑QL + DTQL（并预留 IDQL/EDP 插槽）**
   - 新增目录：`src/rl_agents/`（统一接口）
     - `src/rl_agents/base.py`: `fit(dataset)->self`, `predict(obs)->action`, `save/load`
     - `src/rl_agents/diffusion_ql.py`: 真 Diffusion‑QL（参考官方 repo 与论文，见 MODEL_ZOO）
