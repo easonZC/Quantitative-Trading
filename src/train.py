@@ -12,6 +12,7 @@ from src.runners.phase4_friction_calibration_real import run_phase4_friction_cal
 from src.runners.phase4_lean_sanity_real import run_phase4_lean_sanity_real
 from src.runners.phase4_paper import run_phase_b_paper_trading
 from src.runners.phase4_production_report import run_production_report
+from src.runners.phase4_production_report_real import run_phase4_production_report_real
 
 RunnerCallable = Callable[..., None]
 
@@ -30,6 +31,7 @@ _RUNNER_DISPATCH: dict[str, RunnerCallable] = {
     "four_track_lean_final_backtest": run_four_track_lean_final_backtest,
     "phase_b_paper_trading": run_phase_b_paper_trading,
     "production_report": run_production_report,
+    "phase4_production_report_real": run_phase4_production_report_real,
 }
 
 

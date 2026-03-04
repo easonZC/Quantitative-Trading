@@ -224,7 +224,7 @@
     - `runs/reports/<run_id>/` 下必须包含：`equity_curve.svg`、`period_benchmark_comparison.svg`、`production_equity_curve.csv`、`production_period_comparison.csv`、`track_report.json`
     - `track_report.json` 必须写入：`model_ids, git_sha, run_mode=REAL, friction_params`
 
-- [ ] **5.8.4 Production Report Extraction（必须来自 LEAN 输出）**
+- [x] **5.8.4 Production Report Extraction（必须来自 LEAN 输出）**
   - 新增/完善 runner：`src/runners/phase4_production_report_real.py`
   - 必须从 LEAN 输出的 JSON/ledger 读取指标（禁止使用本地 heuristic 生成的 ledger）
   - 指标必须使用 `src/metrics/` 统一实现（见 5.5）

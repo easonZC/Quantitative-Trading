@@ -7,6 +7,7 @@ from .phase4_friction_calibration_real import run_phase4_friction_calibration_re
 from .phase4_lean_sanity_real import run_phase4_lean_sanity_real
 from .phase4_paper import run_phase_b_paper_trading
 from .phase4_production_report import run_production_report
+from .phase4_production_report_real import run_phase4_production_report_real
 
 __all__ = [
     "run_matrix_18_sac",
@@ -15,6 +16,7 @@ __all__ = [
     "run_phase4_four_track_lean_final_real",
     "run_phase4_friction_calibration_real",
     "run_phase4_lean_sanity_real",
+    "run_phase4_production_report_real",
     "run_four_track_lean_final_backtest",
     "run_phase_b_paper_trading",
     "run_production_report",

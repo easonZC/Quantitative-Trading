@@ -1,0 +1,17 @@
+includes:
+  - conf/data/sp100_adj.yaml
+  - conf/exec/moomoo_fee.yaml
+
+runner: phase4_production_report_real
+seed: 20260304
+
+input:
+  four_track_root: runs/reports
+  lean_result_json: ""
+
+report:
+  periods: [5, 20, 60, YTD, ALL]
+
+run:
+  run_mode: REAL
+  output_dir: runs/reports
