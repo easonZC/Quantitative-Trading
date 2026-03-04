@@ -179,8 +179,117 @@ def test_select_final_optuna_finalists_reads_champions_and_trial_payload(tmp_pat
     assert finalists[0].logit_scale == 5.0
     assert finalists[0].metrics_by_fold[0]["fold_id"] == "fold_1"
     assert finalists[0].metrics_agg["n_folds"] == 1
-    assert finalists[0].val_score == finalists[0].val_sharpe
+    assert finalists[0].val_score < finalists[1].val_score
     assert finalists[1].model_overrides["mixer"]["pool"] == "sum"
+
+
+def test_select_final_optuna_finalists_prefers_soft_score_over_raw_sharpe(tmp_path: Path) -> None:
+    ckpt_diff_1 = tmp_path / "d1.pt"
+    ckpt_diff_2 = tmp_path / "d2.pt"
+    ckpt_non_1 = tmp_path / "n1.pt"
+    ckpt_non_2 = tmp_path / "n2.pt"
+    for path in (ckpt_diff_1, ckpt_diff_2, ckpt_non_1, ckpt_non_2):
+        path.write_text("ckpt", encoding="utf-8")
+
+    auto_report = {
+        "champions": {
+            "diffusion": [
+                {
+                    "variant": "PatchTST-None-EntmaxHard",
+                    "algorithm": "diffusion_ql",
+                    "seed": 11,
+                    "structural_id": 1,
+                    "val_sharpe": 1.8,
+                    "total_return": 0.02,
+                    "metrics_agg": {"max_drawdown_mean": 0.40, "turnover_mean": 0.35},
+                    "checkpoint_path": str(ckpt_diff_1),
+                },
+                {
+                    "variant": "TCN-DeepSets-EntmaxHard",
+                    "algorithm": "dtql",
+                    "seed": 12,
+                    "structural_id": 2,
+                    "val_sharpe": 1.2,
+                    "total_return": 0.07,
+                    "metrics_agg": {"max_drawdown_mean": 0.08, "turnover_mean": 0.05},
+                    "checkpoint_path": str(ckpt_diff_2),
+                },
+            ],
+            "non_diffusion": [
+                {
+                    "variant": "Mamba-Attn-EntmaxHard",
+                    "algorithm": "ppo",
+                    "seed": 21,
+                    "structural_id": 1,
+                    "val_sharpe": 1.7,
+                    "total_return": 0.01,
+                    "metrics_agg": {"max_drawdown_mean": 0.38, "turnover_mean": 0.30},
+                    "checkpoint_path": str(ckpt_non_1),
+                },
+                {
+                    "variant": "PatchTST-None-EntmaxHard",
+                    "algorithm": "sac",
+                    "seed": 22,
+                    "structural_id": 1,
+                    "val_sharpe": 1.0,
+                    "total_return": 0.06,
+                    "metrics_agg": {"max_drawdown_mean": 0.10, "turnover_mean": 0.06},
+                    "checkpoint_path": str(ckpt_non_2),
+                },
+            ],
+        },
+        "trials": [
+            {
+                "variant": "PatchTST-None-EntmaxHard",
+                "algorithm": "diffusion_ql",
+                "seed": 11,
+                "structural_id": 1,
+                "val_sharpe": 1.8,
+                "total_return": 0.02,
+                "metrics_agg": {"max_drawdown_mean": 0.40, "turnover_mean": 0.35},
+                "checkpoint_path": str(ckpt_diff_1),
+            },
+            {
+                "variant": "TCN-DeepSets-EntmaxHard",
+                "algorithm": "dtql",
+                "seed": 12,
+                "structural_id": 2,
+                "val_sharpe": 1.2,
+                "total_return": 0.07,
+                "metrics_agg": {"max_drawdown_mean": 0.08, "turnover_mean": 0.05},
+                "checkpoint_path": str(ckpt_diff_2),
+            },
+            {
+                "variant": "Mamba-Attn-EntmaxHard",
+                "algorithm": "ppo",
+                "seed": 21,
+                "structural_id": 1,
+                "val_sharpe": 1.7,
+                "total_return": 0.01,
+                "metrics_agg": {"max_drawdown_mean": 0.38, "turnover_mean": 0.30},
+                "checkpoint_path": str(ckpt_non_1),
+            },
+            {
+                "variant": "PatchTST-None-EntmaxHard",
+                "algorithm": "sac",
+                "seed": 22,
+                "structural_id": 1,
+                "val_sharpe": 1.0,
+                "total_return": 0.06,
+                "metrics_agg": {"max_drawdown_mean": 0.10, "turnover_mean": 0.06},
+                "checkpoint_path": str(ckpt_non_2),
+            },
+        ],
+    }
+
+    finalists = select_final_optuna_finalists(
+        auto_report,
+        top_k_diffusion=2,
+        top_k_non_diffusion=2,
+    )
+
+    assert [item.seed for item in finalists[:2]] == [12, 11]
+    assert [item.seed for item in finalists[2:]] == [22, 21]
 
 
 def test_select_final_optuna_finalists_rejects_non_top2_rule(tmp_path: Path) -> None:

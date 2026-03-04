@@ -20,6 +20,8 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from src.metrics.scoring import DEFAULT_SCORE_WEIGHTS, SCORING_FORMULA, compute_rank_val_scores
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -467,6 +469,41 @@ def _hard_filter_rule_payload(hard_filters: PromotionHardFilters) -> dict[str, A
                 hard_filters.require_band_weight_or_band_notional
             ),
         },
+    }
+
+
+def _resolve_soft_score_weights(stage_cfg: dict[str, Any]) -> tuple[str, dict[str, float]]:
+    rules_path = _resolve_project_path(
+        str(stage_cfg.get("promotion_rules_path", "conf/exec/promotion_rules.yaml")),
+    )
+    payload = _load_config(rules_path)
+    soft_score_cfg = payload.get("soft_score")
+    weights_cfg: dict[str, Any] = {}
+    if isinstance(soft_score_cfg, dict):
+        raw_weights = soft_score_cfg.get("weights")
+        if isinstance(raw_weights, dict):
+            weights_cfg = dict(raw_weights)
+
+    resolved = dict(DEFAULT_SCORE_WEIGHTS)
+    for key in DEFAULT_SCORE_WEIGHTS:
+        if key not in weights_cfg:
+            continue
+        value = _to_optional_float(weights_cfg.get(key))
+        if value is None:
+            continue
+        resolved[key] = float(value)
+    return str(rules_path), resolved
+
+
+def _phase3_soft_score_payload(
+    *,
+    weights: dict[str, float],
+    promotion_rules_path: str,
+) -> dict[str, Any]:
+    return {
+        "formula": SCORING_FORMULA,
+        "weights": dict(weights),
+        "promotion_rules_path": promotion_rules_path,
     }
 
 
@@ -3432,10 +3469,20 @@ def _build_phase3_metrics_payload(
             )
 
     if not normalized_metrics_by_fold:
-        return _build_phase3_default_metrics(
+        default_metrics_by_fold, default_metrics_agg, default_val_score = _build_phase3_default_metrics(
             val_sharpe=fallback_val_sharpe,
             total_return=fallback_total_return,
         )
+        metrics_agg_raw = payload.get("metrics_agg")
+        if isinstance(metrics_agg_raw, dict):
+            normalized_metrics_agg = dict(metrics_agg_raw)
+            normalized_metrics_agg.setdefault("n_folds", default_metrics_agg["n_folds"])
+            normalized_metrics_agg.setdefault("val_sharpe_mean", default_metrics_agg["val_sharpe_mean"])
+            normalized_metrics_agg.setdefault("total_return_mean", default_metrics_agg["total_return_mean"])
+        else:
+            normalized_metrics_agg = default_metrics_agg
+        val_score = float(payload.get("val_score", default_val_score))
+        return default_metrics_by_fold, normalized_metrics_agg, val_score
 
     sharpe_values = [float(item["val_sharpe"]) for item in normalized_metrics_by_fold]
     total_return_values = [float(item["total_return"]) for item in normalized_metrics_by_fold]
@@ -3458,10 +3505,107 @@ def _build_phase3_metrics_payload(
     return normalized_metrics_by_fold, normalized_metrics_agg, val_score
 
 
-def _score_for_phase3(payload: dict[str, Any]) -> float:
-    if "val_score" in payload:
-        return float(payload["val_score"])
-    return float(payload.get("val_sharpe", float("-inf")))
+def _build_soft_score_row(
+    *,
+    val_sharpe: float,
+    total_return: float,
+    metrics_agg: dict[str, Any] | None,
+) -> dict[str, float]:
+    normalized_metrics = dict(metrics_agg or {})
+    max_drawdown = _resolve_first_numeric(
+        normalized_metrics.get("max_drawdown_mean"),
+        normalized_metrics.get("max_drawdown"),
+        normalized_metrics.get("mdd"),
+    )
+    turnover = _resolve_first_numeric(
+        normalized_metrics.get("turnover_mean"),
+        normalized_metrics.get("turnover"),
+        normalized_metrics.get("avg_turnover_ratio"),
+        normalized_metrics.get("mean_turnover_ratio"),
+    )
+    return {
+        "sharpe": float(val_sharpe),
+        "cagr": float(total_return),
+        "max_drawdown": float("nan") if max_drawdown is None else float(max_drawdown),
+        "turnover": float("nan") if turnover is None else float(turnover),
+    }
+
+
+def _apply_soft_scores_to_auto_iteration_trials(
+    trials: list[AutoIterationTrialResult],
+    *,
+    score_weights: dict[str, float],
+) -> None:
+    if not trials:
+        return
+    rows = [
+        _build_soft_score_row(
+            val_sharpe=item.val_sharpe,
+            total_return=item.total_return,
+            metrics_agg=item.metrics_agg,
+        )
+        for item in trials
+    ]
+    scores = compute_rank_val_scores(rows, weights=score_weights)
+    for item, score in zip(trials, scores):
+        item.val_score = float(score)
+
+
+def _apply_soft_scores_to_finalist_candidates(
+    finalists: list[FinalistCandidate],
+    *,
+    score_weights: dict[str, float],
+) -> None:
+    if not finalists:
+        return
+    rows = [
+        _build_soft_score_row(
+            val_sharpe=item.val_sharpe,
+            total_return=item.total_return,
+            metrics_agg=item.metrics_agg,
+        )
+        for item in finalists
+    ]
+    scores = compute_rank_val_scores(rows, weights=score_weights)
+    for item, score in zip(finalists, scores):
+        item.val_score = float(score)
+
+
+def _apply_soft_scores_to_final_optuna_trials(
+    trials: list[FinalOptunaTrialResult],
+    *,
+    score_weights: dict[str, float],
+) -> None:
+    if not trials:
+        return
+    rows = [
+        _build_soft_score_row(
+            val_sharpe=item.val_sharpe,
+            total_return=item.total_return,
+            metrics_agg=item.metrics_agg,
+        )
+        for item in trials
+    ]
+    scores = compute_rank_val_scores(rows, weights=score_weights)
+    for item, score in zip(trials, scores):
+        item.val_score = float(score)
+
+
+def _phase3_trial_sort_key(
+    *,
+    val_score: float,
+    val_sharpe: float,
+    total_return: float,
+    seed: int,
+    structural_id: int,
+) -> tuple[float, float, float, int, int]:
+    return (
+        float(val_score),
+        -float(val_sharpe),
+        -float(total_return),
+        int(seed),
+        int(structural_id),
+    )
 
 
 def select_structural_champions(
@@ -3471,6 +3615,7 @@ def select_structural_champions(
     top_k_non_diffusion: int,
     hard_filters: PromotionHardFilters | None = None,
     runtime_mode: str = "SMOKE",
+    score_weights: dict[str, float] | None = None,
 ) -> dict[str, list[AutoIterationTrialResult]]:
     if (
         int(top_k_diffusion) != PHASE3_TOP_K_DIFFUSION
@@ -3519,8 +3664,35 @@ def select_structural_champions(
                 non_diffusion_rejections.append(reason)
         non_diffusion_candidates = filtered_non_diffusion
 
-    diffusion = sorted(diffusion_candidates, key=lambda x: x.val_sharpe, reverse=True)
-    non_diffusion = sorted(non_diffusion_candidates, key=lambda x: x.val_sharpe, reverse=True)
+    resolved_score_weights = dict(score_weights or DEFAULT_SCORE_WEIGHTS)
+    _apply_soft_scores_to_auto_iteration_trials(
+        diffusion_candidates,
+        score_weights=resolved_score_weights,
+    )
+    _apply_soft_scores_to_auto_iteration_trials(
+        non_diffusion_candidates,
+        score_weights=resolved_score_weights,
+    )
+    diffusion = sorted(
+        diffusion_candidates,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.structural_id,
+        ),
+    )
+    non_diffusion = sorted(
+        non_diffusion_candidates,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.structural_id,
+        ),
+    )
 
     if top_k_diffusion > 0 and not diffusion:
         rejected_msg = ""
@@ -4013,6 +4185,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
 
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
     hard_filters = _load_promotion_hard_filters(auto_cfg)
+    promotion_rules_path, score_weights = _resolve_soft_score_weights(auto_cfg)
     _assert_execution_constraints_for_real_promotion(
         stage_name="Phase3 structural_auto_iteration",
         runtime_mode=runtime_mode,
@@ -4190,6 +4363,10 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     if not results:
         raise RuntimeError("Structural auto-iteration did not produce any trial results.")
 
+    _apply_soft_scores_to_auto_iteration_trials(
+        results,
+        score_weights=score_weights,
+    )
     top_k_diffusion, top_k_non_diffusion = _resolve_phase3_top2_rule(
         auto_cfg,
         stage_name="Phase3 structural_auto_iteration",
@@ -4200,11 +4377,30 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         top_k_non_diffusion=top_k_non_diffusion,
         hard_filters=hard_filters,
         runtime_mode=runtime_mode,
+        score_weights=score_weights,
     )
-    best_overall = max(results, key=lambda x: x.val_sharpe)
+    best_overall = min(
+        results,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.structural_id,
+        ),
+    )
 
     report_trials = []
-    for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True):
+    for item in sorted(
+        results,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.structural_id,
+        ),
+    ):
         report_trials.append(
             {
                 "variant": item.variant.signature,
@@ -4272,6 +4468,10 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             "top_k_non_diffusion": top_k_non_diffusion,
             "rule_name": "top2_vs_top2_hardcoded",
             "hard_filters": _hard_filter_rule_payload(hard_filters),
+            "soft_score": _phase3_soft_score_payload(
+                weights=score_weights,
+                promotion_rules_path=promotion_rules_path,
+            ),
         },
         "algorithms": algorithm_names,
         "n_trials": len(results),
@@ -4372,6 +4572,7 @@ def select_final_optuna_finalists(
     top_k_non_diffusion: int,
     hard_filters: PromotionHardFilters | None = None,
     runtime_mode: str = "SMOKE",
+    score_weights: dict[str, float] | None = None,
 ) -> list[FinalistCandidate]:
     if (
         int(top_k_diffusion) != PHASE3_TOP_K_DIFFUSION
@@ -4399,17 +4600,13 @@ def select_final_optuna_finalists(
     non_diffusion_raw = list(champions.get("non_diffusion", []))
 
     if top_k_diffusion > 0 and not diffusion_raw:
-        diffusion_raw = sorted(
-            [item for item in trials if _is_diffusion_algorithm(str(item.get("algorithm", "")))],
-            key=_score_for_phase3,
-            reverse=True,
-        )
+        diffusion_raw = [
+            item for item in trials if _is_diffusion_algorithm(str(item.get("algorithm", "")))
+        ]
     if top_k_non_diffusion > 0 and not non_diffusion_raw:
-        non_diffusion_raw = sorted(
-            [item for item in trials if not _is_diffusion_algorithm(str(item.get("algorithm", "")))],
-            key=_score_for_phase3,
-            reverse=True,
-        )
+        non_diffusion_raw = [
+            item for item in trials if not _is_diffusion_algorithm(str(item.get("algorithm", "")))
+        ]
 
     diffusion_rejections: list[str] = []
     non_diffusion_rejections: list[str] = []
@@ -4572,14 +4769,49 @@ def select_final_optuna_finalists(
         )
 
     finalists: list[FinalistCandidate] = []
-    finalists.extend(
-        materialize(item, group="diffusion", rank=rank)
-        for rank, item in enumerate(diffusion_raw[:top_k_diffusion], start=1)
+    resolved_score_weights = dict(score_weights or DEFAULT_SCORE_WEIGHTS)
+    diffusion_candidates = [
+        materialize(item, group="diffusion", rank=0)
+        for item in diffusion_raw
+    ]
+    non_diffusion_candidates = [
+        materialize(item, group="non_diffusion", rank=0)
+        for item in non_diffusion_raw
+    ]
+    _apply_soft_scores_to_finalist_candidates(
+        diffusion_candidates,
+        score_weights=resolved_score_weights,
     )
-    finalists.extend(
-        materialize(item, group="non_diffusion", rank=rank)
-        for rank, item in enumerate(non_diffusion_raw[:top_k_non_diffusion], start=1)
+    _apply_soft_scores_to_finalist_candidates(
+        non_diffusion_candidates,
+        score_weights=resolved_score_weights,
     )
+    diffusion_ranked = sorted(
+        diffusion_candidates,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.structural_id,
+        ),
+    )
+    non_diffusion_ranked = sorted(
+        non_diffusion_candidates,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.structural_id,
+        ),
+    )
+    for rank, item in enumerate(diffusion_ranked[:top_k_diffusion], start=1):
+        item.rank = rank
+        finalists.append(item)
+    for rank, item in enumerate(non_diffusion_ranked[:top_k_non_diffusion], start=1):
+        item.rank = rank
+        finalists.append(item)
     return finalists
 
 
@@ -4774,6 +5006,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     run_cfg = dict(config.get("run", {}))
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
     hard_filters = _load_promotion_hard_filters(final_cfg)
+    promotion_rules_path, score_weights = _resolve_soft_score_weights(final_cfg)
     cv_folds_path, validation_folds = _resolve_validation_folds(
         final_cfg,
         runtime_mode=runtime_mode,
@@ -4794,6 +5027,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         top_k_non_diffusion=top_k_non_diffusion,
         hard_filters=hard_filters,
         runtime_mode=runtime_mode,
+        score_weights=score_weights,
     )
     if not finalists:
         raise RuntimeError("No finalists selected for final Optuna tuning.")
@@ -4974,17 +5208,43 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     if not results:
         raise RuntimeError("Final Optuna tuning produced zero trials.")
 
+    _apply_soft_scores_to_final_optuna_trials(
+        results,
+        score_weights=score_weights,
+    )
+
     best_by_finalist: dict[str, FinalOptunaTrialResult] = {}
     for item in results:
         key = item.finalist.finalist_id
         current = best_by_finalist.get(key)
-        if current is None or item.val_sharpe > current.val_sharpe:
+        if current is None or _phase3_trial_sort_key(
+            val_score=item.val_score,
+            val_sharpe=item.val_sharpe,
+            total_return=item.total_return,
+            seed=item.seed,
+            structural_id=item.trial_id,
+        ) < _phase3_trial_sort_key(
+            val_score=current.val_score,
+            val_sharpe=current.val_sharpe,
+            total_return=current.total_return,
+            seed=current.seed,
+            structural_id=current.trial_id,
+        ):
             best_by_finalist[key] = item
     if len(best_by_finalist) != len(finalists):
         missing = [item.finalist_id for item in finalists if item.finalist_id not in best_by_finalist]
         raise RuntimeError(f"Missing tuned result for finalists: {missing}")
 
-    best_overall = max(results, key=lambda x: x.val_sharpe)
+    best_overall = min(
+        results,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.trial_id,
+        ),
+    )
 
     best_models_dir = Path(final_cfg.get("best_models_dir", "best_models"))
     if not best_models_dir.is_absolute():
@@ -5065,7 +5325,16 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         )
 
     report_trials = []
-    for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True):
+    for item in sorted(
+        results,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.trial_id,
+        ),
+    ):
         report_trials.append(
             {
                 "finalist_id": item.finalist.finalist_id,
@@ -5104,6 +5373,10 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "top_k_non_diffusion": top_k_non_diffusion,
             "rule_name": "top2_vs_top2_hardcoded",
             "hard_filters": _hard_filter_rule_payload(hard_filters),
+            "soft_score": _phase3_soft_score_payload(
+                weights=score_weights,
+                promotion_rules_path=promotion_rules_path,
+            ),
         },
         "finalists": [
             {

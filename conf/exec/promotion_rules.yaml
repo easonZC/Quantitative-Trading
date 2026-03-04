@@ -9,3 +9,11 @@ execution_constraints:
   min_trade_notional: 0.0
   min_weight: 0.0
   require_band_weight_or_band_notional: true
+
+soft_score:
+  formula: rank(sharpe) + rank(cagr) + rank(-max_drawdown) + rank(-turnover)
+  weights:
+    sharpe: 1.0
+    cagr: 1.0
+    max_drawdown: 1.0
+    turnover: 1.0

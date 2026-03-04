@@ -144,7 +144,7 @@
     - `max_drawdown_limit`
     - `max_turnover_limit`
     - 执行约束门槛（REAL 晋级必须满足）：`min_trade_notional>0`, `min_weight>0`, `band_weight>0 or band_notional>0`
-- [ ] **5.5.3 晋级软评分（Soft Score）**
+- [x] **5.5.3 晋级软评分（Soft Score）**
   - `val_score = w1*rank(sharpe) + w2*rank(cagr) + w3*rank(-mdd) + w4*rank(-turnover)`
   - **DoD**：Phase3 选择冠军/四强必须按 `val_score` 排序（禁止仅按 Sharpe）。
 

@@ -155,6 +155,77 @@ def test_select_structural_champions_keeps_top_two_diffusion_and_non_diffusion()
     assert [item.val_sharpe for item in champions["non_diffusion"]] == [1.7, 1.2]
 
 
+def test_select_structural_champions_prefers_soft_score_over_raw_sharpe() -> None:
+    variant = MatrixVariant(temporal="TCN", mixer="DeepSets", execution_mapping="EntmaxHard")
+    results = [
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="diffusion_ql",
+            seed=1,
+            structural_id=1,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.8,
+            total_return=0.02,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/d1.pt"),
+            metrics_agg={"max_drawdown_mean": 0.40, "turnover_mean": 0.35},
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="dtql",
+            seed=2,
+            structural_id=2,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.1,
+            total_return=0.07,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/d2.pt"),
+            metrics_agg={"max_drawdown_mean": 0.08, "turnover_mean": 0.05},
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="ppo",
+            seed=3,
+            structural_id=3,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.7,
+            total_return=0.01,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/n1.pt"),
+            metrics_agg={"max_drawdown_mean": 0.38, "turnover_mean": 0.30},
+        ),
+        AutoIterationTrialResult(
+            variant=variant,
+            algorithm="sac",
+            seed=4,
+            structural_id=4,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=20,
+            val_sharpe=1.0,
+            total_return=0.06,
+            model_overrides={},
+            checkpoint_path=Path("/tmp/n2.pt"),
+            metrics_agg={"max_drawdown_mean": 0.10, "turnover_mean": 0.06},
+        ),
+    ]
+
+    champions = select_structural_champions(
+        results,
+        top_k_diffusion=2,
+        top_k_non_diffusion=2,
+    )
+
+    assert [item.seed for item in champions["diffusion"]] == [2, 1]
+    assert [item.seed for item in champions["non_diffusion"]] == [4, 3]
+
+
 def test_select_structural_champions_rejects_non_top2_rule() -> None:
     variant = MatrixVariant(temporal="TCN", mixer="DeepSets", execution_mapping="EntmaxHard")
     results = [
