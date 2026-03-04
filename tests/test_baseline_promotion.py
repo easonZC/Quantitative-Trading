@@ -106,4 +106,17 @@ def test_extract_baselines_selects_top_per_temporal_group(tmp_path: Path) -> Non
     assert baseline_report_path.exists()
     baseline_report = json.loads(baseline_report_path.read_text(encoding="utf-8"))
     assert baseline_report["source_matrix_report"] == str(report_path)
+    manifest = baseline_report["manifest"]
+    required_fields = {
+        "run_mode",
+        "dry_run",
+        "data_version",
+        "start_date",
+        "end_date",
+        "lookback",
+        "trading_days_per_year",
+        "seed",
+        "git_sha",
+    }
+    assert required_fields.issubset(manifest.keys())
     assert len(baseline_report["selected_models"]) == 3

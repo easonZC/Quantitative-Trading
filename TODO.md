@@ -48,7 +48,7 @@
 > **重要：EOD look-ahead 暂不处理**（本 Phase 不要求修复 EOD 未来函数逻辑）。
 
 ### 5.0 概念与红线 (Definitions & Hard Red Lines)
-- [ ] **5.0.1 定义 RUN_MODE=SMOKE vs REAL，并写入所有 report manifest**
+- [x] **5.0.1 定义 RUN_MODE=SMOKE vs REAL，并写入所有 report manifest**
   - **SMOKE（冒烟测试）**：快速验证配置/shape/训练不崩（允许 `--dry-run`、允许 `env.use_tiny_data=true`），**禁止晋级**到 `baseline_models/` 与 `best_models/`。
   - **REAL（正式训练/验证）**：严格走真实数据与 walk-forward folds（禁止 `env.use_tiny_data=true`），**允许晋级**。
   - **DoD**：所有 report JSON 必须包含：`run_mode, dry_run, data_version, start_date, end_date, lookback, trading_days_per_year, seed, git_sha`。
@@ -232,4 +232,3 @@
     - `runs/reports/<run_id>/production_report.md` 与 `production_report.json`
     - 摘要表必须同时显示：`total_return, cagr, sharpe, max_drawdown, turnover, total_fees_dollar`
     - report 中必须引用源文件路径（LEAN json / ledger）并写入 `run_mode=REAL`
-

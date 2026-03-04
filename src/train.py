@@ -730,6 +730,158 @@ def _build_env_kwargs(
     }
 
 
+MANIFEST_REQUIRED_FIELDS = (
+    "run_mode",
+    "dry_run",
+    "data_version",
+    "start_date",
+    "end_date",
+    "lookback",
+    "trading_days_per_year",
+    "seed",
+    "git_sha",
+)
+
+
+def _normalize_manifest_date(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() == "none":
+        return None
+    try:
+        return str(pd.Timestamp(text).date())
+    except Exception:
+        return text
+
+
+def _extract_first_config_value(
+    config: dict[str, Any],
+    *,
+    sections: tuple[str, ...],
+    keys: tuple[str, ...],
+) -> Any:
+    for section in sections:
+        section_cfg = config.get(section, {})
+        if not isinstance(section_cfg, dict):
+            continue
+        for key in keys:
+            if key in section_cfg and section_cfg[key] is not None:
+                return section_cfg[key]
+    return None
+
+
+def _infer_manifest_window(config: dict[str, Any], *, dry_run: bool) -> tuple[str | None, str | None]:
+    sections = ("paper", "backtest", "calibration", "lean_sanity", "run", "env")
+    if dry_run:
+        start_keys = (
+            "dry_run_start_date",
+            "dry_run_tiny_start_date",
+            "tiny_start_date",
+            "start_date",
+            "val_start_date",
+            "test_start_date",
+        )
+        end_keys = ("dry_run_end_date", "end_date", "val_end_date", "test_end_date")
+        tiny_days_keys = ("dry_run_tiny_days", "tiny_days")
+    else:
+        start_keys = ("start_date", "val_start_date", "test_start_date", "tiny_start_date")
+        end_keys = ("end_date", "val_end_date", "test_end_date")
+        tiny_days_keys = ("tiny_days",)
+
+    resolved_start = _normalize_manifest_date(
+        _extract_first_config_value(config, sections=sections, keys=start_keys),
+    )
+    resolved_end = _normalize_manifest_date(
+        _extract_first_config_value(config, sections=sections, keys=end_keys),
+    )
+    if resolved_start is not None and resolved_end is None:
+        tiny_days_raw = _extract_first_config_value(config, sections=sections, keys=tiny_days_keys)
+        if tiny_days_raw is not None:
+            tiny_days = int(tiny_days_raw)
+            if tiny_days > 0:
+                timeline = pd.bdate_range(start=resolved_start, periods=tiny_days)
+                if len(timeline) > 0:
+                    resolved_end = str(pd.Timestamp(timeline[-1]).date())
+    return resolved_start, resolved_end
+
+
+def _resolve_run_mode(config: dict[str, Any], *, dry_run: bool) -> str:
+    run_cfg = dict(config.get("run", {}))
+    explicit_mode = run_cfg.get("run_mode")
+    if explicit_mode is not None:
+        mode = str(explicit_mode).strip().upper()
+        if mode not in {"SMOKE", "REAL"}:
+            raise ValueError(f"Unsupported run mode: {explicit_mode}")
+        return mode
+
+    env_cfg = dict(config.get("env", {}))
+    use_tiny_data = bool(env_cfg.get("use_tiny_data", False))
+    return "SMOKE" if dry_run or use_tiny_data else "REAL"
+
+
+def _hydrate_manifest(
+    *,
+    manifest: dict[str, Any],
+    config: dict[str, Any],
+    dry_run: bool,
+    start_date: Any = None,
+    end_date: Any = None,
+    lookback: int | None = None,
+    trading_days_per_year: int | None = None,
+    run_mode: str | None = None,
+) -> dict[str, Any]:
+    hydrated = dict(manifest)
+    env_cfg = dict(config.get("env", {}))
+    run_cfg = dict(config.get("run", {}))
+
+    resolved_mode = str(
+        run_mode if run_mode is not None else hydrated.get("run_mode", _resolve_run_mode(config, dry_run=dry_run)),
+    ).strip().upper()
+    if resolved_mode not in {"SMOKE", "REAL"}:
+        raise ValueError(f"Unsupported run mode: {resolved_mode}")
+    hydrated["run_mode"] = resolved_mode
+    hydrated["dry_run"] = bool(hydrated.get("dry_run", dry_run))
+
+    git_sha = str(hydrated.get("git_sha", hydrated.get("git_hash", "unknown")))
+    hydrated["git_sha"] = git_sha
+    hydrated["git_hash"] = str(hydrated.get("git_hash", git_sha))
+
+    if hydrated.get("data_version") in (None, ""):
+        hydrated["data_version"] = str(run_cfg.get("data_version", "unknown"))
+
+    seed_value = hydrated.get("seed", config.get("seed", 0))
+    hydrated["seed"] = int(seed_value)
+
+    resolved_lookback = lookback if lookback is not None else hydrated.get("lookback", env_cfg.get("lookback"))
+    hydrated["lookback"] = None if resolved_lookback is None else int(resolved_lookback)
+
+    resolved_trading_days = (
+        trading_days_per_year
+        if trading_days_per_year is not None
+        else hydrated.get("trading_days_per_year", run_cfg.get("trading_days_per_year", 252))
+    )
+    hydrated["trading_days_per_year"] = (
+        None if resolved_trading_days is None else int(resolved_trading_days)
+    )
+
+    resolved_start = _normalize_manifest_date(start_date if start_date is not None else hydrated.get("start_date"))
+    resolved_end = _normalize_manifest_date(end_date if end_date is not None else hydrated.get("end_date"))
+    if resolved_start is None or resolved_end is None:
+        inferred_start, inferred_end = _infer_manifest_window(config, dry_run=dry_run)
+        if resolved_start is None:
+            resolved_start = inferred_start
+        if resolved_end is None:
+            resolved_end = inferred_end
+    hydrated["start_date"] = resolved_start
+    hydrated["end_date"] = resolved_end
+
+    for key in MANIFEST_REQUIRED_FIELDS:
+        hydrated.setdefault(key, None)
+
+    return hydrated
+
+
 def _build_run_manifest(
     *,
     run_id: str,
@@ -738,9 +890,15 @@ def _build_run_manifest(
     model_signature: str,
     fee_schedule_id: str,
     config: dict[str, Any],
+    dry_run: bool,
+    start_date: Any = None,
+    end_date: Any = None,
+    lookback: int | None = None,
+    trading_days_per_year: int | None = None,
+    run_mode: str | None = None,
 ) -> dict[str, Any]:
     try:
-        git_hash = (
+        git_sha = (
             subprocess.check_output(
                 ["git", "rev-parse", "HEAD"],
                 cwd=PROJECT_ROOT,
@@ -749,19 +907,30 @@ def _build_run_manifest(
             .strip()
         )
     except Exception:
-        git_hash = "unknown"
+        git_sha = "unknown"
 
     config_blob = json.dumps(config, sort_keys=True, ensure_ascii=True).encode("utf-8")
     config_hash = hashlib.sha256(config_blob).hexdigest()[:16]
-    return {
+    raw_manifest = {
         "run_id": run_id,
         "seed": int(seed),
-        "git_hash": git_hash,
+        "git_sha": git_sha,
+        "git_hash": git_sha,
         "data_version": data_version,
         "config_hash": config_hash,
         "model_signature": model_signature,
         "fee_schedule_id": fee_schedule_id,
     }
+    return _hydrate_manifest(
+        manifest=raw_manifest,
+        config=config,
+        dry_run=dry_run,
+        start_date=start_date,
+        end_date=end_date,
+        lookback=lookback,
+        trading_days_per_year=trading_days_per_year,
+        run_mode=run_mode,
+    )
 
 
 def _compute_val_sharpe(log_returns: np.ndarray) -> float:
@@ -1543,6 +1712,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
         model_signature="matrix_3x3x2_sac",
         fee_schedule_id=fee_schedule_id,
         config=config,
+        dry_run=dry_run,
     )
 
     tiny_paths, dataset_holder = _resolve_dataset_paths(
@@ -1818,7 +1988,29 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
             f"dst={destination_path}",
         )
 
+    source_manifest = dict(matrix_report.get("manifest", {}))
+    baseline_run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    source_seed = int(source_manifest.get("seed", config.get("seed", 20260303)))
+    source_data_version = str(source_manifest.get("data_version", "unknown"))
+    source_fee_schedule_id = str(source_manifest.get("fee_schedule_id", "unknown"))
+    source_run_mode = source_manifest.get("run_mode")
+    manifest = _build_run_manifest(
+        run_id=baseline_run_id,
+        seed=source_seed,
+        data_version=source_data_version,
+        model_signature="phase3_extract_baseline_models",
+        fee_schedule_id=source_fee_schedule_id,
+        config=config,
+        dry_run=dry_run,
+        start_date=source_manifest.get("start_date"),
+        end_date=source_manifest.get("end_date"),
+        lookback=source_manifest.get("lookback"),
+        trading_days_per_year=source_manifest.get("trading_days_per_year"),
+        run_mode=None if source_run_mode is None else str(source_run_mode),
+    )
+
     report = {
+        "manifest": manifest,
         "source_matrix_report": str(report_path),
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "dry_run": bool(dry_run),
@@ -2735,6 +2927,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         model_signature="phase3_structural_auto_iteration",
         fee_schedule_id=fee_schedule_id,
         config=config,
+        dry_run=dry_run,
     )
 
     tiny_paths, dataset_holder = _resolve_dataset_paths(
@@ -2868,7 +3061,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         }
         for item in sorted(results, key=lambda x: x.val_sharpe, reverse=True)
     ]
-    champion_payload = {
+    champions_payload = {
         "diffusion": [
             {
                 "variant": item.variant.signature,
@@ -2894,6 +3087,11 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             for item in champions["non_diffusion"]
         ],
     }
+    champion_payload = {
+        "manifest": manifest,
+        "dry_run": bool(dry_run),
+        "champions": champions_payload,
+    }
     report_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
@@ -2910,7 +3108,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             "total_return": best_overall.total_return,
             "checkpoint_path": str(best_overall.checkpoint_path),
         },
-        "champions": champion_payload,
+        "champions": champions_payload,
         "trials": report_trials,
     }
 
@@ -2924,7 +3122,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     with manifest_path.open("w", encoding="utf-8") as fp:
         json.dump(manifest, fp, ensure_ascii=True, indent=2)
 
-    for label, items in champion_payload.items():
+    for label, items in champions_payload.items():
         for rank, payload in enumerate(items, start=1):
             print(
                 "AUTO_CHAMPION "
@@ -3331,6 +3529,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         model_signature="phase3_final_optuna_tuning",
         fee_schedule_id=fee_schedule_id,
         config=config,
+        dry_run=dry_run,
     )
 
     env_cfg_for_dataset = copy.deepcopy(env_cfg)
@@ -3589,6 +3788,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         json.dump(manifest, fp, ensure_ascii=True, indent=2)
 
     best_models_report = {
+        "manifest": manifest,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "dry_run": bool(dry_run),
         "source_final_optuna_report": str(report_path),
@@ -4244,6 +4444,7 @@ def _run_single_final_backtest_track(
     max_steps: int | None,
     tracking_threshold_pct: float,
     track_dir: Path,
+    manifest: dict[str, Any],
 ) -> FinalBacktestTrackResult:
     from src.backtest.quantconnect import (
         LedgerStep,
@@ -4361,6 +4562,7 @@ def _run_single_final_backtest_track(
         env.close()
 
     track_report = {
+        "manifest": manifest,
         "track_id": track_id,
         "profile": profile,
         "execution": {
@@ -4658,6 +4860,9 @@ def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) 
         model_signature="phase4_friction_calibration",
         fee_schedule_id=fee_schedule_id,
         config=config,
+        dry_run=dry_run,
+        start_date=start_date,
+        end_date=end_date,
     )
 
     per_model_payload = [
@@ -4835,6 +5040,9 @@ def run_local_lean_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
         model_signature="phase4_local_lean_sanity",
         fee_schedule_id=fee_schedule_id,
         config=config,
+        dry_run=dry_run,
+        start_date=None if not local_steps else local_steps[0].date,
+        end_date=None if not local_steps else local_steps[-1].date,
     )
 
     report_payload = {
@@ -4989,6 +5197,20 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
         run_dir = PROJECT_ROOT / run_dir
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    data_version = str(run_cfg.get("data_version", "sp100_adj_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase4_four_track_lean_final_backtest",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+        dry_run=dry_run,
+        start_date=resolved_start_date,
+        end_date=resolved_end_date,
+    )
+
     results: list[FinalBacktestTrackResult] = []
     try:
         for idx, profile in enumerate(profiles, start=1):
@@ -5018,6 +5240,7 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
                 max_steps=max_steps,
                 tracking_threshold_pct=float(tracking_threshold_pct),
                 track_dir=track_dir,
+                manifest=manifest,
             )
             results.append(result)
             print(
@@ -5051,17 +5274,6 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
         "dotnet_available": bool(shutil.which("dotnet")),
         "execution_mode": "proxy_ledger_replay",
     }
-
-    data_version = str(run_cfg.get("data_version", "sp100_adj_v1"))
-    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
-    manifest = _build_run_manifest(
-        run_id=run_id,
-        seed=seed,
-        data_version=data_version,
-        model_signature="phase4_four_track_lean_final_backtest",
-        fee_schedule_id=fee_schedule_id,
-        config=config,
-    )
 
     tracks_payload = [
         {
@@ -5254,6 +5466,21 @@ def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
         run_dir = PROJECT_ROOT / run_dir
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    data_version = str(run_cfg.get("data_version", "sp100_phase_b_raw_v1"))
+    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
+    manifest = _build_run_manifest(
+        run_id=run_id,
+        seed=seed,
+        data_version=data_version,
+        model_signature="phase4_phase_b_paper_trading",
+        fee_schedule_id=fee_schedule_id,
+        config=config,
+        dry_run=dry_run,
+        start_date=resolved_start_date,
+        end_date=resolved_end_date,
+    )
+    manifest.update(phase_b_price_table)
+
     paper_track_dir = run_dir / "paper_track"
     paper_track_dir.mkdir(parents=True, exist_ok=True)
 
@@ -5268,6 +5495,7 @@ def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
             max_steps=max_steps,
             tracking_threshold_pct=float(tracking_threshold_pct),
             track_dir=paper_track_dir,
+            manifest=manifest,
         )
     finally:
         if dataset_holder is not None:
@@ -5292,18 +5520,6 @@ def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
             else "INTRADAY"
         ),
     }
-
-    data_version = str(run_cfg.get("data_version", "sp100_phase_b_raw_v1"))
-    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
-    manifest = _build_run_manifest(
-        run_id=run_id,
-        seed=seed,
-        data_version=data_version,
-        model_signature="phase4_phase_b_paper_trading",
-        fee_schedule_id=fee_schedule_id,
-        config=config,
-    )
-    manifest.update(phase_b_price_table)
 
     report_payload = {
         "manifest": manifest,
@@ -5610,6 +5826,9 @@ def run_production_report(config: dict[str, Any], *, dry_run: bool) -> None:
         model_signature="phase4_production_report",
         fee_schedule_id=fee_schedule_id,
         config=config,
+        dry_run=dry_run,
+        start_date=curve_df["date"].iloc[0],
+        end_date=curve_df["date"].iloc[-1],
     )
 
     summary_metrics = {
