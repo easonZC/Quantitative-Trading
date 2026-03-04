@@ -110,7 +110,7 @@
   - **DoD**：Diffusion‑QL/DTQL 的 `fit()` 必须只依赖 dataset 文件（不依赖在线 env 交互）。
 
 ### 5.3 RL 候选集合“单一真值”与 Phase3 切 RL 规则（必须写清楚）
-- [ ] **5.3.1 新增 `conf/exec/rl_candidates.yaml`（唯一真值）**
+- [x] **5.3.1 新增 `conf/exec/rl_candidates.yaml`（唯一真值）**
   - 明确两组候选（key 必须与 MODEL_ZOO registry id 一致）：
     - `diffusion_candidates`: `[diffusion_ql, dtql, idql, edp]`（后两者可先标 Planned）
     - `non_diffusion_candidates`: `[sac, ppo, td3_bc, iql]`（后两者可先标 Planned）

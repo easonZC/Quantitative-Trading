@@ -76,6 +76,13 @@ SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS: set[str] = {
 }
 
 
+def _resolve_project_path(path_like: str | Path) -> Path:
+    path = Path(path_like)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path
+
+
 def get_runtime_registry_ids() -> dict[str, set[str]]:
     encoder_keys = set(TEMPORAL_ENCODER_REGISTRY.values())
     encoder_keys.update(MAMBA_ENCODER_IMPL_REGISTRY)
@@ -236,9 +243,7 @@ def _append_local_deps() -> None:
 
 
 def _load_config(path: str | Path) -> dict[str, Any]:
-    config_path = Path(path)
-    if not config_path.is_absolute():
-        config_path = PROJECT_ROOT / config_path
+    config_path = _resolve_project_path(path)
     if not config_path.exists():
         raise FileNotFoundError(f"Config file does not exist: {config_path}")
 
@@ -2497,6 +2502,88 @@ def _resolve_baseline_report_path(auto_cfg: dict[str, Any]) -> Path:
     return report_path
 
 
+def _parse_rl_candidate_group(
+    raw_group: Any,
+    *,
+    group_name: str,
+) -> list[dict[str, str]]:
+    entries = _as_list(raw_group)
+    if not entries:
+        raise ValueError(f"RL candidate group is empty: {group_name}")
+
+    parsed: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_entry in entries:
+        if isinstance(raw_entry, dict):
+            key_raw = raw_entry.get("key")
+            status_raw = raw_entry.get("status", "implemented")
+        else:
+            key_raw = raw_entry
+            status_raw = "implemented"
+        if key_raw is None:
+            raise ValueError(f"RL candidate entry missing key in group: {group_name}")
+
+        key = _normalize_algorithm_name(str(key_raw))
+        status = str(status_raw).strip().lower()
+        if not key:
+            raise ValueError(f"RL candidate key must be non-empty in group: {group_name}")
+        if not status:
+            raise ValueError(f"RL candidate status must be non-empty in group: {group_name}")
+        if key in seen:
+            continue
+        seen.add(key)
+        parsed.append({"key": key, "status": status})
+
+    if not parsed:
+        raise ValueError(f"No valid RL candidates parsed for group: {group_name}")
+    return parsed
+
+
+def _load_phase3_rl_candidates(auto_cfg: dict[str, Any]) -> dict[str, Any]:
+    candidate_config_path = _resolve_project_path(
+        str(auto_cfg.get("rl_candidates_path", "conf/exec/rl_candidates.yaml")),
+    )
+    candidate_cfg = _load_config(candidate_config_path)
+
+    diffusion_candidates = _parse_rl_candidate_group(
+        candidate_cfg.get("diffusion_candidates"),
+        group_name="diffusion_candidates",
+    )
+    non_diffusion_candidates = _parse_rl_candidate_group(
+        candidate_cfg.get("non_diffusion_candidates"),
+        group_name="non_diffusion_candidates",
+    )
+
+    enabled_statuses_raw = candidate_cfg.get("enabled_statuses", ["implemented"])
+    enabled_statuses = {
+        str(item).strip().lower()
+        for item in _as_list(enabled_statuses_raw)
+        if str(item).strip()
+    }
+    if not enabled_statuses:
+        raise ValueError("RL candidate config must define at least one enabled_statuses item.")
+
+    enabled_diffusion = [
+        item["key"] for item in diffusion_candidates if item["status"] in enabled_statuses
+    ]
+    enabled_non_diffusion = [
+        item["key"] for item in non_diffusion_candidates if item["status"] in enabled_statuses
+    ]
+    enabled_algorithms = enabled_diffusion + enabled_non_diffusion
+    if not enabled_algorithms:
+        raise RuntimeError(
+            "No Phase3 algorithms enabled by conf/exec/rl_candidates.yaml (check enabled_statuses).",
+        )
+
+    return {
+        "config_path": str(candidate_config_path),
+        "enabled_statuses": sorted(enabled_statuses),
+        "diffusion_candidates": diffusion_candidates,
+        "non_diffusion_candidates": non_diffusion_candidates,
+        "enabled_algorithms": enabled_algorithms,
+    }
+
+
 def _normalize_algorithm_name(name: str) -> str:
     normalized = str(name).strip().lower().replace("-", "_")
     aliases = {
@@ -3355,21 +3442,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     top_architectures = max(1, min(top_architectures, len(baseline_ranked)))
     selected_baselines = baseline_ranked[:top_architectures]
 
-    algorithms_cfg = auto_cfg.get("algorithms")
-    if algorithms_cfg is None:
-        algorithm_names = [
-            key for key in RL_AGENT_REGISTRY.keys() if key not in SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS
-        ]
-    elif isinstance(algorithms_cfg, (list, tuple)):
-        algorithm_names = [str(item) for item in algorithms_cfg]
-    else:
-        algorithm_names = [str(algorithms_cfg)]
-    if dry_run and auto_cfg.get("dry_run_algorithms"):
-        dry_algos = auto_cfg.get("dry_run_algorithms")
-        if isinstance(dry_algos, (list, tuple)):
-            algorithm_names = [str(item) for item in dry_algos]
-        else:
-            algorithm_names = [str(dry_algos)]
+    rl_candidates = _load_phase3_rl_candidates(auto_cfg)
+    algorithm_names = list(rl_candidates["enabled_algorithms"])
+
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
     deduped_algorithms: list[str] = []
     seen_algorithms: set[str] = set()
@@ -3576,6 +3651,12 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         "dry_run": bool(dry_run),
         "source_baseline_report": str(baseline_report_path),
         "selected_baselines": selected_baselines,
+        "rl_candidates": {
+            "config_path": rl_candidates["config_path"],
+            "enabled_statuses": rl_candidates["enabled_statuses"],
+            "diffusion_candidates": rl_candidates["diffusion_candidates"],
+            "non_diffusion_candidates": rl_candidates["non_diffusion_candidates"],
+        },
         "algorithms": algorithm_names,
         "n_trials": len(results),
         "best_overall": {
