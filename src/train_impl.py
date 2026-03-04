@@ -400,11 +400,19 @@ def _build_sb3_vec_env(
     if resolved_backend != "subproc":
         raise ValueError(f"Unsupported vec env backend: {resolved_backend!r}")
 
-    _configure_subproc_thread_cap(context="parent", emit_log=True)
+    _configure_subproc_thread_cap(
+        context="parent",
+        emit_log=True,
+        cap_torch_threads=False,
+    )
 
     def _env_fn_factory() -> Callable[[], Any]:
         def _thunk() -> Any:
-            _configure_subproc_thread_cap(context="worker", emit_log=False)
+            _configure_subproc_thread_cap(
+                context="worker",
+                emit_log=False,
+                cap_torch_threads=True,
+            )
             return make_env()
 
         return _thunk
@@ -427,7 +435,12 @@ def _env_flag(name: str, *, default: bool) -> bool:
     return default
 
 
-def _configure_subproc_thread_cap(*, context: str, emit_log: bool) -> None:
+def _configure_subproc_thread_cap(
+    *,
+    context: str,
+    emit_log: bool,
+    cap_torch_threads: bool,
+) -> None:
     global _SUBPROC_THREAD_CAP_LOGGED
 
     if not _env_flag(_SUBPROC_THREAD_CAP_ENABLE_ENV, default=True):
@@ -441,15 +454,16 @@ def _configure_subproc_thread_cap(*, context: str, emit_log: bool) -> None:
     try:
         import torch
 
-        try:
-            torch.set_num_threads(1)
-        except Exception:
-            pass
-        try:
-            if hasattr(torch, "set_num_interop_threads"):
-                torch.set_num_interop_threads(1)
-        except Exception:
-            pass
+        if cap_torch_threads:
+            try:
+                torch.set_num_threads(1)
+            except Exception:
+                pass
+            try:
+                if hasattr(torch, "set_num_interop_threads"):
+                    torch.set_num_interop_threads(1)
+            except Exception:
+                pass
         try:
             torch_num_threads = str(int(torch.get_num_threads()))
         except Exception:
@@ -474,6 +488,7 @@ def _configure_subproc_thread_cap(*, context: str, emit_log: bool) -> None:
             "MKL_NUM_THREADS=1 "
             "OPENBLAS_NUM_THREADS=1 "
             "NUMEXPR_NUM_THREADS=1 "
+            f"cap_torch_threads={int(cap_torch_threads)} "
             f"torch_num_threads={torch_num_threads} "
             f"torch_num_interop_threads={torch_num_interop_threads}",
             flush=True,

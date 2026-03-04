@@ -10,6 +10,7 @@ seed: 20260303
 env:
   topk: 15
   skip_data_valid_mask: true
+  simplex_mode: sparsemax
 
 model:
   mamba:
@@ -28,11 +29,11 @@ rl:
   learning_rate: 0.0003
   buffer_size: 8192
   learning_starts: 1024
-  batch_size: 64
+  batch_size: 256
   tau: 0.005
   gamma: 0.99
-  train_freq: 4
-  gradient_steps: 1
+  train_freq: 16
+  gradient_steps: 4
   net_arch: [128, 128]
 
 matrix:
