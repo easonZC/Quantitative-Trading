@@ -3324,6 +3324,14 @@ def _run_single_matrix_trial(
         field_name="sac_share_features_extractor",
         default=True,
     )
+    sac_n_critics_raw = rl_cfg.get("sac_n_critics", rl_cfg.get("n_critics", 2))
+    sac_n_critics = _resolve_optional_positive_int(
+        sac_n_critics_raw,
+        stage_name="matrix_18_sac",
+        field_name="sac_n_critics",
+    )
+    if sac_n_critics is None:
+        sac_n_critics = 2
     policy_kwargs = {
         "features_extractor_class": MatrixFeatureExtractor,
         "features_extractor_kwargs": {
@@ -3333,6 +3341,7 @@ def _run_single_matrix_trial(
         },
         "net_arch": [int(v) for v in rl_cfg.get("net_arch", [128, 128])],
         "share_features_extractor": sac_share_features_extractor,
+        "n_critics": int(sac_n_critics),
     }
 
     total_timesteps = int(
@@ -3354,6 +3363,7 @@ def _run_single_matrix_trial(
         f"random_reset_start={random_reset_start} "
         f"min_episode_steps={min_episode_steps} "
         f"share_features_extractor={sac_share_features_extractor} "
+        f"n_critics={int(sac_n_critics)} "
         f"skip_deploy_train={int(skip_deploy_train)}",
         flush=True,
     )
@@ -3856,6 +3866,41 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
         for item in sorted(by_variant.values(), key=lambda x: x.val_sharpe, reverse=True)
     ]
 
+    phase2_search_profile = {
+        "name": str(matrix_cfg.get("search_profile_name", "default")),
+        "objective": str(
+            matrix_cfg.get(
+                "search_profile_objective",
+                "Phase-2 ranking throughput with acceptable ordering stability",
+            ),
+        ),
+        "tradeoff_note": str(
+            matrix_cfg.get(
+                "search_profile_tradeoff",
+                "Lighter widths / critic setup may alter fine-grained ranking; "
+                "Phase3+ retrains from its own configs.",
+            ),
+        ),
+        "rl": {
+            "net_arch": [int(v) for v in rl_cfg.get("net_arch", [128, 128])],
+            "sac_n_critics": int(rl_cfg.get("sac_n_critics", rl_cfg.get("n_critics", 2))),
+            "total_timesteps": int(
+                rl_cfg.get("dry_run_timesteps", 48)
+                if dry_run
+                else rl_cfg.get("total_timesteps", 20_000),
+            ),
+            "train_freq": int(rl_cfg.get("train_freq", 1)),
+            "gradient_steps": int(rl_cfg.get("gradient_steps", 1)),
+        },
+        "model": {
+            "tcn_channels": [int(v) for v in dict(model_cfg.get("tcn", {})).get("channels", [32, 32, 32, 32])],
+            "mamba_d_model": int(
+                dict(dict(model_cfg.get("mamba", {})).get("mamba_ssm", {})).get("d_model", 64),
+            ),
+            "patchtst_d_model": int(dict(model_cfg.get("patchtst", {})).get("d_model", 64)),
+        },
+    }
+
     report_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
@@ -3875,6 +3920,7 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
             "mode": "two_stage_reduction" if reduction_enabled else "full_grid",
             "reduction": reduction_details,
         },
+        "phase2_search_profile": phase2_search_profile,
         "checkpoint_metric": "val_sharpe",
         "best_overall": {
             "variant": best_overall.variant.signature,

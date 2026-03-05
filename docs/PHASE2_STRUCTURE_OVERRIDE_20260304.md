@@ -165,8 +165,12 @@ Implemented now:
    - fees
    - minimum trade notional
    - tradeable mask behavior
+5. Add a lighter Phase-2 search profile (`phase2_light_sweep_v1`) for faster ranking:
+   - narrower temporal/mixer widths in `conf/train/matrix_18_sac_real.yaml`
+   - smaller SAC head (`net_arch: [64, 64]`)
+   - single-critic setup for Phase 2 (`rl.sac_n_critics: 1`)
+   - explicit tradeoff metadata written into `matrix_report.json` under `phase2_search_profile`
 
 Future candidates (pending):
 
-5. Add a lighter Phase-2 search profile (smaller networks / cheaper critic setup) for faster ranking sweeps, with explicit tradeoff tracking.
 6. Further reduce learner update density (`train_freq`/`gradient_steps` tuning) to improve throughput, with controlled validation of ranking stability.

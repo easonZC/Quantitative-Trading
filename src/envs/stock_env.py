@@ -983,7 +983,10 @@ def _sparse_simplex(logits: np.ndarray, *, mode: str = "entmax15") -> np.ndarray
         resolved_mode = mode
     else:
         resolved_mode = _canonical_simplex_mode(mode)
-    finite_logits = np.where(np.isfinite(logits), logits, -1e9).astype(np.float64, copy=False)
+    finite_logits = np.asarray(logits, dtype=np.float64)
+    if not np.isfinite(finite_logits).all():
+        finite_logits = finite_logits.copy()
+        finite_logits[~np.isfinite(finite_logits)] = -1e9
 
     if resolved_mode == "entmax15" and entmax15 is not None and torch is not None:
         with torch.no_grad():

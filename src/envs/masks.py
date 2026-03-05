@@ -151,17 +151,16 @@ def _build_data_valid_mask(
         if not feature_cols:
             continue
 
-        feature_values = df[feature_cols].apply(pd.to_numeric, errors="coerce")
-        finite_mask = np.isfinite(feature_values.to_numpy()).all(axis=1)
-        non_nan_mask = feature_values.notna().all(axis=1)
-        valid_rows = finite_mask & non_nan_mask & dates.notna()
+        feature_values = df[feature_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+        valid_rows = np.isfinite(feature_values).all(axis=1) & dates.notna().to_numpy(dtype=bool, copy=False)
 
-        for column in feature_cols:
-            lower = column.lower()
-            if "close" in lower:
-                valid_rows &= feature_values[column] > 0
-            if "volume" in lower:
-                valid_rows &= feature_values[column] > 0
+        close_idx = [idx for idx, column in enumerate(feature_cols) if "close" in column.lower()]
+        if close_idx:
+            valid_rows &= (feature_values[:, close_idx] > 0.0).all(axis=1)
+
+        volume_idx = [idx for idx, column in enumerate(feature_cols) if "volume" in column.lower()]
+        if volume_idx:
+            valid_rows &= (feature_values[:, volume_idx] > 0.0).all(axis=1)
 
         valid_dates = pd.DatetimeIndex(dates.loc[valid_rows].unique())
         valid_dates = valid_dates.intersection(calendar)
