@@ -18,6 +18,10 @@ final_optuna:
 env:
   topk: 15
   skip_data_valid_mask: true
+  min_weight: 0.01
+  band_weight: 0.01
+  band_notional: 50.0
+  min_trade_notional: 25.0
 
 model:
   mamba:
@@ -67,10 +71,6 @@ search:
 
   env:
     lookback: [8, 12, 16]
-    band_weight: [0.0, 0.001, 0.0025, 0.005]
-    band_notional: [0.0, 5.0, 10.0]
-    min_trade_notional: [0.0, 5.0, 10.0, 20.0]
-    min_weight: [0.0, 0.005, 0.01]
 
   rl:
     sac:

@@ -111,6 +111,9 @@ This section records the additional REAL-mode performance changes made after the
   - `matrix.parallel_trials` now controls concurrent trial workers.
   - Execution uses `ProcessPoolExecutor` with `spawn` for isolation/stability.
   - Worker auto-sizing can use effective cgroup CPU quota when configured as `auto`.
+  - CUDA runs now support GPU safety guards:
+    - explicit worker cap: `matrix.parallel_trials_gpu_cap`
+    - OOM backoff: if parallel startup hits CUDA OOM, workers are reduced and remaining tasks are retried automatically.
   - Implementation: `src/train_impl.py` (`_resolve_parallel_trial_workers`, `_run_matrix_trial_tasks`).
 
 - Current active Phase 2 REAL runtime profile (`conf/train/matrix_18_sac_real.yaml`):
@@ -131,7 +134,36 @@ This section records the additional REAL-mode performance changes made after the
 
 - Environment-side allocation pressure was reduced:
   - Reused buffers in action-to-target conversion path to avoid repeated temporary allocations each step.
+  - Step hot path now uses additional in-place updates to reduce implicit copies:
+    - `reset()` no longer reallocates state arrays (`shares`, `w_prev`, `delta_exec`), uses `.fill(...)` reuse.
+    - `step()` reuses preallocated float32 buffers for `w_hard/w_target` conversion (`np.copyto`) and `delta_exec` (`np.subtract(out=...)`).
+    - Masking in `_action_to_target_weights` / `_apply_rebalance_band` uses in-place multiply (`np.multiply(out=...)`) instead of extra mask-write patterns.
+  - Added layout guards for key observation/state arrays (`float32 + C_CONTIGUOUS`) to reduce hidden conversion copies in the training loop.
   - Implementation: `src/envs/stock_env.py` (preallocated arrays around `_action_to_target_weights` path).
+
+- Data preparation cross-process reuse (C1) was added for Phase 2:
+  - `StockEnv` now supports disk-backed prepared-data cache with hash-keyed entries and lock coordination.
+  - Cache stores preprocessed arrays (`feature_cube`, `macro`, `prices`, `tradeable`, `dates`, `tickers`) and loads via `np.load(..., mmap_mode="r")` to avoid repeated CSV/parquet + rolling + mask rebuild per worker.
+  - Phase 2 REAL enables it by default in `conf/train/matrix_18_sac_real.yaml`:
+    - `env.enable_disk_cache: true`
+    - `env.disk_cache_dir: runs/cache/phase2_env_prepared`
+  - Implementation:
+    - `src/envs/stock_env.py` (`_prepare_data_cached` + disk cache helpers)
+    - `src/train_impl.py` (`_build_env_kwargs` passthrough)
+
+- Phase 2 timing bill + fold-progress instrumentation was added:
+  - Worker now writes stage timing events to `runs/.../timing.jsonl` (JSONL):
+    - trial start
+    - probe env init
+    - train timing (`env_init`, `model_init`, `learn`, `learn_rollout_est`, `learn_update`)
+    - fold eval timing (`eval_total`, `env_step_total`, `env_step_count`)
+    - fold done, checkpoint save, trial done
+  - Added in-training fold progress logs:
+    - `MATRIX_FOLD_PROGRESS ... timesteps=x/total pct=...`
+  - This enables real fold progress tracking instead of elapsed-time guessing.
+  - Implementation:
+    - `src/train_impl.py` (`_append_timing_event`, matrix trial callback/timing writes)
+    - `src/rl_agents/fast_sac.py` (learn/update time accumulation)
 
 - Learner/update-side redundant work reductions were implemented for Phase 2 SAC:
   - Added `FeatureCachedSAC` to reuse critic observation features in shared-extractor mode within each gradient step.
@@ -170,7 +202,105 @@ Implemented now:
    - smaller SAC head (`net_arch: [64, 64]`)
    - single-critic setup for Phase 2 (`rl.sac_n_critics: 1`)
    - explicit tradeoff metadata written into `matrix_report.json` under `phase2_search_profile`
+6. Keep mask build on Phase-2 fast path (C2 alignment):
+   - `env.skip_data_valid_mask: true` remains default for Phase 2 REAL
+   - min-history mask remains vectorized (`cumsum`/rolling-equivalent), avoiding Python loop hot path
 
 Future candidates (pending):
 
-6. Further reduce learner update density (`train_freq`/`gradient_steps` tuning) to improve throughput, with controlled validation of ranking stability.
+7. Further reduce learner update density (`train_freq`/`gradient_steps` tuning) to improve throughput, with controlled validation of ranking stability.
+
+## Phase 2 Execution Update (2026-03-05)
+
+- Phase 2 deploy retrain is now disabled by default.
+  - Purpose: Phase 2 is used for walk-forward CV ranking/selection, not final deploy checkpoint training.
+  - Config switch: `rl.phase2_deploy_train_enabled` (default `false`) in `conf/train/matrix_18_sac_real.yaml`.
+  - Behavior:
+    - when `false`: all Phase 2 trials run fold CV only (no extra deploy train after folds);
+    - when `true`: legacy behavior remains available (pilot still skips deploy train).
+  - Implementation: `src/train_impl.py` (`_run_single_matrix_trial`, `run_matrix_18_sac` reuse gate).
+
+- Parallel-trial workers are now stage-overridable to keep CPU/GPU allocation flexible.
+  - New optional matrix keys:
+    - `matrix.parallel_trials_pilot`
+    - `matrix.parallel_trials_matrix`
+    - `matrix.parallel_trials_full_grid`
+  - Optional per-stage tuning keys are also supported (`*_candidates`, `*_max`, `*_gpu_cap`, `*_target_utilization`, `*_gpu_reserve_mb`, `*_gpu_mem_per_worker_mb`).
+  - Tail waves are naturally handled by task count (`max_workers` is capped by remaining tasks), e.g. `9 tasks @ 4 workers -> 4 + 4 + 1`.
+  - Implementation: `src/train_impl.py` (`_resolve_stage_parallel_trial_workers`).
+
+## Phase 2 Performance Candidate Board (2026-03-05, appended)
+
+Status legend:
+- `done`: implemented in current workspace
+- `pending`: candidate kept for next optimization wave
+
+1. `done` - Env-step fast path when band/notional controls are off.
+   - Goal: skip redundant rebalance-band/min-notional filtering work for the common Phase2 profile (`band_weight=0`, `band_notional=0`, `min_trade_notional=0`).
+   - Implementation:
+     - `src/envs/stock_env.py`:
+       - added fast-path guards (`_rebalance_band_enabled`, `_enforce_min_trade_notional`)
+       - skip `_apply_rebalance_band` when all band gates are off
+       - skip min-notional mask passes in `_rebalance_to_target` when `min_trade_notional<=0`
+       - reused preallocated portfolio-weight buffers to avoid per-step allocations
+
+2. `pending` - Reduce learner update density (`train_freq`/`gradient_steps`) with rank-stability check.
+   - Goal: reduce `learn_update_sec` share while preserving Phase2 ranking consistency.
+   - Planned validation: compare top-k rank overlap / Spearman between old vs new profile.
+
+3. `pending` - Add early-stop/elimination policy across trials (successive halving style).
+   - Goal: cut total Phase2 wall-clock by terminating low-potential trials after early fold signals.
+   - Constraint: keep walk-forward CV selection rules auditable.
+
+4. `done` - Training env minimal step-info path (reduce Python object churn).
+   - Goal: avoid constructing rich per-step `info` payload during rollout collection.
+   - Implementation:
+     - `src/envs/stock_env.py`: added `emit_step_info` switch (empty `info` in training path)
+     - `src/train_impl.py`: `_build_training_env_kwargs` now supports `rl.train_emit_step_info`
+     - `conf/train/matrix_18_sac_real.yaml`: `rl.train_emit_step_info: false`
+   - Note: evaluation path still keeps step info enabled (needed for NAV/turnover metrics).
+
+5. `done` - Parallel wave target shifted to 6 workers for Phase2 matrix stages.
+   - Goal: reduce pilot/matrix wave count (`9 -> 6+3`, `18 -> 6+6+6`) while keeping stage-level control.
+   - Implementation:
+     - `conf/train/matrix_18_sac_real.yaml`:
+       - `matrix.parallel_trials_pilot: 6`
+       - `matrix.parallel_trials_matrix: 6`
+       - `matrix.parallel_trials_full_grid: 6`
+       - `matrix.parallel_trials_gpu_cap: 6`
+   - Next measurement task (pending execution): run partial Fold-1 A/B (`parallel=4` vs `parallel=6`) before full rerun.
+   - Prepared A/B configs:
+     - `conf/train/matrix_18_sac_real_ab_p4_partial.yaml`
+     - `conf/train/matrix_18_sac_real_ab_p6_partial.yaml`
+
+## Phase 2 Structure Hardening Update (2026-03-05, appended)
+
+Applied decisions (A/B/C) for the next full Phase2 rerun:
+
+1. `done` - Matrix stage hard-disables pilot-result reuse.
+   - Change: matrix-stage task build no longer uses `MATRIX_TRIAL_REUSE` path.
+   - Effect: after pilot selects `selected_logit_scale`, matrix stage always executes all 18 variants explicitly.
+   - Rationale: avoid hidden coupling between pilot trial and matrix trial accounting.
+   - Implementation: `src/train_impl.py` (`run_matrix_18_sac`).
+
+2. `done` - Matrix stage uses a new seed disjoint from pilot seed set.
+   - Change: `matrix.reduction.final_seed` updated to `20260306`.
+   - Pilot seeds remain `[20260303, 20260304, 20260305]`.
+   - Rationale: remove overlap by construction and keep matrix-stage evaluation clean.
+   - Implementation: `conf/train/matrix_18_sac_real.yaml`.
+
+3. `done` - Pilot is treated strictly as logit-scale selector; matrix leaderboard no longer mixes pilot scores.
+   - Change:
+     - pilot results retained for `pilot_logit_summary` and `selected_logit_scale`;
+     - ranking/leaderboard/best-overall use matrix-stage results only.
+   - Effect:
+     - execution plan remains `9 (6+3) pilot` + `18 (6+6+6) matrix`;
+     - phase report now exposes matrix-only trial ranking plus total/pilot/matrix counts.
+   - Implementation: `src/train_impl.py` (`run_matrix_18_sac`).
+
+4. `done` - Phase3 baseline pool enforces temporal family coverage.
+   - Change: when selecting `top_architectures`, ensure each temporal family has at least one representative (if capacity allows), then fill remaining slots by rank.
+   - Current practical setup: `top_architectures=3` and temporal families `{TCN, Mamba, PatchTST}` -> at least one per family.
+   - Implementation:
+     - `src/train_impl.py` (`_select_baselines_with_temporal_family_coverage`)
+     - `src/train_impl.py` (`run_structural_auto_iteration`, `enforce_temporal_family_coverage`, default `true`).

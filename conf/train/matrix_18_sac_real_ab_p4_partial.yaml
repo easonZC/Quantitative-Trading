@@ -1,0 +1,18 @@
+includes:
+  - conf/train/matrix_18_sac_real.yaml
+
+runner: matrix_18_sac
+seed: 20260303
+
+rl:
+  total_timesteps: 1200
+
+matrix:
+  parallel_trials_pilot: 4
+  parallel_trials_matrix: 4
+  parallel_trials_full_grid: 4
+  parallel_trials_gpu_cap: 4
+
+run:
+  run_mode: REAL
+  output_dir: runs/matrix_ab

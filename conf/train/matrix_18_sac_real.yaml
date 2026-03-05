@@ -11,6 +11,9 @@ env:
   topk: 15
   skip_data_valid_mask: true
   simplex_mode: sparsemax
+  enable_disk_cache: true
+  disk_cache_dir: runs/cache/phase2_env_prepared
+  disk_cache_lock_timeout_sec: 240
 
 model:
   tcn:
@@ -49,6 +52,8 @@ rl:
   vec_env: dummy
   vec_env_start_method: null
   rich_info: false
+  train_emit_step_info: false
+  phase2_deploy_train_enabled: false
   random_reset_start: true
   min_episode_steps: 252
   sac_share_features_extractor: true
@@ -57,10 +62,10 @@ rl:
   learning_rate: 0.0003
   buffer_size: 8192
   learning_starts: 1024
-  batch_size: 64
+  batch_size: 16
   tau: 0.005
   gamma: 0.99
-  train_freq: 4
+  train_freq: 128
   gradient_steps: 1
   net_arch: [64, 64]
   sac_n_critics: 1
@@ -70,8 +75,12 @@ matrix:
   search_profile_objective: "maximize ranking throughput in Phase 2"
   search_profile_tradeoff: "smaller encoders + single critic can perturb marginal rank ordering; Phase 3/4 retrain independently"
   parallel_trials: auto
-  parallel_trials_candidates: [3, 6, 9]
+  parallel_trials_pilot: 6
+  parallel_trials_matrix: 6
+  parallel_trials_full_grid: 6
+  parallel_trials_candidates: [3, 4, 6, 9]
   parallel_trials_max: 9
+  parallel_trials_gpu_cap: 6
   parallel_trials_target_utilization: 0.75
   cv_folds_path: conf/exec/cv_folds.yaml
   seeds: [20260303, 20260304, 20260305]
@@ -81,7 +90,7 @@ matrix:
     enabled: true
     pilot_variant: TCN-None-EntmaxOnly
     pilot_cash_scale: 1.0
-    final_seed: 20260303
+    final_seed: 20260306
     final_cash_scale: 1.0
 
 run:

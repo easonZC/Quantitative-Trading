@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -49,8 +54,9 @@ class StockEnv(_EnvBase):
     """Core Scheme-A trading environment with EOD/INTRADAY execution modes."""
 
     metadata = {"render_modes": []}
+    _DISK_CACHE_SCHEMA_VERSION = 1
     _PREPARED_DATA_CACHE: dict[
-        tuple[str, int, str, str, str, str, str, str, str, int],
+        tuple[Any, ...],
         tuple[pd.DatetimeIndex, list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     ] = {}
 
@@ -78,7 +84,11 @@ class StockEnv(_EnvBase):
         min_trade_notional: float = 25.0,
         skip_data_valid_mask: bool = False,
         enable_data_cache: bool = True,
+        enable_disk_cache: bool = False,
+        disk_cache_dir: str | Path = "runs/cache/env_prepared",
+        disk_cache_lock_timeout_sec: float = 180.0,
         rich_info: bool = True,
+        emit_step_info: bool = True,
         random_reset_start: bool = False,
         min_episode_steps: int | None = None,
         episode_start_date: str | pd.Timestamp | None = None,
@@ -119,7 +129,15 @@ class StockEnv(_EnvBase):
         self.min_trade_notional = float(min_trade_notional)
         self.skip_data_valid_mask = bool(skip_data_valid_mask)
         self.enable_data_cache = bool(enable_data_cache)
+        self.enable_disk_cache = bool(enable_disk_cache)
+        self._disk_cache_dir = Path(disk_cache_dir)
+        self._disk_cache_lock_timeout_sec = float(disk_cache_lock_timeout_sec)
         self.rich_info = bool(rich_info)
+        self.emit_step_info = bool(emit_step_info)
+        self._rebalance_band_enabled = bool(
+            (self.band_weight > 0.0) or (self.band_notional > 0.0) or (self.min_trade_notional > 0.0),
+        )
+        self._enforce_min_trade_notional = bool(self.min_trade_notional > 0.0)
         self.random_reset_start = bool(random_reset_start)
         if min_episode_steps is None:
             self.min_episode_steps = None
@@ -131,10 +149,10 @@ class StockEnv(_EnvBase):
 
         prepared = self._prepare_data_cached()
         self._calendar, self._tickers = prepared[0], prepared[1]
-        self._feature_cube = np.asarray(prepared[2], dtype=np.float32)
-        self._macro = np.asarray(prepared[3], dtype=np.float32)
-        self._prices = np.asarray(prepared[4], dtype=np.float64)
-        self._tradeable = np.asarray(prepared[5], dtype=bool)
+        self._feature_cube = np.ascontiguousarray(np.asarray(prepared[2], dtype=np.float32))
+        self._macro = np.ascontiguousarray(np.asarray(prepared[3], dtype=np.float32))
+        self._prices = np.ascontiguousarray(np.asarray(prepared[4], dtype=np.float64))
+        self._tradeable = np.ascontiguousarray(np.asarray(prepared[5], dtype=bool))
 
         self._episode_start_index, self._episode_end_index = _resolve_episode_bounds(
             self._calendar,
@@ -145,8 +163,8 @@ class StockEnv(_EnvBase):
         self.num_assets = len(self._tickers)
         self.num_features = self._feature_cube.shape[-1]
         self.num_macro = self._macro.shape[-1]
-        self._tradeable_f32 = self._tradeable.astype(np.float32, copy=False)
-        self._macro_f32 = self._macro.astype(np.float32, copy=False)
+        self._tradeable_f32 = np.ascontiguousarray(self._tradeable, dtype=np.float32)
+        self._macro_f32 = np.ascontiguousarray(self._macro, dtype=np.float32)
         feature_cube_ntf = np.transpose(self._feature_cube, (1, 0, 2))
         if self.lookback > 1:
             lookback_pad = np.zeros(
@@ -210,6 +228,8 @@ class StockEnv(_EnvBase):
         self._w_prev[-1] = 1.0
         self._delta_exec = np.zeros(self.num_assets + 1, dtype=np.float32)
         self._last_nav = self.initial_cash
+        self._w_current_buf = np.empty(self.num_assets + 1, dtype=np.float64)
+        self._w_hard_buf = np.empty(self.num_assets + 1, dtype=np.float64)
         self._action_clip_buf = np.empty(self.num_assets + 1, dtype=np.float64)
         self._logits_buf = np.empty(self.num_assets + 1, dtype=np.float64)
         self._stock_soft_buf = np.empty(self.num_assets, dtype=np.float64)
@@ -237,6 +257,25 @@ class StockEnv(_EnvBase):
         self._sell_mask_buf = np.empty(self.num_assets, dtype=bool)
         self._buy_mask_buf = np.empty(self.num_assets, dtype=bool)
         self._fee_tmp_buf = np.empty(self.num_assets, dtype=np.float64)
+        self._w_hard_f32_buf = np.empty(self.num_assets + 1, dtype=np.float32)
+        self._w_target_f32_buf = np.empty(self.num_assets + 1, dtype=np.float32)
+
+        self._assert_array_layout("feature_cube", self._feature_cube, np.float32)
+        self._assert_array_layout("feature_cube_ntf_padded", self._feature_cube_ntf_padded, np.float32)
+        self._assert_array_layout("macro", self._macro, np.float32)
+        self._assert_array_layout("macro_f32", self._macro_f32, np.float32)
+        self._assert_array_layout("tradeable_f32", self._tradeable_f32, np.float32)
+        self._assert_array_layout("w_prev", self._w_prev, np.float32)
+        self._assert_array_layout("delta_exec", self._delta_exec, np.float32)
+
+    @staticmethod
+    def _assert_array_layout(name: str, array: np.ndarray, dtype: np.dtype[Any] | type[Any]) -> None:
+        expected = np.dtype(dtype)
+        if array.dtype != expected or not array.flags["C_CONTIGUOUS"]:
+            raise ValueError(
+                f"{name} must be {expected} and C-contiguous, got dtype={array.dtype}, "
+                f"c_contiguous={bool(array.flags['C_CONTIGUOUS'])}",
+            )
 
     @property
     def calendar(self) -> pd.DatetimeIndex:
@@ -272,10 +311,10 @@ class StockEnv(_EnvBase):
 
         self._t = start_index
         self._cash = self.initial_cash
-        self._shares = np.zeros(self.num_assets, dtype=np.float64)
-        self._w_prev = np.zeros(self.num_assets + 1, dtype=np.float32)
+        self._shares.fill(0.0)
+        self._w_prev.fill(0.0)
         self._w_prev[-1] = 1.0
-        self._delta_exec = np.zeros(self.num_assets + 1, dtype=np.float32)
+        self._delta_exec.fill(0.0)
         self._last_nav = self.initial_cash
 
         observation = self._build_observation(self._t)
@@ -306,15 +345,20 @@ class StockEnv(_EnvBase):
         mask_t = self._tradeable[self._t]
 
         nav_before_trade = self._calculate_nav(prices_t)
-        w_current = self._compute_portfolio_weights(prices_t, nav_before_trade)
+        w_current = self._compute_portfolio_weights(
+            prices_t,
+            nav_before_trade,
+            out=self._w_current_buf,
+        )
 
         w_target = self._action_to_target_weights(action=action, tradeable_mask=mask_t)
-        w_target = self._apply_rebalance_band(
-            w_target=w_target,
-            w_current=w_current,
-            tradeable_mask=mask_t,
-            nav=nav_before_trade,
-        )
+        if self._rebalance_band_enabled:
+            w_target = self._apply_rebalance_band(
+                w_target=w_target,
+                w_current=w_current,
+                tradeable_mask=mask_t,
+                nav=nav_before_trade,
+            )
 
         nav_after_trade, turnover_dollar, fees_dollar = self._rebalance_to_target(
             w_target=w_target,
@@ -325,11 +369,15 @@ class StockEnv(_EnvBase):
         nav_after_trade = max(nav_after_trade, 1e-12)
         reward = float(np.log(nav_after_trade / max(self._last_nav, 1e-12)))
 
-        w_hard = self._compute_portfolio_weights(prices_t, nav_after_trade).astype(np.float32, copy=False)
-        w_target_f32 = w_target.astype(np.float32, copy=False)
-        delta_exec = w_hard - w_target_f32
-        self._w_prev = w_hard
-        self._delta_exec = delta_exec
+        w_hard64 = self._compute_portfolio_weights(
+            prices_t,
+            nav_after_trade,
+            out=self._w_hard_buf,
+        )
+        np.copyto(self._w_hard_f32_buf, w_hard64, casting="unsafe")
+        np.copyto(self._w_target_f32_buf, w_target, casting="unsafe")
+        np.subtract(self._w_hard_f32_buf, self._w_target_f32_buf, out=self._delta_exec)
+        np.copyto(self._w_prev, self._w_hard_f32_buf)
         self._last_nav = nav_after_trade
 
         self._t += 1
@@ -337,25 +385,28 @@ class StockEnv(_EnvBase):
         truncated = False
         obs_index = min(self._t, self._episode_end_index)
 
-        info = {
-            "date": date_t,
-            "execution_mode": self.execution_mode,
-            "nav": float(nav_after_trade),
-            "nav_before_trade": float(nav_before_trade),
-            "turnover_dollar": float(turnover_dollar),
-            "turnover_ratio": float(turnover_dollar / max(nav_before_trade, 1e-12)),
-            "fees_dollar": float(fees_dollar),
-        }
-        if self.rich_info:
-            info.update(
-                {
-                    "w_target": w_target_f32,
-                    "w_hard": w_hard,
-                    "tradeable_mask": mask_t.astype(np.bool_, copy=False),
-                    "fill_prices": prices_t.astype(np.float32, copy=False),
-                    "shares": self._shares.astype(np.float32),
-                },
-            )
+        if self.emit_step_info:
+            info = {
+                "date": date_t,
+                "execution_mode": self.execution_mode,
+                "nav": float(nav_after_trade),
+                "nav_before_trade": float(nav_before_trade),
+                "turnover_dollar": float(turnover_dollar),
+                "turnover_ratio": float(turnover_dollar / max(nav_before_trade, 1e-12)),
+                "fees_dollar": float(fees_dollar),
+            }
+            if self.rich_info:
+                info.update(
+                    {
+                        "w_target": self._w_target_f32_buf.copy(),
+                        "w_hard": self._w_hard_f32_buf.copy(),
+                        "tradeable_mask": mask_t.astype(np.bool_, copy=False),
+                        "fill_prices": prices_t.astype(np.float32, copy=False),
+                        "shares": self._shares.astype(np.float32),
+                    },
+                )
+        else:
+            info = {}
 
         return self._build_observation(obs_index), reward, terminated, truncated, info
 
@@ -412,8 +463,11 @@ class StockEnv(_EnvBase):
 
         return calendar, tickers, feature_cube, macro_values, prices, tradeable
 
-    def _build_data_cache_key(self) -> tuple[str, int, str, str, str, str, str, str, str, int]:
+    def _build_data_cache_key(self) -> tuple[Any, ...]:
+        normalizer_window = int(getattr(self._normalizer, "window", self.lookback))
+        normalizer_min_periods = int(getattr(self._normalizer, "min_periods", self.lookback))
         return (
+            int(self._DISK_CACHE_SCHEMA_VERSION),
             self.execution_mode,
             int(self.lookback),
             str(self._ohlcv_dir.resolve()),
@@ -424,7 +478,143 @@ class StockEnv(_EnvBase):
             str(self._universe_path.resolve()),
             str(self._universe_col),
             int(self.skip_data_valid_mask),
+            str(type(self._normalizer).__name__),
+            normalizer_window,
+            normalizer_min_periods,
         )
+
+    def _build_disk_cache_hash(self, cache_key: tuple[Any, ...]) -> str:
+        payload = json.dumps(list(cache_key), ensure_ascii=True, separators=(",", ":"), default=str)
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+    def _resolve_disk_cache_entry_dir(self, cache_key: tuple[Any, ...]) -> Path:
+        digest = self._build_disk_cache_hash(cache_key)
+        return self._disk_cache_dir / digest
+
+    def _load_prepared_data_from_disk_cache(
+        self,
+        cache_key: tuple[Any, ...],
+    ) -> tuple[pd.DatetimeIndex, list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        entry_dir = self._resolve_disk_cache_entry_dir(cache_key)
+        manifest_path = entry_dir / "manifest.json"
+        feature_path = entry_dir / "feature_cube.npy"
+        macro_path = entry_dir / "macro.npy"
+        prices_path = entry_dir / "prices.npy"
+        tradeable_path = entry_dir / "tradeable.npy"
+        dates_path = entry_dir / "dates.npy"
+        tickers_path = entry_dir / "tickers.npy"
+        required_paths = (
+            manifest_path,
+            feature_path,
+            macro_path,
+            prices_path,
+            tradeable_path,
+            dates_path,
+            tickers_path,
+        )
+        if not all(path.exists() for path in required_paths):
+            return None
+
+        try:
+            with manifest_path.open("r", encoding="utf-8") as fp:
+                manifest = json.load(fp)
+            if int(manifest.get("schema_version", -1)) != int(self._DISK_CACHE_SCHEMA_VERSION):
+                return None
+
+            feature_cube = np.load(feature_path, mmap_mode="r", allow_pickle=False)
+            macro = np.load(macro_path, mmap_mode="r", allow_pickle=False)
+            prices = np.load(prices_path, mmap_mode="r", allow_pickle=False)
+            tradeable = np.load(tradeable_path, mmap_mode="r", allow_pickle=False)
+            dates_ns = np.load(dates_path, allow_pickle=False)
+            tickers_arr = np.load(tickers_path, allow_pickle=False)
+        except Exception:
+            return None
+
+        calendar = pd.DatetimeIndex(np.asarray(dates_ns, dtype=np.int64).astype("datetime64[ns]"), name="date")
+        tickers = [str(item) for item in np.asarray(tickers_arr, dtype=str).tolist()]
+        print(
+            "ENV_DISK_CACHE_HIT "
+            f"key={self._build_disk_cache_hash(cache_key)} "
+            f"path={entry_dir}",
+            flush=True,
+        )
+        return calendar, tickers, feature_cube, macro, prices, tradeable
+
+    def _write_prepared_data_to_disk_cache(
+        self,
+        cache_key: tuple[Any, ...],
+        prepared: tuple[pd.DatetimeIndex, list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> None:
+        calendar, tickers, feature_cube, macro, prices, tradeable = prepared
+        entry_dir = self._resolve_disk_cache_entry_dir(cache_key)
+        entry_dir.parent.mkdir(parents=True, exist_ok=True)
+        temp_dir = entry_dir.parent / (
+            f".{entry_dir.name}.tmp.{os.getpid()}.{int(time.time() * 1_000_000)}"
+        )
+        temp_dir.mkdir(parents=True, exist_ok=False)
+
+        try:
+            np.save(temp_dir / "feature_cube.npy", np.asarray(feature_cube, dtype=np.float32), allow_pickle=False)
+            np.save(temp_dir / "macro.npy", np.asarray(macro, dtype=np.float32), allow_pickle=False)
+            np.save(temp_dir / "prices.npy", np.asarray(prices, dtype=np.float64), allow_pickle=False)
+            np.save(temp_dir / "tradeable.npy", np.asarray(tradeable, dtype=bool), allow_pickle=False)
+            np.save(temp_dir / "dates.npy", np.asarray(calendar.asi8, dtype=np.int64), allow_pickle=False)
+            np.save(temp_dir / "tickers.npy", np.asarray(tickers, dtype=str), allow_pickle=False)
+            manifest = {
+                "schema_version": int(self._DISK_CACHE_SCHEMA_VERSION),
+                "cache_key_hash": self._build_disk_cache_hash(cache_key),
+                "created_at_utc": pd.Timestamp.utcnow().isoformat(),
+                "shapes": {
+                    "feature_cube": list(np.asarray(feature_cube).shape),
+                    "macro": list(np.asarray(macro).shape),
+                    "prices": list(np.asarray(prices).shape),
+                    "tradeable": list(np.asarray(tradeable).shape),
+                },
+            }
+            with (temp_dir / "manifest.json").open("w", encoding="utf-8") as fp:
+                json.dump(manifest, fp, ensure_ascii=True, indent=2)
+            try:
+                os.replace(temp_dir, entry_dir)
+            except OSError:
+                if entry_dir.exists():
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                else:
+                    raise
+            print(
+                "ENV_DISK_CACHE_WRITE "
+                f"key={self._build_disk_cache_hash(cache_key)} "
+                f"path={entry_dir}",
+                flush=True,
+            )
+        finally:
+            if temp_dir.exists():
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def _acquire_disk_cache_lock(self, lock_path: Path) -> int | None:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + max(1.0, self._disk_cache_lock_timeout_sec)
+        while True:
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode("utf-8"))
+                return fd
+            except FileExistsError:
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.2)
+
+    @staticmethod
+    def _release_disk_cache_lock(lock_path: Path, lock_fd: int | None) -> None:
+        if lock_fd is None:
+            return
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
 
     def _prepare_data_cached(
         self,
@@ -436,6 +626,28 @@ class StockEnv(_EnvBase):
         cached = self._PREPARED_DATA_CACHE.get(cache_key)
         if cached is not None:
             return cached
+
+        if self.enable_disk_cache:
+            disk_cached = self._load_prepared_data_from_disk_cache(cache_key)
+            if disk_cached is not None:
+                self._PREPARED_DATA_CACHE[cache_key] = disk_cached
+                return disk_cached
+
+            lock_path = self._resolve_disk_cache_entry_dir(cache_key).with_suffix(".lock")
+            lock_fd = self._acquire_disk_cache_lock(lock_path)
+            try:
+                disk_cached = self._load_prepared_data_from_disk_cache(cache_key)
+                if disk_cached is not None:
+                    prepared = disk_cached
+                else:
+                    prepared = self._prepare_data()
+                    if lock_fd is not None:
+                        self._write_prepared_data_to_disk_cache(cache_key, prepared)
+            finally:
+                self._release_disk_cache_lock(lock_path, lock_fd)
+
+            self._PREPARED_DATA_CACHE[cache_key] = prepared
+            return prepared
 
         prepared = self._prepare_data()
         self._PREPARED_DATA_CACHE[cache_key] = prepared
@@ -602,7 +814,7 @@ class StockEnv(_EnvBase):
         w_soft = _sparse_simplex(self._logits_buf, mode=self.simplex_mode)
         stock_soft = self._stock_soft_buf
         stock_soft[:] = w_soft[:-1]
-        stock_soft[~tradeable_mask] = 0.0
+        np.multiply(stock_soft, tradeable_mask, out=stock_soft)
 
         if self.topk is not None and self.topk < self.num_assets:
             valid_indices = np.flatnonzero(tradeable_mask)
@@ -663,7 +875,7 @@ class StockEnv(_EnvBase):
         np.logical_and(keep_current, tradeable_mask, out=keep_current)
 
         stock_target[keep_current] = stock_current[keep_current]
-        stock_target[~tradeable_mask] = 0.0
+        np.multiply(stock_target, tradeable_mask, out=stock_target)
 
         if self.min_weight > 0.0:
             stock_target[stock_target < self.min_weight] = 0.0
@@ -725,10 +937,11 @@ class StockEnv(_EnvBase):
         np.minimum(shares_to_sell, self._shares, out=shares_to_sell)
         sell_notional = self._sell_notional_buf
         np.multiply(shares_to_sell, safe_prices, out=sell_notional)
-        sell_mask = self._sell_mask_buf
-        np.greater_equal(sell_notional, self.min_trade_notional, out=sell_mask)
-        np.multiply(shares_to_sell, sell_mask, out=shares_to_sell)
-        np.multiply(sell_notional, sell_mask, out=sell_notional)
+        if self._enforce_min_trade_notional:
+            sell_mask = self._sell_mask_buf
+            np.greater_equal(sell_notional, self.min_trade_notional, out=sell_mask)
+            np.multiply(shares_to_sell, sell_mask, out=shares_to_sell)
+            np.multiply(sell_notional, sell_mask, out=sell_notional)
         sell_fees = self._sell_fees_buf
         self._estimate_trade_fee_vec(sell_notional, shares_to_sell, side="sell", out=sell_fees)
 
@@ -738,10 +951,11 @@ class StockEnv(_EnvBase):
         shares_to_buy = buy_shares
         buy_notional = self._buy_notional_buf
         np.multiply(shares_to_buy, safe_prices, out=buy_notional)
-        buy_mask = self._buy_mask_buf
-        np.greater_equal(buy_notional, self.min_trade_notional, out=buy_mask)
-        np.multiply(shares_to_buy, buy_mask, out=shares_to_buy)
-        np.multiply(buy_notional, buy_mask, out=buy_notional)
+        if self._enforce_min_trade_notional:
+            buy_mask = self._buy_mask_buf
+            np.greater_equal(buy_notional, self.min_trade_notional, out=buy_mask)
+            np.multiply(shares_to_buy, buy_mask, out=shares_to_buy)
+            np.multiply(buy_notional, buy_mask, out=buy_notional)
         buy_fees = self._buy_fees_buf
         self._estimate_trade_fee_vec(buy_notional, shares_to_buy, side="buy", out=buy_fees)
 
@@ -750,9 +964,11 @@ class StockEnv(_EnvBase):
             shares_to_buy *= float(self._cash / total_required)
 
         np.multiply(shares_to_buy, safe_prices, out=buy_notional)
-        np.greater_equal(buy_notional, self.min_trade_notional, out=buy_mask)
-        np.multiply(shares_to_buy, buy_mask, out=shares_to_buy)
-        np.multiply(buy_notional, buy_mask, out=buy_notional)
+        if self._enforce_min_trade_notional:
+            buy_mask = self._buy_mask_buf
+            np.greater_equal(buy_notional, self.min_trade_notional, out=buy_mask)
+            np.multiply(shares_to_buy, buy_mask, out=shares_to_buy)
+            np.multiply(buy_notional, buy_mask, out=buy_notional)
         self._estimate_trade_fee_vec(buy_notional, shares_to_buy, side="buy", out=buy_fees)
 
         total_cost = float(buy_notional.sum() + buy_fees.sum())
@@ -822,17 +1038,27 @@ class StockEnv(_EnvBase):
         stock_value = float(np.dot(self._shares, prices))
         return float(self._cash + stock_value)
 
-    def _compute_portfolio_weights(self, prices: np.ndarray, nav: float) -> np.ndarray:
-        out = np.zeros(self.num_assets + 1, dtype=np.float64)
+    def _compute_portfolio_weights(
+        self,
+        prices: np.ndarray,
+        nav: float,
+        *,
+        out: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if out is None:
+            weights = np.zeros(self.num_assets + 1, dtype=np.float64)
+        else:
+            weights = out
+            weights.fill(0.0)
         if nav <= 0.0:
-            out[-1] = 1.0
-            return out
+            weights[-1] = 1.0
+            return weights
 
         stock_values = np.clip(self._shares * prices, 0.0, None)
-        out[:-1] = stock_values / nav
-        out[-1] = max(0.0, self._cash / nav)
-        out /= max(out.sum(), 1e-12)
-        return out
+        weights[:-1] = stock_values / nav
+        weights[-1] = max(0.0, self._cash / nav)
+        weights /= max(weights.sum(), 1e-12)
+        return weights
 
 
 def _build_min_history_mask_from_valid_price_mask(

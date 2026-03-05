@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import torch as th
 from torch.nn import functional as F
@@ -21,7 +23,17 @@ def _forward_q_networks(
 class FeatureCachedSAC(SAC):
     """SAC variant that reuses critic features in shared-extractor mode."""
 
+    def learn(self, *args, **kwargs):  # type: ignore[override]
+        self._timing_train_sec = 0.0
+        self._timing_train_calls = 0
+        started_at = time.perf_counter()
+        result = super().learn(*args, **kwargs)
+        self._timing_learn_sec = float(time.perf_counter() - started_at)
+        self._timing_rollout_sec_est = float(max(0.0, self._timing_learn_sec - float(self._timing_train_sec)))
+        return result
+
     def train(self, gradient_steps: int, batch_size: int = 64) -> None:
+        train_started_at = time.perf_counter()
         self.policy.set_training_mode(True)
         optimizers = [self.actor.optimizer, self.critic.optimizer]
         if self.ent_coef_optimizer is not None:
@@ -116,3 +128,26 @@ class FeatureCachedSAC(SAC):
         self.logger.record("train/critic_loss", np.mean(critic_losses))
         if len(ent_coef_losses) > 0:
             self.logger.record("train/ent_coef_loss", np.mean(ent_coef_losses))
+        self._timing_train_sec = float(getattr(self, "_timing_train_sec", 0.0)) + float(
+            time.perf_counter() - train_started_at,
+        )
+        self._timing_train_calls = int(getattr(self, "_timing_train_calls", 0)) + 1
+        # Heartbeat for long matrix runs: proves learner is alive even when rollout
+        # progress callbacks are sparse due expensive update steps.
+        now = time.perf_counter()
+        hb_last = float(getattr(self, "_timing_hb_last_sec", 0.0))
+        if hb_last <= 0.0:
+            self._timing_hb_last_sec = now
+        elif (now - hb_last) >= 30.0:
+            train_calls = int(getattr(self, "_timing_train_calls", 0))
+            train_total = float(getattr(self, "_timing_train_sec", 0.0))
+            avg_ms = 1000.0 * (train_total / max(1, train_calls))
+            print(
+                "MATRIX_LEARN_HEARTBEAT "
+                f"num_timesteps={int(getattr(self, 'num_timesteps', 0))} "
+                f"train_calls={train_calls} "
+                f"train_sec_total={train_total:.2f} "
+                f"avg_train_call_ms={avg_ms:.2f}",
+                flush=True,
+            )
+            self._timing_hb_last_sec = now
