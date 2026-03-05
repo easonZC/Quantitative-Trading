@@ -269,9 +269,7 @@ Status legend:
        - `matrix.parallel_trials_full_grid: 6`
        - `matrix.parallel_trials_gpu_cap: 6`
    - Next measurement task (pending execution): run partial Fold-1 A/B (`parallel=4` vs `parallel=6`) before full rerun.
-   - Prepared A/B configs:
-     - `conf/train/matrix_18_sac_real_ab_p4_partial.yaml`
-     - `conf/train/matrix_18_sac_real_ab_p6_partial.yaml`
+   - Note: temporary A/B config files were cleaned from `conf/train/` to avoid stale-entry confusion.
 
 ## Phase 2 Structure Hardening Update (2026-03-05, appended)
 
@@ -304,3 +302,29 @@ Applied decisions (A/B/C) for the next full Phase2 rerun:
    - Implementation:
      - `src/train_impl.py` (`_select_baselines_with_temporal_family_coverage`)
      - `src/train_impl.py` (`run_structural_auto_iteration`, `enforce_temporal_family_coverage`, default `true`).
+
+## Phase3 Manual Exception Note (2026-03-05, appended)
+
+This section records a one-time manual promotion exception requested by operator judgment.
+Default policy is unchanged for future runs.
+
+- Exception purpose:
+  - reduce potential bias from Phase2 pilot logit-scale screening and keep cross-family representation for the next stage.
+
+- Manual Phase3 baseline set for this run only:
+  - `TCN-DeepSets-EntmaxHard`
+  - `Mamba-DeepSets-EntmaxHard`
+  - `PatchTST-Attn-EntmaxHard`
+
+- Where this manual selection is written (source of truth for current run):
+  - `conf/exec/baseline_report_phase3_active.json`
+  - field: `selected_models` (exactly the 3 baseline variants above).
+
+- Which config uses this baseline pool:
+  - `conf/train/structural_auto_iteration_real.yaml`
+  - key: `auto_iteration.baseline_report_path=conf/exec/baseline_report_phase3_active.json`
+
+- Reverting to normal/default selection for future cycles:
+  - edit `conf/train/structural_auto_iteration_real.yaml`
+  - set `auto_iteration.baseline_report_path=baseline_models/baseline_report.json`
+  - then selection returns to the standard rule (family coverage + rank).

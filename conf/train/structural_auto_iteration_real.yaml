@@ -8,7 +8,8 @@ runner: structural_auto_iteration
 seed: 20260303
 
 auto_iteration:
-  baseline_report_path: baseline_models/baseline_report.json
+  # Active manual baseline pool for current Phase3/4 cycle (2026-03-05 selection).
+  baseline_report_path: conf/exec/baseline_report_phase3_active.json
   rl_candidates_path: conf/exec/rl_candidates.yaml
   promotion_rules_path: conf/exec/promotion_rules.yaml
   cv_folds_path: conf/exec/cv_folds.yaml

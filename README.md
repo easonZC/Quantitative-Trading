@@ -83,38 +83,35 @@ pytest -q
 ## 6. 常用运行命令（按阶段）
 
 ```bash
-# 2.2 TCN + SAC sanity
-python -m src.train --config conf/train/tcn_sac_sanity.yaml --dry-run
-
-# 2.3 BC 预训练
-python -m src.train --config conf/train/tcn_bc_pretrain.yaml --dry-run
-
-# 2.4 18 组矩阵
-python -m src.train --config conf/train/matrix_18_sac.yaml --dry-run
+# Phase2: 18 组矩阵（REAL）
+python -m src.train --config conf/train/matrix_18_sac_real.yaml
 
 # 3.1 提取基座
 python -m src.train --config conf/train/extract_baseline_models.yaml
 
-# 3.2 自驱迭代
-python -m src.train --config conf/train/structural_auto_iteration.yaml --dry-run
+# 3.2 自驱迭代（REAL）
+python -m src.train --config conf/train/structural_auto_iteration_real.yaml
 
-# 3.3 最终调优
-python -m src.train --config conf/train/final_optuna_tuning.yaml --dry-run
+# 3.3 最终调优（REAL）
+python -m src.train --config conf/train/final_optuna_tuning_real.yaml
 
-# 4.1 LEAN 对账
-python -m src.train --config conf/train/local_lean_sanity.yaml --dry-run
+# 4.1 LEAN 对账（REAL）
+python -m src.train --config conf/train/phase4_lean_sanity_real.yaml
 
-# 4.2 摩擦标定
-python -m src.train --config conf/train/physical_friction_calibration.yaml --dry-run
+# 4.2 摩擦标定（REAL）
+python -m src.train --config conf/train/phase4_friction_calibration_real.yaml
 
-# 4.3 四轨终极回测
-python -m src.train --config conf/train/four_track_lean_final_backtest.yaml
+# 4.3 四轨终极回测（REAL）
+python -m src.train --config conf/train/phase4_four_track_lean_final_real.yaml
 
 # 4.4 Phase B 纸盘
 python -m src.train --config conf/train/phase_b_paper_trading.yaml --dry-run
 
-# 4.5 投产报告
-python -m src.train --config conf/train/production_report.yaml --dry-run
+# 4.5 投产报告（REAL）
+python -m src.train --config conf/train/phase4_production_report_real.yaml
+
+# 一键 REAL 主流程
+bash scripts/run_real_pipeline.sh
 ```
 
 ---

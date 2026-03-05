@@ -2,8 +2,7 @@
 
 ## 0. 目的与范围
 - Phase4 的核心目标：选择执行层参数，让执行更稳定、失败率更低、订单数更合理，并把参数锁定给 final backtest。
-- 当前已纳入校准的执行层参数：`k_live/topk`、`band_weight`、`band_notional`。
-- 未来可扩展参数：`min_weight`、`min_trade_notional`（目前未进 Phase4 grid）。
+- 当前已纳入校准的执行层参数：`k_live/topk`、`band_weight`、`band_notional`、`min_weight`、`min_trade_notional`。
 - Phase4 不训练 policy（无 `learn/backward`）。
 - Phase4 会大量执行 `env.step/backtest`，统计执行指标并选最优 candidate。
 
@@ -41,8 +40,8 @@
   - `src/train_impl.py::run_phase4_four_track_lean_final_real`
 
 ## 2. 当前实现的“已知事实”（必须先统一认知）
-- Phase4 当前 grid 只搜：`k_live`、`band_weight`、`band_notional`。
-- `min_weight` / `min_trade_notional` 目前来自 env 固定值，不是 grid 维度。
+- Phase4 当前 grid 搜索：`k_live`、`band_weight`、`band_notional`、`min_weight`、`min_trade_notional`。
+- `min_weight` / `min_trade_notional` 已作为 grid 维度纳入校准，不再是 env 固定值。
 - 当前 Phase4 校准结果是“全模型聚合后一套全局 best_candidate”（global best），不是每模型一套。
 
 ### 2.1 Phase2 / Phase3 默认执行参数（按当前 real 配置）
@@ -81,7 +80,7 @@ python src/train_impl.py --config conf/train/phase4_four_track_lean_final_real.y
 - Calibration 结果：`runs/friction_calibration/<run_id>/`。
 - Final backtest 结果：`runs/reports/<run_id>/`。
 - 快速定位某个 candidate：
-  - 在 `friction_per_trial.csv` 里按 `k_live, band_weight, band_notional` 过滤。
+  - 在 `friction_per_trial.csv` 里按 `k_live, band_weight, band_notional, min_weight, min_trade_notional` 过滤。
   - 同时看 `model_id, fold_id` 以定位具体模型/折叠表现。
 
 ### 3.3 如何快速缩小规模（小规模试跑）
@@ -92,29 +91,24 @@ python src/train_impl.py --config conf/train/phase4_four_track_lean_final_real.y
   - 设置 `friction_calibration_real.max_steps` 为较小值（例如 40/80）。
 - 仅想做机制冒烟时，可用旧 runner 做 proxy：
 ```bash
-python src/train_impl.py --config conf/train/physical_friction_calibration.yaml --dry-run
+python src/train_impl.py --config conf/train/phase4_friction_calibration_real.yaml
 ```
 
 ## 4. 计算量估算（必须量化）
 - 总 trial 数：
   - `trials = len(candidates) * n_folds * n_profiles`
 - 当前默认示例：
-  - `k_live(5) * band(3) = 15 candidates`
+  - `k_live(5) * band(3) * min_weight(3) * min_trade_notional(3) = 135 candidates`
   - `n_folds = 4`
   - `n_profiles = 4`
-  - 总 trial：`15 * 4 * 4 = 240`
-- 若未来加入：
-  - `min_weight: [0.0, 0.005, 0.01]`（3）
-  - `min_trade_notional: [0, 25, 50]`（3）
-  - candidates 乘以 `3*3=9`
-  - 总 trial：`240 -> 2160`
+  - 总 trial：`135 * 4 * 4 = 2160`
 
 ## 5. 关键风险与防踩坑清单（必须包含）
 
 ### 5.1 目标函数偏置（少交易=最优）
 - 风险说明：
   - 当前 score 只惩罚 `orders/day` 与 `failure_rate`。
-  - 一旦把 `min_trade_notional/min_weight` 加入搜索，容易出现“阈值越大 -> 交易越少 -> 分数更好”的病态最优。
+  - 由于 `min_trade_notional/min_weight` 已加入搜索，容易出现“阈值越大 -> 交易越少 -> 分数更好”的病态最优。
   - 可能得到“几乎不交易”的参数集。
 
 - TODO-5.1A（硬约束）
@@ -169,11 +163,11 @@ python src/train_impl.py --config conf/train/physical_friction_calibration.yaml 
   - 检查项：`best_model_path` 可读，policy 可加载。
 - Step B：Phase4 先做小规模 REAL（1 fold + mini grid + 小 max_steps）。
   - 目标：验证链路正确、报告字段齐全。
-- Step C：正式跑当前 grid（仅 `k_live/band_*`）。
+- Step C：正式跑当前 grid（`k_live/band_*/min_weight/min_trade_notional`）。
   - 目标：产出稳定的 global `best_candidate`。
-- Step D（可选增强）：先不改全量 grid，先做 `min_weight/min_trade_notional` 的 sensitivity sweep。
-  - 方法：固定当前 best 的 `k_live/band_*`，只扫 `3x3=9` 组，观察 `orders/failure/turnover/TE proxy/return/sharpe`。
-- Step E（可选增强）：若敏感，再把两维纳入正式 grid，并同步改 score 防偏置。
+- Step D（可选增强）：做 `min_weight/min_trade_notional` 的局部再细化 sweep（围绕当前 best）。
+  - 方法：固定当前 best 的 `k_live/band_*`，在更细粒度阈值上局部扫描，观察 `orders/failure/turnover/TE proxy/return/sharpe`。
+- Step E（可选增强）：若偏置明显，先改 score 再扩展更细网格。
 - Step F（可选增强）：切换为 per-model best（4 套参数进 final backtest）。
 
 ---

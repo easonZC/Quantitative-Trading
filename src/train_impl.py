@@ -261,6 +261,8 @@ class FrictionCandidate:
     k_live: int
     band_weight: float
     band_notional: float
+    min_weight: float
+    min_trade_notional: float
 
 
 @dataclass
@@ -271,6 +273,8 @@ class FrictionCalibrationResult:
     k_live: int
     band_weight: float
     band_notional: float
+    min_weight: float
+    min_trade_notional: float
     n_days: int
     avg_orders_per_day: float
     execution_failure_rate: float
@@ -296,6 +300,8 @@ class FinalBacktestTrackResult:
     k_live: int
     band_weight: float
     band_notional: float
+    min_weight: float
+    min_trade_notional: float
     n_days: int
     total_return: float
     cagr: float
@@ -1607,7 +1613,22 @@ def build_friction_candidates(
     *,
     k_live_values: list[int],
     rebalance_bands: list[dict[str, Any]],
+    min_weight_values: list[float] | None = None,
+    min_trade_notional_values: list[float] | None = None,
 ) -> list[FrictionCandidate]:
+    resolved_min_weight_values = (
+        [0.0, 0.005, 0.01] if min_weight_values is None else [float(v) for v in min_weight_values]
+    )
+    resolved_min_trade_notional_values = (
+        [0.0, 25.0, 50.0]
+        if min_trade_notional_values is None
+        else [float(v) for v in min_trade_notional_values]
+    )
+    if not resolved_min_weight_values:
+        raise ValueError("min_weight_values cannot be empty.")
+    if not resolved_min_trade_notional_values:
+        raise ValueError("min_trade_notional_values cannot be empty.")
+
     candidates: list[FrictionCandidate] = []
     for raw_k in k_live_values:
         k_live = int(raw_k)
@@ -1620,13 +1641,26 @@ def build_friction_candidates(
                 raise ValueError(f"band_weight must be >= 0, got {band_weight}")
             if band_notional < 0.0:
                 raise ValueError(f"band_notional must be >= 0, got {band_notional}")
-            candidates.append(
-                FrictionCandidate(
-                    k_live=k_live,
-                    band_weight=band_weight,
-                    band_notional=band_notional,
-                ),
-            )
+            for raw_min_weight in resolved_min_weight_values:
+                min_weight = float(raw_min_weight)
+                if min_weight < 0.0:
+                    raise ValueError(f"min_weight must be >= 0, got {min_weight}")
+                for raw_min_trade_notional in resolved_min_trade_notional_values:
+                    min_trade_notional = float(raw_min_trade_notional)
+                    if min_trade_notional < 0.0:
+                        raise ValueError(
+                            "min_trade_notional must be >= 0, "
+                            f"got {min_trade_notional}",
+                        )
+                    candidates.append(
+                        FrictionCandidate(
+                            k_live=k_live,
+                            band_weight=band_weight,
+                            band_notional=band_notional,
+                            min_weight=min_weight,
+                            min_trade_notional=min_trade_notional,
+                        ),
+                    )
     return candidates
 
 
@@ -1639,15 +1673,23 @@ def select_friction_best_candidate(
     if not results:
         raise ValueError("No friction calibration results to aggregate.")
 
-    grouped: dict[tuple[int, float, float], dict[str, float]] = {}
+    grouped: dict[tuple[int, float, float, float, float], dict[str, float]] = {}
     for item in results:
-        key = (int(item.k_live), float(item.band_weight), float(item.band_notional))
+        key = (
+            int(item.k_live),
+            float(item.band_weight),
+            float(item.band_notional),
+            float(item.min_weight),
+            float(item.min_trade_notional),
+        )
         bucket = grouped.setdefault(
             key,
             {
                 "k_live": float(item.k_live),
                 "band_weight": float(item.band_weight),
                 "band_notional": float(item.band_notional),
+                "min_weight": float(item.min_weight),
+                "min_trade_notional": float(item.min_trade_notional),
                 "n_models": 0.0,
                 "avg_orders_per_day": 0.0,
                 "execution_failure_rate": 0.0,
@@ -1684,6 +1726,8 @@ def select_friction_best_candidate(
                 "k_live": int(bucket["k_live"]),
                 "band_weight": float(bucket["band_weight"]),
                 "band_notional": float(bucket["band_notional"]),
+                "min_weight": float(bucket["min_weight"]),
+                "min_trade_notional": float(bucket["min_trade_notional"]),
                 "n_models": n_models,
                 "avg_orders_per_day": avg_orders_per_day,
                 "execution_failure_rate": execution_failure_rate,
@@ -1708,6 +1752,8 @@ def select_friction_best_candidate(
             float(item["execution_failure_rate"]),
             float(item["avg_orders_per_day"]),
             int(item["k_live"]),
+            float(item["min_weight"]),
+            float(item["min_trade_notional"]),
             -float(item["mean_val_sharpe"]),
         ),
     )
@@ -1732,10 +1778,17 @@ def extract_locked_friction_candidate(report_payload: dict[str, Any]) -> dict[st
             f"{', '.join(missing)}",
         )
 
+    min_weight_raw = candidate.get("min_weight")
+    min_trade_notional_raw = candidate.get("min_trade_notional")
+
     return {
         "k_live": int(candidate["k_live"]),
         "band_weight": float(candidate["band_weight"]),
         "band_notional": float(candidate["band_notional"]),
+        "min_weight": None if min_weight_raw is None else float(min_weight_raw),
+        "min_trade_notional": (
+            None if min_trade_notional_raw is None else float(min_trade_notional_raw)
+        ),
         "avg_orders_per_day": float(candidate.get("avg_orders_per_day", float("nan"))),
         "execution_failure_rate": float(candidate.get("execution_failure_rate", float("nan"))),
         "score": float(candidate.get("score", float("nan"))),
@@ -8898,6 +8951,7 @@ def _run_single_final_backtest_track(
             "k_live": int(env_kwargs.get("topk")) if env_kwargs.get("topk") is not None else None,
             "band_weight": float(env_kwargs.get("band_weight", 0.0)),
             "band_notional": float(env_kwargs.get("band_notional", 0.0)),
+            "min_weight": float(env_kwargs.get("min_weight", 0.0)),
             "min_trade_notional": float(env_kwargs.get("min_trade_notional", 0.0)),
             "execution_mode": str(env_kwargs.get("execution_mode", "EOD")),
             "lean_backend": "lean_launcher" if use_true_lean else "proxy_ledger_replay",
@@ -8943,6 +8997,8 @@ def _run_single_final_backtest_track(
         k_live=int(env_kwargs.get("topk")) if env_kwargs.get("topk") is not None else -1,
         band_weight=float(env_kwargs.get("band_weight", 0.0)),
         band_notional=float(env_kwargs.get("band_notional", 0.0)),
+        min_weight=float(env_kwargs.get("min_weight", 0.0)),
+        min_trade_notional=float(env_kwargs.get("min_trade_notional", 0.0)),
         n_days=n_days,
         total_return=total_return,
         cagr=cagr,
@@ -9044,6 +9100,8 @@ def _run_single_friction_trial(
         k_live=int(candidate.k_live),
         band_weight=float(candidate.band_weight),
         band_notional=float(candidate.band_notional),
+        min_weight=float(candidate.min_weight),
+        min_trade_notional=float(candidate.min_trade_notional),
         n_days=int(n_days),
         avg_orders_per_day=avg_orders_per_day,
         execution_failure_rate=execution_failure_rate,
@@ -9099,9 +9157,15 @@ def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) 
             ],
         ),
     )
+    min_weight_values = [float(v) for v in calib_cfg.get("min_weight_grid", [0.0, 0.005, 0.01])]
+    min_trade_notional_values = [
+        float(v) for v in calib_cfg.get("min_trade_notional_grid", [0.0, 25.0, 50.0])
+    ]
     candidates = build_friction_candidates(
         k_live_values=k_live_values,
         rebalance_bands=rebalance_bands,
+        min_weight_values=min_weight_values,
+        min_trade_notional_values=min_trade_notional_values,
     )
     if dry_run:
         max_candidates = max(1, int(calib_cfg.get("dry_run_max_candidates", 4)))
@@ -9163,6 +9227,8 @@ def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) 
                 )
                 env_kwargs["band_weight"] = float(candidate.band_weight)
                 env_kwargs["band_notional"] = float(candidate.band_notional)
+                env_kwargs["min_weight"] = float(candidate.min_weight)
+                env_kwargs["min_trade_notional"] = float(candidate.min_trade_notional)
 
                 trial = _run_single_friction_trial(
                     env_kwargs=env_kwargs,
@@ -9214,6 +9280,8 @@ def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) 
             "k_live": item.k_live,
             "band_weight": item.band_weight,
             "band_notional": item.band_notional,
+            "min_weight": item.min_weight,
+            "min_trade_notional": item.min_trade_notional,
             "n_days": item.n_days,
             "avg_orders_per_day": item.avg_orders_per_day,
             "execution_failure_rate": item.execution_failure_rate,
@@ -9270,6 +9338,8 @@ def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) 
         f"best_k_live={int(best_candidate['k_live'])} "
         f"best_band_weight={float(best_candidate['band_weight']):.6f} "
         f"best_band_notional={float(best_candidate['band_notional']):.2f} "
+        f"best_min_weight={float(best_candidate.get('min_weight', 0.0)):.6f} "
+        f"best_min_trade_notional={float(best_candidate.get('min_trade_notional', 0.0)):.2f} "
         f"avg_orders_per_day={float(best_candidate['avg_orders_per_day']):.4f} "
         f"execution_failure_rate={float(best_candidate['execution_failure_rate']):.6f} "
         f"score={float(best_candidate['score']):.6f} "
@@ -9323,7 +9393,7 @@ def _resolve_phase4_friction_real_folds(
 
 def _load_friction_grid_config(
     calibration_cfg: dict[str, Any],
-) -> tuple[str, list[int], list[dict[str, Any]]]:
+) -> tuple[str, list[int], list[dict[str, Any]], list[float], list[float]]:
     grid_path_raw = calibration_cfg.get("friction_grid_path", "conf/exec/friction_grid.yaml")
     grid_path = _resolve_project_path(Path(str(grid_path_raw)))
     if not grid_path.exists():
@@ -9334,13 +9404,17 @@ def _load_friction_grid_config(
     rebalance_bands_raw = payload.get("rebalance_band_grid")
     if not isinstance(rebalance_bands_raw, list) or not rebalance_bands_raw:
         raise ValueError(f"friction grid must define non-empty rebalance_band_grid in {grid_path}.")
+    min_weight_values = [float(v) for v in payload.get("min_weight_grid", [0.0, 0.005, 0.01])]
+    min_trade_notional_values = [
+        float(v) for v in payload.get("min_trade_notional_grid", [0.0, 25.0, 50.0])
+    ]
 
     rebalance_bands: list[dict[str, Any]] = []
     for idx, item in enumerate(rebalance_bands_raw, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"rebalance_band_grid entry #{idx} in {grid_path} must be a mapping/dict.")
         rebalance_bands.append(item)
-    return str(grid_path), k_live_values, rebalance_bands
+    return str(grid_path), k_live_values, rebalance_bands, min_weight_values, min_trade_notional_values
 
 
 def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: bool) -> None:
@@ -9363,10 +9437,18 @@ def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: boo
     run_cfg = dict(config.get("run", {}))
 
     folds_path, fold_windows_raw = _resolve_phase4_friction_real_folds(calibration_cfg)
-    friction_grid_path, k_live_values, rebalance_bands = _load_friction_grid_config(calibration_cfg)
+    (
+        friction_grid_path,
+        k_live_values,
+        rebalance_bands,
+        min_weight_values,
+        min_trade_notional_values,
+    ) = _load_friction_grid_config(calibration_cfg)
     candidates = build_friction_candidates(
         k_live_values=k_live_values,
         rebalance_bands=rebalance_bands,
+        min_weight_values=min_weight_values,
+        min_trade_notional_values=min_trade_notional_values,
     )
     if not candidates:
         raise ValueError("No friction candidates were generated from conf/exec/friction_grid.yaml.")
@@ -9473,6 +9555,8 @@ def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: boo
                     )
                     env_kwargs["band_weight"] = float(candidate.band_weight)
                     env_kwargs["band_notional"] = float(candidate.band_notional)
+                    env_kwargs["min_weight"] = float(candidate.min_weight)
+                    env_kwargs["min_trade_notional"] = float(candidate.min_trade_notional)
 
                     trial = _run_single_friction_trial(
                         env_kwargs=env_kwargs,
@@ -9529,6 +9613,8 @@ def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: boo
             "k_live": item.k_live,
             "band_weight": item.band_weight,
             "band_notional": item.band_notional,
+            "min_weight": item.min_weight,
+            "min_trade_notional": item.min_trade_notional,
             "n_days": item.n_days,
             "return": item.total_return,
             "sharpe": item.val_sharpe,
@@ -9571,6 +9657,10 @@ def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: boo
                 "band_weight": float(best_candidate["band_weight"]),
                 "band_notional": float(best_candidate["band_notional"]),
             },
+            "execution_thresholds": {
+                "min_weight": float(best_candidate.get("min_weight", 0.0)),
+                "min_trade_notional": float(best_candidate.get("min_trade_notional", 0.0)),
+            },
         },
         "aggregate_results": aggregate_results,
         "per_trial_results": per_trial_payload,
@@ -9599,6 +9689,8 @@ def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: boo
         f"best_k_live={int(best_candidate['k_live'])} "
         f"best_band_weight={float(best_candidate['band_weight']):.6f} "
         f"best_band_notional={float(best_candidate['band_notional']):.2f} "
+        f"best_min_weight={float(best_candidate.get('min_weight', 0.0)):.6f} "
+        f"best_min_trade_notional={float(best_candidate.get('min_trade_notional', 0.0)):.2f} "
         f"score={float(best_candidate['score']):.6f} "
         f"report={report_file}",
     )
@@ -10458,6 +10550,18 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
     k_live = int(locked_candidate["k_live"])
     band_weight = float(locked_candidate["band_weight"])
     band_notional = float(locked_candidate["band_notional"])
+    min_weight_locked = locked_candidate.get("min_weight")
+    min_trade_notional_locked = locked_candidate.get("min_trade_notional")
+    min_weight = (
+        float(env_cfg.get("min_weight", 0.0))
+        if min_weight_locked is None
+        else float(min_weight_locked)
+    )
+    min_trade_notional = (
+        float(env_cfg.get("min_trade_notional", 0.0))
+        if min_trade_notional_locked is None
+        else float(min_trade_notional_locked)
+    )
 
     tiny_paths, dataset_holder = _resolve_dataset_paths(
         env_cfg,
@@ -10475,6 +10579,8 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
     )
     probe_env_kwargs["band_weight"] = band_weight
     probe_env_kwargs["band_notional"] = band_notional
+    probe_env_kwargs["min_weight"] = min_weight
+    probe_env_kwargs["min_trade_notional"] = min_trade_notional
 
     probe_env = StockEnv(**probe_env_kwargs)
     try:
@@ -10546,6 +10652,8 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
             )
             env_kwargs["band_weight"] = band_weight
             env_kwargs["band_notional"] = band_notional
+            env_kwargs["min_weight"] = min_weight
+            env_kwargs["min_trade_notional"] = min_trade_notional
 
             track_id = f"track_{idx:02d}"
             track_slug = _sanitize_track_token(profile["model_id"])
@@ -10611,6 +10719,8 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
                 "k_live": item.k_live,
                 "band_weight": item.band_weight,
                 "band_notional": item.band_notional,
+                "min_weight": item.min_weight,
+                "min_trade_notional": item.min_trade_notional,
                 "n_days": item.n_days,
                 "total_return": item.total_return,
                 "cagr": item.cagr,
@@ -10669,6 +10779,8 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
             "k_live": int(k_live),
             "band_weight": float(band_weight),
             "band_notional": float(band_notional),
+            "min_weight": float(min_weight),
+            "min_trade_notional": float(min_trade_notional),
         },
         "locked_execution_params": locked_candidate,
         "lean_runtime": runtime_state,
@@ -10728,6 +10840,8 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
             "k_live": int(k_live),
             "band_weight": float(band_weight),
             "band_notional": float(band_notional),
+            "min_weight": float(min_weight),
+            "min_trade_notional": float(min_trade_notional),
         },
         "rerun_reason": str(phase_cfg.get("rerun_reason", "")).strip(),
     }
@@ -10789,6 +10903,18 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
     k_live = int(locked_candidate["k_live"])
     band_weight = float(locked_candidate["band_weight"])
     band_notional = float(locked_candidate["band_notional"])
+    min_weight_locked = locked_candidate.get("min_weight")
+    min_trade_notional_locked = locked_candidate.get("min_trade_notional")
+    min_weight = (
+        float(env_cfg.get("min_weight", 0.0))
+        if min_weight_locked is None
+        else float(min_weight_locked)
+    )
+    min_trade_notional = (
+        float(env_cfg.get("min_trade_notional", 0.0))
+        if min_trade_notional_locked is None
+        else float(min_trade_notional_locked)
+    )
 
     threshold_raw = float(backtest_cfg.get("max_tracking_error_pct", 10.0))
     tracking_threshold_pct = threshold_raw * 100.0 if threshold_raw <= 1.0 else threshold_raw
@@ -10815,6 +10941,8 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
     )
     probe_env_kwargs["band_weight"] = band_weight
     probe_env_kwargs["band_notional"] = band_notional
+    probe_env_kwargs["min_weight"] = min_weight
+    probe_env_kwargs["min_trade_notional"] = min_trade_notional
 
     probe_env = StockEnv(**probe_env_kwargs)
     try:
@@ -10863,6 +10991,8 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
             )
             env_kwargs["band_weight"] = band_weight
             env_kwargs["band_notional"] = band_notional
+            env_kwargs["min_weight"] = min_weight
+            env_kwargs["min_trade_notional"] = min_trade_notional
 
             track_id = f"track_{idx:02d}"
             track_slug = _sanitize_track_token(profile["model_id"])
@@ -10933,6 +11063,8 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
                 "k_live": item.k_live,
                 "band_weight": item.band_weight,
                 "band_notional": item.band_notional,
+                "min_weight": item.min_weight,
+                "min_trade_notional": item.min_trade_notional,
                 "n_days": item.n_days,
                 "total_return": item.total_return,
                 "cagr": item.cagr,
@@ -11074,6 +11206,18 @@ def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
     k_live = int(locked_candidate["k_live"])
     band_weight = float(locked_candidate["band_weight"])
     band_notional = float(locked_candidate["band_notional"])
+    min_weight_locked = locked_candidate.get("min_weight")
+    min_trade_notional_locked = locked_candidate.get("min_trade_notional")
+    min_weight = (
+        float(env_cfg.get("min_weight", 0.0))
+        if min_weight_locked is None
+        else float(min_weight_locked)
+    )
+    min_trade_notional = (
+        float(env_cfg.get("min_trade_notional", 0.0))
+        if min_trade_notional_locked is None
+        else float(min_trade_notional_locked)
+    )
 
     tiny_paths, dataset_holder = _resolve_dataset_paths(
         env_cfg,
@@ -11091,6 +11235,8 @@ def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
     )
     env_kwargs["band_weight"] = band_weight
     env_kwargs["band_notional"] = band_notional
+    env_kwargs["min_weight"] = min_weight
+    env_kwargs["min_trade_notional"] = min_trade_notional
 
     probe_env = StockEnv(**env_kwargs)
     try:
@@ -11177,6 +11323,8 @@ def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
             "k_live": k_live,
             "band_weight": band_weight,
             "band_notional": band_notional,
+            "min_weight": min_weight,
+            "min_trade_notional": min_trade_notional,
         },
         "paper_window": {
             "requested_start_date": str(start_date.date()),
@@ -11900,7 +12048,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         required=True,
-        help="Path to YAML config (example: conf/train/tcn_sac_sanity.yaml).",
+        help="Path to YAML config (example: conf/train/matrix_18_sac_real.yaml).",
     )
     parser.add_argument(
         "--dry-run",
