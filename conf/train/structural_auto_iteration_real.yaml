@@ -16,6 +16,12 @@ auto_iteration:
   top_architectures: 3
   top_k_diffusion: 2
   top_k_non_diffusion: 2
+  scale_probe:
+    enabled: true
+    logit_scales: [0.5, 1.0, 2.0]
+    cash_scales: [0.5, 1.0, 2.0]
+    winner_method: median
+    std_penalty: 0.25
 
 env:
   topk: 15
@@ -133,7 +139,7 @@ rl:
     trust_region_weight: 0.5
     trust_noise_std: 0.05
 
-  diffusion_bc_proxy:
+  idql:
     dry_run_epochs: 8
     epochs: 128
     batch_size: 16
@@ -142,6 +148,10 @@ rl:
     hidden_dim: 128
     diffusion_steps: 6
     reward_weight: 1.0
+    gamma: 0.99
+    expectile: 0.7
+    awr_temperature: 3.0
+    max_adv_weight: 100.0
 
 run:
   run_mode: REAL

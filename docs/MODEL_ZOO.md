@@ -41,6 +41,7 @@ registry_ids:
     - ppo
     - diffusion_ql
     - dtql
+    - idql
     - diffusion_bc_proxy
 ```
 
@@ -57,7 +58,7 @@ registry_ids:
 | Diffusion RL | `diffusion_ql` | ✅ | `src/rl_agents/diffusion_ql.py` | Repo: `Zhendong-Wang/Diffusion-Policies-for-Offline-RL`; Paper: `arXiv:2208.06193` |
 | Diffusion RL | `dtql` | ✅ | `src/rl_agents/dtql.py` | Repo: `TianyuCodings/Diffusion_Trusted_Q_Learning`; Paper: `arXiv:2405.19690` |
 | Diffusion RL | `diffusion_bc_proxy` | ✅ (SMOKE_ONLY) | `src/rl_agents/diffusion_bc_proxy.py` | Internal smoke proxy; REAL promotion forbidden |
-| Diffusion RL | `idql` | ⏳ | `src/rl_agents/idql.py` | Repo: `philippe-eecs/IDQL` (planned) |
+| Diffusion RL | `idql` | ✅ | `src/rl_agents/idql.py` | Repo: `philippe-eecs/IDQL`; Paper: `arXiv:2304.10573` |
 | Diffusion RL | `edp` | ⏳ | `src/rl_agents/edp.py` | (planned; add repo+paper when ready) |
 | Online RL | `sac` | ✅ | `src/policies/sb3_sac.py` | Stable-Baselines3 |
 | Online RL | `ppo` | ✅ | `src/policies/sb3_ppo.py` | Stable-Baselines3 |
@@ -74,21 +75,18 @@ registry_ids:
 
 | Group | Key | Status in roster | Official meaning |
 |---|---|---|---|
-| diffusion_candidates | `diffusion_ql` | `implemented` | ✅ Official diffusion candidate |
+| diffusion_candidates | `diffusion_q1` | `implemented` | ✅ Alias to `diffusion_ql` (runtime canonical key) |
 | diffusion_candidates | `dtql` | `implemented` | ✅ Official diffusion candidate |
-| diffusion_candidates | `idql` | `planned` | ⏳ Official but not yet enabled by default |
-| diffusion_candidates | `edp` | `planned` | ⏳ Official but not yet enabled by default |
+| diffusion_candidates | `idql` | `planned` | ⏳ Implemented in code, kept planned in roster by default |
 | non_diffusion_candidates | `sac` | `implemented` | ✅ Official non-diffusion candidate |
 | non_diffusion_candidates | `ppo` | `implemented` | ✅ Official non-diffusion candidate |
-| non_diffusion_candidates | `td3_bc` | `planned` | ⏳ Official but not yet enabled by default |
-| non_diffusion_candidates | `iql` | `planned` | ⏳ Official but not yet enabled by default |
 
 ### Activation rule (for real trial loops)
 
 - Runtime must load candidates only from `conf/exec/rl_candidates.yaml`.
 - Only keys whose `status` is included in `enabled_statuses` are activated for Phase 3 loops.
 - With current default `enabled_statuses: [implemented]`, active keys are:
-  - `diffusion_ql`, `dtql`, `sac`, `ppo`
+  - `diffusion_q1` (alias to `diffusion_ql`), `dtql`, `sac`, `ppo`
 
 **Hard rule:** Phase 3 “Plug-and-play RL” may only use keys in this official roster. Do not improvise algorithm names in code/config/report.
 

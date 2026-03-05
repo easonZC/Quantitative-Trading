@@ -1,11 +1,9 @@
 diffusion_candidates:
-  - key: diffusion_ql
+  - key: diffusion_q1
     status: implemented
   - key: dtql
     status: implemented
   - key: idql
-    status: planned
-  - key: edp
     status: planned
 
 non_diffusion_candidates:
@@ -13,10 +11,6 @@ non_diffusion_candidates:
     status: implemented
   - key: ppo
     status: implemented
-  - key: td3_bc
-    status: planned
-  - key: iql
-    status: planned
 
 enabled_statuses:
   - implemented

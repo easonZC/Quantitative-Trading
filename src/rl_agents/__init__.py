@@ -9,14 +9,15 @@ from .idql import IDQLAgent
 IMPLEMENTED_RL_AGENT_KEYS: tuple[str, ...] = (
     "diffusion_ql",
     "dtql",
+    "idql",
     "diffusion_bc_proxy",
 )
 PLANNED_RL_AGENT_KEYS: tuple[str, ...] = (
-    "idql",
     "edp",
 )
 
 RL_AGENT_ALIASES: dict[str, str] = {
+    "diffusion_q1": "diffusion_ql",
     "diffusion_ql_proxy": "diffusion_bc_proxy",
 }
 

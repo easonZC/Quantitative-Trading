@@ -31,9 +31,18 @@ search:
   max_trials_per_model: 4
   dry_run_max_trials_per_model: 1
 
-  logit_scales: [1.0, 5.0, 10.0, 15.0, 20.0]
+  logit_scales: [0.5, 1.0, 2.0]
   cash_scales: [0.5, 1.0, 2.0]
   topk: [15]
+  optuna:
+    enabled: true
+    sampler_seed: 20260303
+    pruner: hyperband
+    enqueue_base_trial: true
+    seed_aggregation:
+      n_seeds: 1
+      method: median
+      std_penalty: 0.25
 
   tcn:
     kernel_size: [2, 3, 5]
@@ -110,6 +119,17 @@ search:
       bc_weight: [0.5, 1.0, 1.5]
       trust_region_weight: [0.25, 0.5, 0.75]
       trust_noise_std: [0.01, 0.05]
+    idql:
+      learning_rate: [0.0005, 0.001]
+      batch_size: [8, 16]
+      hidden_dim: [64, 128, 256]
+      diffusion_steps: [4, 6, 8]
+      reward_weight: [0.5, 1.0, 1.5]
+      weight_decay: [0.0, 0.0001]
+      gamma: [0.97, 0.99]
+      expectile: [0.6, 0.7, 0.8]
+      awr_temperature: [1.0, 3.0, 5.0]
+      max_adv_weight: [20.0, 50.0, 100.0]
 
 rl:
   n_envs: 16
@@ -174,7 +194,7 @@ rl:
     trust_region_weight: 0.5
     trust_noise_std: 0.05
 
-  diffusion_bc_proxy:
+  idql:
     dry_run_epochs: 8
     epochs: 160
     batch_size: 16
@@ -183,6 +203,10 @@ rl:
     hidden_dim: 128
     diffusion_steps: 6
     reward_weight: 1.0
+    gamma: 0.99
+    expectile: 0.7
+    awr_temperature: 3.0
+    max_adv_weight: 100.0
 
 run:
   run_mode: REAL
