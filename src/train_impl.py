@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -25,7 +25,12 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from src.metrics.scoring import DEFAULT_SCORE_WEIGHTS, SCORING_FORMULA, compute_rank_val_scores
+from src.metrics.scoring import (
+    DEFAULT_SCORE_WEIGHTS,
+    RANKING_DIRECTION,
+    SCORING_FORMULA,
+    compute_rank_val_scores,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -409,6 +414,8 @@ def _enforce_phase3_alignment_gate(
     algorithm: str,
     stage_name: str,
     alignment_registry: dict[str, Any] | None = None,
+    allow_smoke_tier: bool = False,
+    allow_banned_tier: bool = False,
 ) -> dict[str, Any]:
     entry = _get_alignment_entry(
         section="rl_agents",
@@ -417,12 +424,12 @@ def _enforce_phase3_alignment_gate(
     )
     tier = str(entry.get("alignment_tier", "low")).strip().lower()
     resolved = str(entry.get("resolved_key", _normalize_algorithm_name(algorithm)))
-    if tier == "banned":
+    if tier == "banned" and not allow_banned_tier:
         raise RuntimeError(
             f"{stage_name} forbids banned algorithm: {resolved}. "
             "Check conf/model_alignment.yaml alignment_tier.",
         )
-    if tier == "smoke":
+    if tier == "smoke" and not allow_smoke_tier:
         raise RuntimeError(
             f"{stage_name} forbids smoke-tier algorithm: {resolved}. "
             "Smoke-tier algorithms are only allowed in validate/dry-run scripts.",
@@ -1089,6 +1096,35 @@ def _load_promotion_hard_filters(stage_cfg: dict[str, Any]) -> PromotionHardFilt
     )
 
 
+def _resolve_phase3_stage1_hard_filters(
+    *,
+    auto_cfg: dict[str, Any],
+    base_hard_filters: PromotionHardFilters,
+) -> PromotionHardFilters:
+    raw_cfg = auto_cfg.get("phase3_stage1_filters", {})
+    cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    min_total_return = _resolve_first_numeric(
+        cfg.get("min_total_return"),
+        base_hard_filters.min_total_return,
+    )
+    max_drawdown = _resolve_first_numeric(
+        cfg.get("max_drawdown"),
+        cfg.get("max_drawdown_limit"),
+        base_hard_filters.max_drawdown_limit,
+    )
+    max_turnover = _resolve_first_numeric(
+        cfg.get("max_turnover"),
+        cfg.get("max_turnover_limit"),
+        base_hard_filters.max_turnover_limit,
+    )
+    return replace(
+        base_hard_filters,
+        min_total_return=float(min_total_return if min_total_return is not None else base_hard_filters.min_total_return),
+        max_drawdown_limit=float(max_drawdown if max_drawdown is not None else base_hard_filters.max_drawdown_limit),
+        max_turnover_limit=float(max_turnover if max_turnover is not None else base_hard_filters.max_turnover_limit),
+    )
+
+
 def _collect_execution_constraint_violations(
     *,
     min_trade_notional: Any,
@@ -1253,6 +1289,7 @@ def _phase3_soft_score_payload(
 ) -> dict[str, Any]:
     return {
         "formula": SCORING_FORMULA,
+        "ranking_direction": RANKING_DIRECTION,
         "weights": dict(weights),
         "promotion_rules_path": promotion_rules_path,
     }
@@ -2804,6 +2841,12 @@ def _resolve_run_mode(config: dict[str, Any], *, dry_run: bool) -> str:
         return mode
 
     return "SMOKE" if dry_run or use_tiny_data else "REAL"
+
+
+def _resolve_phase3_mode_flags(config: dict[str, Any], *, dry_run: bool) -> tuple[str, bool]:
+    run_mode = _resolve_run_mode(config, dry_run=False)
+    real_mode_enabled = bool(run_mode == "REAL" and not dry_run)
+    return run_mode, real_mode_enabled
 
 
 def _hydrate_manifest(
@@ -5948,9 +5991,10 @@ def select_structural_champions(
     top_k_diffusion: int,
     top_k_non_diffusion: int,
     hard_filters: PromotionHardFilters | None = None,
+    diffusion_real_filters: PromotionHardFilters | None = None,
     runtime_mode: str = "SMOKE",
     score_weights: dict[str, float] | None = None,
-) -> dict[str, list[AutoIterationTrialResult]]:
+) -> dict[str, Any]:
     if (
         int(top_k_diffusion) != PHASE3_TOP_K_DIFFUSION
         or int(top_k_non_diffusion) != PHASE3_TOP_K_NON_DIFFUSION
@@ -6028,20 +6072,121 @@ def select_structural_champions(
         ),
     )
 
+    if not diffusion and not non_diffusion:
+        raise RuntimeError("No candidates remain after filtering; cannot select champions.")
     if top_k_diffusion > 0 and not diffusion:
         rejected_msg = ""
         if diffusion_rejections:
             rejected_msg = f" hard_filter_rejections={diffusion_rejections[:3]}"
-        raise RuntimeError(f"No diffusion-class trials were produced.{rejected_msg}")
+        print(
+            "AUTO_PROMOTION_DIFFUSION_GATE "
+            f"diffusion_candidates=0 diffusion_pass_hard_filter=0 diffusion_promoted=0 "
+            f"fallback_to_non_diffusion_slots={top_k_diffusion}",
+            flush=True,
+        )
+        total_slots = max(0, int(top_k_diffusion)) + max(0, int(top_k_non_diffusion))
+        if top_k_non_diffusion > 0 and not non_diffusion:
+            raise RuntimeError(f"No non-diffusion trials were produced.{rejected_msg}")
+        if len(non_diffusion) < total_slots:
+            raise RuntimeError(
+                "Insufficient non-diffusion trials for fallback promotion: "
+                f"required={total_slots}, got={len(non_diffusion)}.",
+            )
+        return {
+            "diffusion": [],
+            "non_diffusion": non_diffusion[:total_slots],
+            "meta": {
+                "diffusion_candidates": 0,
+                "diffusion_pass_hard_filter": 0,
+                "diffusion_promoted": 0,
+                "fallback_to_non_diffusion_slots": int(top_k_diffusion),
+                "forced_keep_best_diffusion": False,
+            },
+        }
     if top_k_non_diffusion > 0 and not non_diffusion:
         rejected_msg = ""
         if non_diffusion_rejections:
             rejected_msg = f" hard_filter_rejections={non_diffusion_rejections[:3]}"
         raise RuntimeError(f"No non-diffusion trials were produced.{rejected_msg}")
 
+    diffusion_real_pass: list[AutoIterationTrialResult] = []
+    diffusion_real_rejections: list[str] = []
+    active_real_filters = diffusion_real_filters
+    if active_real_filters is None:
+        active_real_filters = hard_filters
+    if active_real_filters is not None and active_real_filters.applies_to("REAL"):
+        for item in diffusion:
+            passed, reason = _passes_promotion_hard_filters(
+                identifier=(
+                    f"{item.variant.signature}/{item.algorithm}/seed{item.seed}/sid{item.structural_id}"
+                ),
+                runtime_mode="REAL",
+                hard_filters=active_real_filters,
+                total_return=item.total_return,
+                metrics_agg=item.metrics_agg,
+            )
+            if passed:
+                diffusion_real_pass.append(item)
+            elif reason is not None:
+                diffusion_real_rejections.append(reason)
+    else:
+        diffusion_real_pass = list(diffusion)
+
+    forced_keep_best_diffusion = False
+    if diffusion_real_pass:
+        promoted_diffusion = diffusion_real_pass[: max(0, int(top_k_diffusion))]
+    else:
+        promoted_diffusion = []
+        if diffusion:
+            promoted_diffusion = [diffusion[0]]
+            forced_keep_best_diffusion = True
+
+    total_slots = max(0, int(top_k_diffusion)) + max(0, int(top_k_non_diffusion))
+    fallback_to_non_diffusion_slots = max(0, total_slots - len(promoted_diffusion) - max(0, int(top_k_non_diffusion)))
+    promoted_non_diffusion = non_diffusion[: max(0, int(top_k_non_diffusion + fallback_to_non_diffusion_slots))]
+
+    used_ids = {id(item) for item in promoted_diffusion}
+    used_ids.update(id(item) for item in promoted_non_diffusion)
+    if len(promoted_diffusion) + len(promoted_non_diffusion) < total_slots:
+        overflow = [item for item in non_diffusion if id(item) not in used_ids]
+        overflow.extend(item for item in diffusion_real_pass if id(item) not in used_ids)
+        for item in overflow:
+            if len(promoted_diffusion) + len(promoted_non_diffusion) >= total_slots:
+                break
+            promoted_non_diffusion.append(item)
+            used_ids.add(id(item))
+
+    if len(promoted_diffusion) + len(promoted_non_diffusion) < total_slots:
+        missing = total_slots - (len(promoted_diffusion) + len(promoted_non_diffusion))
+        raise RuntimeError(f"Insufficient candidates after fallback filling: missing={missing}")
+
+    print(
+        "AUTO_PROMOTION_DIFFUSION_GATE "
+        f"diffusion_candidates={len(diffusion)} "
+        f"diffusion_pass_hard_filter={len(diffusion_real_pass)} "
+        f"diffusion_promoted={len(promoted_diffusion)} "
+        f"fallback_to_non_diffusion_slots={fallback_to_non_diffusion_slots} "
+        f"forced_keep_best_diffusion={int(forced_keep_best_diffusion)}",
+        flush=True,
+    )
+    if diffusion_real_rejections:
+        print(
+            "AUTO_PROMOTION_DIFFUSION_REJECTED "
+            f"examples={diffusion_real_rejections[:3]}",
+            flush=True,
+        )
+
     return {
-        "diffusion": diffusion[: max(0, int(top_k_diffusion))],
-        "non_diffusion": non_diffusion[: max(0, int(top_k_non_diffusion))],
+        "diffusion": promoted_diffusion,
+        "non_diffusion": promoted_non_diffusion[: max(0, total_slots - len(promoted_diffusion))],
+        "meta": {
+            "diffusion_candidates": len(diffusion),
+            "diffusion_pass_hard_filter": len(diffusion_real_pass),
+            "diffusion_promoted": len(promoted_diffusion),
+            "fallback_to_non_diffusion_slots": int(fallback_to_non_diffusion_slots),
+            "forced_keep_best_diffusion": bool(forced_keep_best_diffusion),
+            "diffusion_hard_filter_rejections": diffusion_real_rejections[:10],
+        },
     }
 
 
@@ -6078,6 +6223,15 @@ def _run_single_structural_sb3_trial(
     _set_seed(seed)
     torch.manual_seed(seed)
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    sb3_device = _resolve_torch_device(
+        runtime_mode=runtime_mode,
+        rl_cfg=rl_cfg,
+        stage_name=f"structural_auto_iteration.{algorithm}",
+    )
+    _configure_torch_runtime_acceleration(
+        context=f"structural_auto_iteration.{algorithm}",
+        resolved_device=sb3_device,
+    )
 
     fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
     env_kwargs = _build_env_kwargs(
@@ -6811,12 +6965,20 @@ def _resolve_phase3_scale_probe_config(
     if method not in {"median", "mean_std"}:
         method = "median"
     std_penalty = float(cfg.get("std_penalty", 0.25))
+    algorithms = [
+        _normalize_algorithm_name(item)
+        for item in _as_list(cfg.get("scale_probe_algos", auto_cfg.get("scale_probe_algos", ["sac"])))
+        if str(item).strip()
+    ]
+    if not algorithms:
+        algorithms = ["sac"]
     return {
         "enabled": enabled,
         "logit_scales": logit_scales,
         "cash_scales": cash_scales,
         "winner_method": method,
         "std_penalty": std_penalty,
+        "algorithms": algorithms,
     }
 
 
@@ -6832,60 +6994,133 @@ def _build_phase3_scale_probe_summary(
         "std_penalty": float(std_penalty),
         "n_trials": len(scale_probe_results),
         "winner": None,
+        "default_scale": None,
+        "scale_probe_winner_by_baseline": {},
         "table": [],
     }
     if not scale_probe_results:
         return payload
 
-    grouped: dict[tuple[float, float], list[AutoIterationTrialResult]] = {}
-    for item in scale_probe_results:
-        key = (float(item.logit_scale), float(item.cash_scale))
-        grouped.setdefault(key, []).append(item)
-
-    leaderboard: list[dict[str, Any]] = []
-    for (logit_scale, cash_scale), group in grouped.items():
-        sharpe_values = np.asarray([float(item.val_sharpe) for item in group], dtype=np.float64)
-        return_values = np.asarray([float(item.total_return) for item in group], dtype=np.float64)
-        val_score_values = np.asarray([float(item.val_score) for item in group], dtype=np.float64)
-        if winner_method == "mean_std":
-            objective = -(
-                float(sharpe_values.mean())
-                - (float(std_penalty) * float(sharpe_values.std(ddof=0)))
+    def _build_rows(grouped_trials: dict[tuple[float, float], list[AutoIterationTrialResult]]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for (logit_scale, cash_scale), group in grouped_trials.items():
+            sharpe_values = np.asarray([float(item.val_sharpe) for item in group], dtype=np.float64)
+            return_values = np.asarray([float(item.total_return) for item in group], dtype=np.float64)
+            val_score_values = np.asarray([float(item.val_score) for item in group], dtype=np.float64)
+            if winner_method == "mean_std":
+                objective = -(
+                    float(sharpe_values.mean())
+                    - (float(std_penalty) * float(sharpe_values.std(ddof=0)))
+                )
+            else:
+                objective = -float(np.median(sharpe_values))
+            rows.append(
+                {
+                    "logit_scale": float(logit_scale),
+                    "cash_scale": float(cash_scale),
+                    "n_trials": len(group),
+                    "val_sharpe_mean": float(sharpe_values.mean()),
+                    "val_sharpe_median": float(np.median(sharpe_values)),
+                    "val_sharpe_std": float(sharpe_values.std(ddof=0)),
+                    "total_return_mean": float(return_values.mean()),
+                    "val_score_mean": float(val_score_values.mean()),
+                    "winner_objective": float(objective),
+                },
             )
-        else:
-            objective = -float(np.median(sharpe_values))
-        leaderboard.append(
+        rows.sort(
+            key=lambda item: (
+                float(item["winner_objective"]),
+                -float(item["val_sharpe_mean"]),
+                -float(item["total_return_mean"]),
+                float(item["logit_scale"]),
+                float(item["cash_scale"]),
+            ),
+        )
+        return rows
+
+    grouped_global: dict[tuple[float, float], list[AutoIterationTrialResult]] = {}
+    by_baseline: dict[str, list[AutoIterationTrialResult]] = {}
+    for item in scale_probe_results:
+        scale_key = (float(item.logit_scale), float(item.cash_scale))
+        grouped_global.setdefault(scale_key, []).append(item)
+        baseline_key = str(item.variant.signature)
+        by_baseline.setdefault(baseline_key, []).append(item)
+
+    leaderboard = _build_rows(grouped_global)
+    payload["table"] = leaderboard
+
+    baseline_winner_payload: dict[str, dict[str, Any]] = {}
+    default_scale_votes: dict[tuple[float, float], list[float]] = {}
+    for baseline_key in sorted(by_baseline):
+        grouped_baseline: dict[tuple[float, float], list[AutoIterationTrialResult]] = {}
+        for item in by_baseline[baseline_key]:
+            grouped_baseline.setdefault((float(item.logit_scale), float(item.cash_scale)), []).append(item)
+        baseline_rows = _build_rows(grouped_baseline)
+        if not baseline_rows:
+            continue
+        winner_row = dict(baseline_rows[0])
+        probe_metric = float(winner_row["val_sharpe_median"])
+        winner_row.update(
             {
-                "logit_scale": float(logit_scale),
-                "cash_scale": float(cash_scale),
-                "n_trials": len(group),
-                "val_sharpe_mean": float(sharpe_values.mean()),
-                "val_sharpe_median": float(np.median(sharpe_values)),
-                "val_sharpe_std": float(sharpe_values.std(ddof=0)),
-                "total_return_mean": float(return_values.mean()),
-                "val_score_mean": float(val_score_values.mean()),
-                "winner_objective": float(objective),
+                "probe_metric_name": "val_sharpe_median",
+                "probe_metric": probe_metric,
             },
         )
+        baseline_winner_payload[baseline_key] = winner_row
+        default_scale_votes.setdefault(
+            (float(winner_row["logit_scale"]), float(winner_row["cash_scale"])),
+            [],
+        ).append(probe_metric)
+    payload["scale_probe_winner_by_baseline"] = baseline_winner_payload
 
-    leaderboard.sort(
-        key=lambda item: (
-            float(item["winner_objective"]),
-            -float(item["val_sharpe_mean"]),
-            -float(item["total_return_mean"]),
-            float(item["logit_scale"]),
-            float(item["cash_scale"]),
-        ),
-    )
-    payload["table"] = leaderboard
-    payload["winner"] = {
-        "logit_scale": float(leaderboard[0]["logit_scale"]),
-        "cash_scale": float(leaderboard[0]["cash_scale"]),
-        "winner_objective": float(leaderboard[0]["winner_objective"]),
-        "val_sharpe_mean": float(leaderboard[0]["val_sharpe_mean"]),
-        "val_sharpe_std": float(leaderboard[0]["val_sharpe_std"]),
-        "total_return_mean": float(leaderboard[0]["total_return_mean"]),
-    }
+    default_scale: dict[str, Any] | None = None
+    if default_scale_votes:
+        vote_rows: list[dict[str, Any]] = []
+        for (logit_scale, cash_scale), samples in default_scale_votes.items():
+            sample_arr = np.asarray(samples, dtype=np.float64)
+            vote_rows.append(
+                {
+                    "logit_scale": float(logit_scale),
+                    "cash_scale": float(cash_scale),
+                    "baseline_count": int(sample_arr.size),
+                    "probe_metric_median": float(np.median(sample_arr)),
+                    "probe_metric_mean": float(sample_arr.mean()),
+                    "selection_rule": "best_median_val_sharpe_across_baselines",
+                },
+            )
+        vote_rows.sort(
+            key=lambda item: (
+                -float(item["probe_metric_median"]),
+                -float(item["probe_metric_mean"]),
+                -int(item["baseline_count"]),
+                float(item["logit_scale"]),
+                float(item["cash_scale"]),
+            ),
+        )
+        default_scale = dict(vote_rows[0])
+    elif leaderboard:
+        # Backward-compat fallback when per-baseline aggregation is unavailable.
+        top = leaderboard[0]
+        default_scale = {
+            "logit_scale": float(top["logit_scale"]),
+            "cash_scale": float(top["cash_scale"]),
+            "baseline_count": 0,
+            "probe_metric_median": float(top["val_sharpe_median"]),
+            "probe_metric_mean": float(top["val_sharpe_mean"]),
+            "selection_rule": "fallback_global_scale_probe_leader",
+        }
+
+    payload["default_scale"] = default_scale
+    payload["winner"] = None if default_scale is None else dict(default_scale)
+    if payload["winner"] is not None and leaderboard:
+        payload["winner"].update(
+            {
+                "winner_objective": float(leaderboard[0]["winner_objective"]),
+                "val_sharpe_mean": float(leaderboard[0]["val_sharpe_mean"]),
+                "val_sharpe_std": float(leaderboard[0]["val_sharpe_std"]),
+                "total_return_mean": float(leaderboard[0]["total_return_mean"]),
+            },
+        )
     return payload
 
 
@@ -6946,10 +7181,19 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     algorithm_names = list(rl_candidates["enabled_algorithms"])
     alignment_registry = _load_model_alignment_registry()
 
-    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    run_mode, real_mode_enabled = _resolve_phase3_mode_flags(config, dry_run=dry_run)
+    runtime_mode = "REAL" if real_mode_enabled else "SMOKE"
+    print(
+        "PHASE3_MODE "
+        f"stage=structural_auto_iteration "
+        f"dry_run={int(bool(dry_run))} "
+        f"run_mode={run_mode} "
+        f"real_mode_enabled={int(real_mode_enabled)}",
+        flush=True,
+    )
     _assert_real_k_train_locked_to_15(
         stage_name="Phase3 structural_auto_iteration",
-        runtime_mode=runtime_mode,
+        runtime_mode=run_mode,
         env_cfg=env_cfg,
         search_cfg=search_cfg,
         require_search_topk=True,
@@ -6958,21 +7202,49 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         stage_name="Phase3 structural_auto_iteration",
         search_cfg=search_cfg,
     )
-    hard_filters = _load_promotion_hard_filters(auto_cfg)
+    hard_filters_real = _load_promotion_hard_filters(auto_cfg)
+    hard_filters_stage1 = _resolve_phase3_stage1_hard_filters(
+        auto_cfg=auto_cfg,
+        base_hard_filters=hard_filters_real,
+    )
     promotion_rules_path, score_weights = _resolve_soft_score_weights(auto_cfg)
     _assert_execution_constraints_for_real_promotion(
         stage_name="Phase3 structural_auto_iteration",
-        runtime_mode=runtime_mode,
+        runtime_mode=run_mode,
         min_trade_notional=env_cfg.get("min_trade_notional", 0.0),
         min_weight=env_cfg.get("min_weight", 0.0),
         band_weight=env_cfg.get("band_weight", 0.0),
         band_notional=env_cfg.get("band_notional", 0.0),
-        hard_filters=hard_filters,
+        hard_filters=hard_filters_real,
     )
+    print(
+        "AUTO_FILTER_POLICY "
+        f"stage1_filters=min_total_return:{hard_filters_stage1.min_total_return:.6f},"
+        f"max_drawdown:{hard_filters_stage1.max_drawdown_limit:.6f},"
+        f"max_turnover:{hard_filters_stage1.max_turnover_limit:.6f} "
+        f"real_filters=min_total_return:{hard_filters_real.min_total_return:.6f},"
+        f"max_drawdown:{hard_filters_real.max_drawdown_limit:.6f},"
+        f"max_turnover:{hard_filters_real.max_turnover_limit:.6f}",
+        flush=True,
+    )
+    validation_runtime_mode = "REAL" if (run_mode == "REAL" or dry_run) else "SMOKE"
     cv_folds_path, validation_folds = _resolve_validation_folds(
         auto_cfg,
-        runtime_mode=runtime_mode,
+        runtime_mode=validation_runtime_mode,
         stage_name="Phase3 structural_auto_iteration",
+    )
+    if dry_run and validation_folds:
+        validation_folds = validation_folds[:1]
+    if dry_run:
+        print(
+            "AUTO_DRY_RUN_FASTPATH "
+            f"validation_folds={len(validation_folds)}",
+            flush=True,
+        )
+    print(
+        "AUTO_SOFT_SCORE_DIRECTION "
+        f"ranking_direction={RANKING_DIRECTION}",
+        flush=True,
     )
     deduped_algorithms: list[str] = []
     seen_algorithms: set[str] = set()
@@ -6984,6 +7256,8 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             algorithm=normalized,
             stage_name="Phase3 structural_auto_iteration",
             alignment_registry=alignment_registry,
+            allow_smoke_tier=not real_mode_enabled,
+            allow_banned_tier=bool(dry_run),
         )
         if _is_diffusion_algorithm(normalized):
             normalized = _validate_diffusion_algorithm_mode(
@@ -7014,6 +7288,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         fee_schedule_id=fee_schedule_id,
         config=config,
         dry_run=dry_run,
+        run_mode=run_mode,
     )
 
     tiny_paths, dataset_holder = _resolve_dataset_paths(
@@ -7023,11 +7298,32 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
 
     results: list[AutoIterationTrialResult] = []
     scale_probe_results: list[AutoIterationTrialResult] = []
+    scale_probe_summary: dict[str, Any] | None = None
     scale_probe_cfg = _resolve_phase3_scale_probe_config(
         auto_cfg=auto_cfg,
         search_cfg=search_cfg,
         dry_run=dry_run,
     )
+    scale_probe_algorithms = [
+        algo
+        for algo in [str(item).strip().lower() for item in _as_list(scale_probe_cfg.get("algorithms", []))]
+        if algo in set(algorithm_names)
+    ]
+    if not scale_probe_algorithms:
+        scale_probe_algorithms = list(algorithm_names)
+    print(
+        "AUTO_SCALE_PROBE_CONFIG "
+        f"algorithms={scale_probe_algorithms} "
+        f"logit_scales={scale_probe_cfg['logit_scales']} "
+        f"cash_scales={scale_probe_cfg['cash_scales']}",
+        flush=True,
+    )
+    if dry_run:
+        print(
+            "AUTO_DRY_RUN_FASTPATH "
+            f"scale_probe_grid={len(scale_probe_cfg['logit_scales'])}x{len(scale_probe_cfg['cash_scales'])}",
+            flush=True,
+        )
     algo_offset = STRUCTURAL_ALGORITHM_OFFSETS
 
     try:
@@ -7089,7 +7385,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                         },
                     }
 
-                    for algorithm in algorithm_names:
+                    for algorithm in scale_probe_algorithms:
                         trial_seed = (
                             seed
                             + baseline_idx * 100_000
@@ -7173,6 +7469,34 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                             f"total_return={float(total_return):.6f}",
                         )
 
+        if scale_probe_results:
+            _apply_soft_scores_to_auto_iteration_trials(
+                scale_probe_results,
+                score_weights=score_weights,
+            )
+        scale_probe_summary = _build_phase3_scale_probe_summary(
+            scale_probe_results=scale_probe_results,
+            winner_method=str(scale_probe_cfg["winner_method"]),
+            std_penalty=float(scale_probe_cfg["std_penalty"]),
+        )
+        default_scale_payload = scale_probe_summary.get("default_scale")
+        default_logit_scale = _to_optional_float(
+            default_scale_payload.get("logit_scale") if isinstance(default_scale_payload, dict) else None,
+        )
+        default_cash_scale = _to_optional_float(
+            default_scale_payload.get("cash_scale") if isinstance(default_scale_payload, dict) else None,
+        )
+        if default_logit_scale is not None and default_cash_scale is not None:
+            print(
+                "AUTO_DEFAULT_SCALE "
+                f"logit_scale={float(default_logit_scale):.4f} "
+                f"cash_scale={float(default_cash_scale):.4f} "
+                f"selection_rule={str(default_scale_payload.get('selection_rule', 'n/a'))}",
+                flush=True,
+            )
+        else:
+            print("AUTO_DEFAULT_SCALE logit_scale=<none> cash_scale=<none>", flush=True)
+
         for baseline_idx, baseline in enumerate(selected_baselines, start=1):
             variant_name = str(baseline["variant"])
             temporal, mixer, execution_mapping = _parse_variant_signature(variant_name)
@@ -7189,6 +7513,14 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                 dry_run=dry_run,
                 seed=seed + baseline_idx,
             )
+            if default_logit_scale is not None and default_cash_scale is not None:
+                for trial_spec in trial_specs:
+                    mapping = dict(trial_spec.get("mapping", {}))
+                    mapping["logit_scale"] = float(default_logit_scale)
+                    mapping["cash_scale"] = float(default_cash_scale)
+                    if variant.execution_mapping == "EntmaxHard":
+                        mapping["topk"] = 15
+                    trial_spec["mapping"] = mapping
 
             for structural_id, trial_spec in enumerate(trial_specs, start=1):
                 trial_model_cfg = _apply_structural_overrides(
@@ -7287,24 +7619,25 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         if dataset_holder is not None:
             dataset_holder.cleanup()
 
-    if scale_probe_results:
-        _apply_soft_scores_to_auto_iteration_trials(
-            scale_probe_results,
-            score_weights=score_weights,
+    if scale_probe_summary is None:
+        if scale_probe_results:
+            _apply_soft_scores_to_auto_iteration_trials(
+                scale_probe_results,
+                score_weights=score_weights,
+            )
+        scale_probe_summary = _build_phase3_scale_probe_summary(
+            scale_probe_results=scale_probe_results,
+            winner_method=str(scale_probe_cfg["winner_method"]),
+            std_penalty=float(scale_probe_cfg["std_penalty"]),
         )
-    scale_probe_summary = _build_phase3_scale_probe_summary(
-        scale_probe_results=scale_probe_results,
-        winner_method=str(scale_probe_cfg["winner_method"]),
-        std_penalty=float(scale_probe_cfg["std_penalty"]),
-    )
     if isinstance(scale_probe_summary.get("winner"), dict):
         winner_payload = dict(scale_probe_summary["winner"])
         print(
             "AUTO_SCALE_PROBE_WINNER "
             f"logit_scale={float(winner_payload['logit_scale']):.4f} "
             f"cash_scale={float(winner_payload['cash_scale']):.4f} "
-            f"objective={float(winner_payload['winner_objective']):.6f} "
-            f"val_sharpe_mean={float(winner_payload['val_sharpe_mean']):.6f}",
+            f"objective={float(winner_payload.get('winner_objective', 0.0)):.6f} "
+            f"val_sharpe_mean={float(winner_payload.get('val_sharpe_mean', winner_payload.get('probe_metric_mean', 0.0))):.6f}",
         )
 
     if not results:
@@ -7322,9 +7655,19 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         results,
         top_k_diffusion=top_k_diffusion,
         top_k_non_diffusion=top_k_non_diffusion,
-        hard_filters=hard_filters,
+        hard_filters=hard_filters_stage1,
+        diffusion_real_filters=hard_filters_real,
         runtime_mode=runtime_mode,
         score_weights=score_weights,
+    )
+    promotion_meta = dict(champions.get("meta", {}))
+    formal_promotion_enabled = bool(real_mode_enabled)
+    print(
+        "AUTO_PROMOTION_MODE "
+        f"formal_promotion_enabled={int(formal_promotion_enabled)} "
+        f"run_mode={run_mode} "
+        f"dry_run={int(bool(dry_run))}",
+        flush=True,
     )
     best_overall = min(
         results,
@@ -7394,26 +7737,44 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             alignment_registry=alignment_registry,
         )
 
+    champion_records_source = champions if formal_promotion_enabled else {"diffusion": [], "non_diffusion": []}
     champions_payload = {
         "diffusion": [
             _champion_item_payload(item, group="diffusion")
-            for item in champions["diffusion"]
+            for item in champion_records_source["diffusion"]
         ],
         "non_diffusion": [
             _champion_item_payload(item, group="non_diffusion")
-            for item in champions["non_diffusion"]
+            for item in champion_records_source["non_diffusion"]
         ],
     }
     champion_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
+        "run_mode": run_mode,
+        "real_mode_enabled": bool(real_mode_enabled),
+        "formal_promotion_enabled": bool(formal_promotion_enabled),
         "report_runtime": _build_report_runtime_metadata(manifest=manifest),
         "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "champions": champions_payload,
+        "promotion_meta": promotion_meta,
+        "tentative_champions": {
+            "diffusion": [
+                _champion_item_payload(item, group="diffusion")
+                for item in champions["diffusion"]
+            ],
+            "non_diffusion": [
+                _champion_item_payload(item, group="non_diffusion")
+                for item in champions["non_diffusion"]
+            ],
+        },
     }
     report_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
+        "run_mode": run_mode,
+        "real_mode_enabled": bool(real_mode_enabled),
+        "formal_promotion_enabled": bool(formal_promotion_enabled),
         "report_runtime": _build_report_runtime_metadata(manifest=manifest),
         "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "source_baseline_report": str(baseline_report_path),
@@ -7430,12 +7791,14 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         "selection_rule": {
             "top_k_diffusion": top_k_diffusion,
             "top_k_non_diffusion": top_k_non_diffusion,
-            "rule_name": "top2_vs_top2_hardcoded",
-            "hard_filters": _hard_filter_rule_payload(hard_filters),
+            "rule_name": "top2_vs_top2_with_diffusion_hardfilter_fallback",
+            "stage1_hard_filters": _hard_filter_rule_payload(hard_filters_stage1),
+            "real_hard_filters": _hard_filter_rule_payload(hard_filters_real),
             "soft_score": _phase3_soft_score_payload(
                 weights=score_weights,
                 promotion_rules_path=promotion_rules_path,
             ),
+            "ranking_direction": RANKING_DIRECTION,
         },
         "algorithms": algorithm_names,
         "scale_probe": scale_probe_summary,
@@ -7454,6 +7817,17 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             "checkpoint_path": str(best_overall.checkpoint_path),
         },
         "champions": champions_payload,
+        "tentative_champions": {
+            "diffusion": [
+                _champion_item_payload(item, group="diffusion")
+                for item in champions["diffusion"]
+            ],
+            "non_diffusion": [
+                _champion_item_payload(item, group="non_diffusion")
+                for item in champions["non_diffusion"]
+            ],
+        },
+        "promotion_meta": promotion_meta,
         "trials": report_trials,
     }
     report_payload["best_overall"] = _with_report_identity(
@@ -7557,6 +7931,7 @@ def select_final_optuna_finalists(
     trials = list(auto_report.get("trials", []))
     if not trials:
         raise RuntimeError("Auto-iteration report has empty trials; cannot select final Optuna candidates.")
+    required_count = PHASE3_TOP_K_DIFFUSION + PHASE3_TOP_K_NON_DIFFUSION
 
     trial_index: dict[tuple[str, str, int, int], dict[str, Any]] = {}
     for trial in trials:
@@ -7572,11 +7947,11 @@ def select_final_optuna_finalists(
     diffusion_raw = list(champions.get("diffusion", []))
     non_diffusion_raw = list(champions.get("non_diffusion", []))
 
-    if top_k_diffusion > 0 and not diffusion_raw:
+    if not diffusion_raw:
         diffusion_raw = [
             item for item in trials if _is_diffusion_algorithm(str(item.get("algorithm", "")))
         ]
-    if top_k_non_diffusion > 0 and not non_diffusion_raw:
+    if not non_diffusion_raw:
         non_diffusion_raw = [
             item for item in trials if not _is_diffusion_algorithm(str(item.get("algorithm", "")))
         ]
@@ -7652,19 +8027,14 @@ def select_final_optuna_finalists(
                 non_diffusion_rejections.append(reason)
         non_diffusion_raw = filtered_non_diffusion_raw
 
-    if len(diffusion_raw) < top_k_diffusion:
-        rejected_msg = ""
-        if diffusion_rejections:
-            rejected_msg = f" hard_filter_rejections={diffusion_rejections[:3]}"
+    available_count = len(diffusion_raw) + len(non_diffusion_raw)
+    if available_count < required_count:
         raise RuntimeError(
-            f"Need {top_k_diffusion} diffusion finalists, found {len(diffusion_raw)}.{rejected_msg}",
-        )
-    if len(non_diffusion_raw) < top_k_non_diffusion:
-        rejected_msg = ""
-        if non_diffusion_rejections:
-            rejected_msg = f" hard_filter_rejections={non_diffusion_rejections[:3]}"
-        raise RuntimeError(
-            f"Need {top_k_non_diffusion} non-diffusion finalists, found {len(non_diffusion_raw)}.{rejected_msg}",
+            "Insufficient finalists after hard filtering: "
+            f"required={required_count}, available={available_count}, "
+            f"diffusion={len(diffusion_raw)}, non_diffusion={len(non_diffusion_raw)}, "
+            f"diffusion_rejections={diffusion_rejections[:3]}, "
+            f"non_diffusion_rejections={non_diffusion_rejections[:3]}",
         )
 
     def materialize(raw_item: dict[str, Any], *, group: str, rank: int) -> FinalistCandidate:
@@ -7779,12 +8149,44 @@ def select_final_optuna_finalists(
             structural_id=x.structural_id,
         ),
     )
-    for rank, item in enumerate(diffusion_ranked[:top_k_diffusion], start=1):
-        item.rank = rank
-        finalists.append(item)
-    for rank, item in enumerate(non_diffusion_ranked[:top_k_non_diffusion], start=1):
-        item.rank = rank
-        finalists.append(item)
+    selected_diffusion = diffusion_ranked[: max(0, int(top_k_diffusion))]
+    selected_non_diffusion = non_diffusion_ranked[: max(0, int(top_k_non_diffusion))]
+
+    finalists.extend(selected_diffusion)
+    finalists.extend(selected_non_diffusion)
+
+    remaining_slots = required_count - len(finalists)
+    if remaining_slots > 0:
+        used = {id(item) for item in finalists}
+        overflow = [item for item in non_diffusion_ranked if id(item) not in used]
+        overflow.extend(item for item in diffusion_ranked if id(item) not in used)
+        overflow_sorted = sorted(
+            overflow,
+            key=lambda x: _phase3_trial_sort_key(
+                val_score=x.val_score,
+                val_sharpe=x.val_sharpe,
+                total_return=x.total_return,
+                seed=x.seed,
+                structural_id=x.structural_id,
+            ),
+        )
+        finalists.extend(overflow_sorted[:remaining_slots])
+
+    if len(finalists) != required_count:
+        raise RuntimeError(
+            "Phase3 finalist selection failed to fill required slots: "
+            f"required={required_count}, got={len(finalists)}",
+        )
+
+    diffusion_rank = 0
+    non_diffusion_rank = 0
+    for item in finalists:
+        if item.group == "diffusion":
+            diffusion_rank += 1
+            item.rank = diffusion_rank
+        else:
+            non_diffusion_rank += 1
+            item.rank = non_diffusion_rank
     return finalists
 
 
@@ -7793,12 +8195,14 @@ def _assert_finalists_use_phase3_roster(
     *,
     rl_candidates: dict[str, Any],
     alignment_registry: dict[str, Any] | None = None,
+    allow_smoke_tier: bool = False,
+    allow_banned_tier: bool = False,
 ) -> None:
     required_count = PHASE3_TOP_K_DIFFUSION + PHASE3_TOP_K_NON_DIFFUSION
     if len(finalists) != required_count:
         raise RuntimeError(
             "Phase3 final promotion requires exactly 4 finalists "
-            f"(Top-2 diffusion + Top-2 non-diffusion); got {len(finalists)}.",
+            f"(dynamic diffusion/non-diffusion fallback); got {len(finalists)}.",
         )
 
     allowed_diffusion = {
@@ -7820,6 +8224,8 @@ def _assert_finalists_use_phase3_roster(
             algorithm=algorithm,
             stage_name="Phase3 finalists",
             alignment_registry=alignment_registry,
+            allow_smoke_tier=allow_smoke_tier,
+            allow_banned_tier=allow_banned_tier,
         )
         if finalist.group == "diffusion":
             if algorithm not in allowed_diffusion:
@@ -8151,7 +8557,7 @@ def _resolve_scale_probe_winner(auto_report: dict[str, Any]) -> tuple[float | No
     payload = auto_report.get("scale_probe")
     if not isinstance(payload, dict):
         return None, None
-    winner = payload.get("winner")
+    winner = payload.get("default_scale", payload.get("winner"))
     if not isinstance(winner, dict):
         return None, None
     logit = _to_optional_float(winner.get("logit_scale"))
@@ -8223,10 +8629,19 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     search_cfg = dict(config.get("search", {}))
     final_cfg = dict(config.get("final_optuna", {}))
     run_cfg = dict(config.get("run", {}))
-    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
+    run_mode, real_mode_enabled = _resolve_phase3_mode_flags(config, dry_run=dry_run)
+    runtime_mode = "REAL" if real_mode_enabled else "SMOKE"
+    print(
+        "PHASE3_MODE "
+        f"stage=final_optuna_tuning "
+        f"dry_run={int(bool(dry_run))} "
+        f"run_mode={run_mode} "
+        f"real_mode_enabled={int(real_mode_enabled)}",
+        flush=True,
+    )
     _assert_real_k_train_locked_to_15(
         stage_name="Phase3 final_optuna_tuning",
-        runtime_mode=runtime_mode,
+        runtime_mode=run_mode,
         env_cfg=env_cfg,
         search_cfg=search_cfg,
         require_search_topk=True,
@@ -8237,11 +8652,28 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     )
     hard_filters = _load_promotion_hard_filters(final_cfg)
     promotion_rules_path, score_weights = _resolve_soft_score_weights(final_cfg)
+    print(
+        "FINAL_OPTUNA_FILTER_POLICY "
+        f"real_filters=min_total_return:{hard_filters.min_total_return:.6f},"
+        f"max_drawdown:{hard_filters.max_drawdown_limit:.6f},"
+        f"max_turnover:{hard_filters.max_turnover_limit:.6f} "
+        f"ranking_direction={RANKING_DIRECTION}",
+        flush=True,
+    )
+    validation_runtime_mode = "REAL" if (run_mode == "REAL" or dry_run) else "SMOKE"
     cv_folds_path, validation_folds = _resolve_validation_folds(
         final_cfg,
-        runtime_mode=runtime_mode,
+        runtime_mode=validation_runtime_mode,
         stage_name="Phase3 final_optuna_tuning",
     )
+    if dry_run and validation_folds:
+        validation_folds = validation_folds[:1]
+    if dry_run:
+        print(
+            "FINAL_OPTUNA_DRY_RUN_FASTPATH "
+            f"validation_folds={len(validation_folds)}",
+            flush=True,
+        )
 
     report_path = _resolve_auto_iteration_report_path(final_cfg)
     with report_path.open("r", encoding="utf-8") as fp:
@@ -8265,6 +8697,8 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         finalists,
         rl_candidates=rl_candidates,
         alignment_registry=alignment_registry,
+        allow_smoke_tier=not real_mode_enabled,
+        allow_banned_tier=bool(dry_run),
     )
     if not finalists:
         raise RuntimeError("No finalists selected for final Optuna tuning.")
@@ -8274,6 +8708,8 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             algorithm=finalist.algorithm,
             stage_name="Phase3 final_optuna_tuning",
             alignment_registry=alignment_registry,
+            allow_smoke_tier=not real_mode_enabled,
+            allow_banned_tier=bool(dry_run),
         )
 
     optuna_cfg = dict(search_cfg.get("optuna", {}))
@@ -8313,6 +8749,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         fee_schedule_id=fee_schedule_id,
         config=config,
         dry_run=dry_run,
+        run_mode=run_mode,
     )
 
     env_cfg_for_dataset = copy.deepcopy(env_cfg)
@@ -8329,6 +8766,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     results: list[FinalOptunaTrialResult] = []
     algo_offset = STRUCTURAL_ALGORITHM_OFFSETS
     phase3_1_logit_scale, phase3_1_cash_scale = _resolve_scale_probe_winner(auto_report)
+    print(
+        "FINAL_OPTUNA_DEFAULT_SCALE "
+        f"logit_scale={phase3_1_logit_scale} cash_scale={phase3_1_cash_scale}",
+        flush=True,
+    )
     aggregation_cfg = dict(optuna_cfg.get("seed_aggregation", {}))
     n_seed_aggregate = max(1, min(3, int(aggregation_cfg.get("n_seeds", 1))))
     aggregate_method = str(aggregation_cfg.get("method", "median")).strip().lower()
@@ -8835,103 +9277,111 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         ),
     )
 
+    formal_promotion_enabled = bool(real_mode_enabled)
     best_models_dir = Path(final_cfg.get("best_models_dir", "best_models"))
     if not best_models_dir.is_absolute():
         best_models_dir = PROJECT_ROOT / best_models_dir
-    best_models_dir.mkdir(parents=True, exist_ok=True)
-    _clear_existing_best_model_artifacts(best_models_dir)
-
-    name_counter: dict[str, int] = {}
     promoted_models: list[dict[str, Any]] = []
-    for finalist in finalists:
-        best_item = best_by_finalist[finalist.finalist_id]
-        hard_passed, hard_reason = _passes_promotion_hard_filters(
-            identifier=f"{finalist.finalist_id}/trial{best_item.trial_id}",
-            runtime_mode=runtime_mode,
-            hard_filters=hard_filters,
-            total_return=best_item.total_return,
-            metrics_agg=best_item.metrics_agg,
-        )
-        if not hard_passed:
-            raise RuntimeError(
-                "Best-model promotion blocked by hard filters: "
-                f"{hard_reason}",
+    if formal_promotion_enabled:
+        best_models_dir.mkdir(parents=True, exist_ok=True)
+        _clear_existing_best_model_artifacts(best_models_dir)
+
+        name_counter: dict[str, int] = {}
+        for finalist in finalists:
+            best_item = best_by_finalist[finalist.finalist_id]
+            hard_passed, hard_reason = _passes_promotion_hard_filters(
+                identifier=f"{finalist.finalist_id}/trial{best_item.trial_id}",
+                runtime_mode=runtime_mode,
+                hard_filters=hard_filters,
+                total_return=best_item.total_return,
+                metrics_agg=best_item.metrics_agg,
             )
-        _assert_execution_constraints_for_real_promotion(
-            stage_name="Phase3 final_optuna_tuning",
-            runtime_mode=runtime_mode,
-            min_trade_notional=best_item.min_trade_notional,
-            min_weight=best_item.min_weight,
-            band_weight=best_item.band_weight,
-            band_notional=best_item.band_notional,
-            hard_filters=hard_filters,
-        )
-        name_stem = (
-            f"{finalist.variant.temporal}_{finalist.variant.mixer}_"
-            f"{finalist.variant.execution_mapping}_{finalist.algorithm}_final"
-        )
-        occurrence = name_counter.get(name_stem, 0) + 1
-        name_counter[name_stem] = occurrence
-        suffix = "" if occurrence == 1 else f"_r{occurrence}"
-        destination = best_models_dir / f"{name_stem}{suffix}.pth"
-        shutil.copy2(best_item.checkpoint_path, destination)
+            if not hard_passed:
+                raise RuntimeError(
+                    "Best-model promotion blocked by hard filters: "
+                    f"{hard_reason}",
+                )
+            _assert_execution_constraints_for_real_promotion(
+                stage_name="Phase3 final_optuna_tuning",
+                runtime_mode=runtime_mode,
+                min_trade_notional=best_item.min_trade_notional,
+                min_weight=best_item.min_weight,
+                band_weight=best_item.band_weight,
+                band_notional=best_item.band_notional,
+                hard_filters=hard_filters,
+            )
+            name_stem = (
+                f"{finalist.variant.temporal}_{finalist.variant.mixer}_"
+                f"{finalist.variant.execution_mapping}_{finalist.algorithm}_final"
+            )
+            occurrence = name_counter.get(name_stem, 0) + 1
+            name_counter[name_stem] = occurrence
+            suffix = "" if occurrence == 1 else f"_r{occurrence}"
+            destination = best_models_dir / f"{name_stem}{suffix}.pth"
+            shutil.copy2(best_item.checkpoint_path, destination)
 
-        record = _with_report_identity(
-            {
-                "finalist_id": finalist.finalist_id,
-                "group": finalist.group,
-                "group_rank": finalist.rank,
-                "variant": finalist.variant.signature,
-                "encoder": finalist.variant.temporal,
-                "mixer": finalist.variant.mixer,
-                "mapping": finalist.variant.execution_mapping,
-                "algorithm": finalist.algorithm,
-                "source_metrics_by_fold": finalist.metrics_by_fold,
-                "source_metrics_agg": finalist.metrics_agg,
-                "source_val_score": finalist.val_score,
-                "metrics_by_fold": best_item.metrics_by_fold,
-                "metrics_agg": best_item.metrics_agg,
-                "val_score": best_item.val_score,
-                "seed": best_item.seed,
-                "trial_id": best_item.trial_id,
-                "val_sharpe": best_item.val_sharpe,
-                "total_return": best_item.total_return,
-                "logit_scale": best_item.logit_scale,
-                "cash_scale": best_item.cash_scale,
-                "topk": best_item.topk,
-                "lookback": best_item.lookback,
-                "band_weight": best_item.band_weight,
-                "band_notional": best_item.band_notional,
-                "min_trade_notional": best_item.min_trade_notional,
-                "min_weight": best_item.min_weight,
-                "rl_overrides": best_item.rl_overrides,
-                "source_checkpoint_path": str(best_item.checkpoint_path),
-                "checkpoint_path": str(destination),
-                "best_model_path": str(destination),
-            },
-            manifest=manifest,
-            algorithm=finalist.algorithm,
-            variant=finalist.variant,
-            alignment_registry=alignment_registry,
+            record = _with_report_identity(
+                {
+                    "finalist_id": finalist.finalist_id,
+                    "group": finalist.group,
+                    "group_rank": finalist.rank,
+                    "variant": finalist.variant.signature,
+                    "encoder": finalist.variant.temporal,
+                    "mixer": finalist.variant.mixer,
+                    "mapping": finalist.variant.execution_mapping,
+                    "algorithm": finalist.algorithm,
+                    "source_metrics_by_fold": finalist.metrics_by_fold,
+                    "source_metrics_agg": finalist.metrics_agg,
+                    "source_val_score": finalist.val_score,
+                    "metrics_by_fold": best_item.metrics_by_fold,
+                    "metrics_agg": best_item.metrics_agg,
+                    "val_score": best_item.val_score,
+                    "seed": best_item.seed,
+                    "trial_id": best_item.trial_id,
+                    "val_sharpe": best_item.val_sharpe,
+                    "total_return": best_item.total_return,
+                    "logit_scale": best_item.logit_scale,
+                    "cash_scale": best_item.cash_scale,
+                    "topk": best_item.topk,
+                    "lookback": best_item.lookback,
+                    "band_weight": best_item.band_weight,
+                    "band_notional": best_item.band_notional,
+                    "min_trade_notional": best_item.min_trade_notional,
+                    "min_weight": best_item.min_weight,
+                    "rl_overrides": best_item.rl_overrides,
+                    "source_checkpoint_path": str(best_item.checkpoint_path),
+                    "checkpoint_path": str(destination),
+                    "best_model_path": str(destination),
+                },
+                manifest=manifest,
+                algorithm=finalist.algorithm,
+                variant=finalist.variant,
+                alignment_registry=alignment_registry,
+            )
+            promoted_models.append(record)
+            print(
+                "BEST_MODEL_PROMOTE "
+                f"finalist={finalist.finalist_id} "
+                f"variant={finalist.variant.signature} "
+                f"algorithm={finalist.algorithm} "
+                f"val_sharpe={best_item.val_sharpe:.6f} "
+                f"dst={destination}",
+            )
+
+        _assert_best_models_dir_integrity(
+            best_models_dir=best_models_dir,
+            promoted_models=promoted_models,
         )
-        promoted_models.append(record)
+        _assert_promoted_models_policy_loadable(
+            promoted_models=promoted_models,
+            env_cfg=env_cfg,
+        )
+    else:
         print(
-            "BEST_MODEL_PROMOTE "
-            f"finalist={finalist.finalist_id} "
-            f"variant={finalist.variant.signature} "
-            f"algorithm={finalist.algorithm} "
-            f"val_sharpe={best_item.val_sharpe:.6f} "
-            f"dst={destination}",
+            "BEST_MODEL_PROMOTION_SKIPPED "
+            f"formal_promotion_enabled=0 run_mode={run_mode} dry_run={int(bool(dry_run))}",
+            flush=True,
         )
-
-    _assert_best_models_dir_integrity(
-        best_models_dir=best_models_dir,
-        promoted_models=promoted_models,
-    )
-    _assert_promoted_models_policy_loadable(
-        promoted_models=promoted_models,
-        env_cfg=env_cfg,
-    )
 
     report_trials = []
     for item in sorted(
@@ -8980,6 +9430,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     report_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
+        "run_mode": run_mode,
+        "real_mode_enabled": bool(real_mode_enabled),
+        "formal_promotion_enabled": bool(formal_promotion_enabled),
         "report_runtime": _build_report_runtime_metadata(manifest=manifest),
         "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "source_auto_iteration_report": str(report_path),
@@ -8988,12 +9441,13 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "selection_rule": {
             "top_k_diffusion": top_k_diffusion,
             "top_k_non_diffusion": top_k_non_diffusion,
-            "rule_name": "top2_vs_top2_hardcoded",
+            "rule_name": "top2_vs_top2_with_diffusion_hardfilter_fallback",
             "hard_filters": _hard_filter_rule_payload(hard_filters),
             "soft_score": _phase3_soft_score_payload(
                 weights=score_weights,
                 promotion_rules_path=promotion_rules_path,
             ),
+            "ranking_direction": RANKING_DIRECTION,
             "roster_config_path": rl_candidates["config_path"],
             "enabled_diffusion": rl_candidates["enabled_diffusion"],
             "enabled_non_diffusion": rl_candidates["enabled_non_diffusion"],
@@ -9069,14 +9523,18 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     with manifest_path.open("w", encoding="utf-8") as fp:
         json.dump(manifest, fp, ensure_ascii=True, indent=2)
 
+    best_models_dir.mkdir(parents=True, exist_ok=True)
     best_models_report = {
         "manifest": manifest,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "dry_run": bool(dry_run),
+        "run_mode": run_mode,
+        "real_mode_enabled": bool(real_mode_enabled),
+        "formal_promotion_enabled": bool(formal_promotion_enabled),
         "report_runtime": _build_report_runtime_metadata(manifest=manifest),
         "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "source_final_optuna_report": str(report_path),
-        "selected_models": promoted_models,
+        "selected_models": promoted_models if formal_promotion_enabled else [],
     }
     best_models_report_path = best_models_dir / "best_models_report.json"
     with best_models_report_path.open("w", encoding="utf-8") as fp:
@@ -9086,6 +9544,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "FINAL_OPTUNA_DONE "
         f"finalists={len(finalists)} "
         f"trials={len(results)} "
+        f"formal_promotion_enabled={int(formal_promotion_enabled)} "
         f"best_variant={best_overall.finalist.variant.signature} "
         f"best_algorithm={best_overall.finalist.algorithm} "
         f"val_sharpe={best_overall.val_sharpe:.6f} "

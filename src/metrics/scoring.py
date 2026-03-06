@@ -14,6 +14,7 @@ DEFAULT_SCORE_WEIGHTS: dict[str, float] = {
 }
 
 SCORING_FORMULA = "rank(sharpe) + rank(cagr) + rank(-max_drawdown) + rank(-turnover)"
+RANKING_DIRECTION = "descending_metric_rank"
 
 
 def _extract_metric(
@@ -58,6 +59,18 @@ def _rank(values: np.ndarray, *, higher_is_better: bool) -> np.ndarray:
     ranks = np.empty(values.size, dtype=np.float64)
     ranks[order] = ranks_sorted
     return ranks
+
+
+def _assert_descending_rank_direction() -> None:
+    probe = np.asarray([1.0, 2.0, 3.0], dtype=np.float64)
+    ranked = _rank(probe, higher_is_better=True)
+    if not (ranked[2] < ranked[1] < ranked[0]):
+        raise RuntimeError(
+            "Ranking direction invariant failed: expected larger metric to receive smaller rank.",
+        )
+
+
+_assert_descending_rank_direction()
 
 
 def compute_rank_val_scores(
