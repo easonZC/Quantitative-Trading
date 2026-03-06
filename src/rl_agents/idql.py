@@ -37,6 +37,7 @@ class _ValueNetwork(nn.Module):
 
 class IDQLAgent(OfflineRLAgent):
     key = "idql"
+    algo_semantics_id = "idql_official_v1"
 
     def __init__(
         self,
@@ -48,13 +49,23 @@ class IDQLAgent(OfflineRLAgent):
         action_dim: int,
         hidden_dim: int,
         diffusion_steps: int,
-        reward_weight: float,
-        learning_rate: float,
-        weight_decay: float,
+        reward_weight: float = 1.0,
+        learning_rate: float = 1e-3,
+        policy_lr: float | None = None,
+        critic_lr: float | None = None,
+        value_lr: float | None = None,
+        weight_decay: float = 0.0,
         gamma: float = 0.99,
+        tau: float = 0.01,
         expectile: float = 0.7,
-        awr_temperature: float = 3.0,
-        max_adv_weight: float = 100.0,
+        temperature: float = 1.0,
+        beta: float | None = None,
+        weight_clip_enabled: bool = True,
+        weight_clip_max: float = 20.0,
+        utd_ratio: int = 1,
+        # Backward-compat aliases for previous project implementation.
+        awr_temperature: float | None = None,
+        max_adv_weight: float | None = None,
         device: str | torch.device | None = None,
     ) -> None:
         if not hasattr(temporal, "output_dim"):
@@ -65,12 +76,27 @@ class IDQLAgent(OfflineRLAgent):
         self.diffusion_steps = int(diffusion_steps)
         self.reward_weight = float(reward_weight)
         self.gamma = float(gamma)
+        self.tau = float(tau)
         self.expectile = float(expectile)
-        self.awr_temperature = float(awr_temperature)
-        self.max_adv_weight = float(max_adv_weight)
+        self.weight_clip_enabled = bool(weight_clip_enabled)
+        self.weight_clip_max = float(weight_clip_max)
+        self.utd_ratio = max(1, int(utd_ratio))
 
+        if beta is None and awr_temperature is not None:
+            beta = float(awr_temperature)
+        self.beta = None if beta is None else float(beta)
+        if self.beta is None:
+            self.temperature = float(temperature)
+            if self.temperature <= 0.0:
+                raise ValueError(f"IDQL temperature must be > 0, got {self.temperature}.")
+        else:
+            if abs(self.beta) <= 1e-12:
+                raise ValueError(f"IDQL beta must be non-zero, got {self.beta}.")
+            self.temperature = float(1.0 / abs(self.beta))
         if not (0.0 < self.expectile < 1.0):
             raise ValueError(f"IDQL expectile must be in (0, 1), got {self.expectile}.")
+        if self.weight_clip_enabled and self.weight_clip_max <= 0.0:
+            raise ValueError("IDQL weight_clip_max must be positive when clipping is enabled.")
 
         d_model = int(getattr(temporal, "output_dim"))
         self.policy_network = _DiffusionPolicyNetwork(
@@ -93,33 +119,59 @@ class IDQLAgent(OfflineRLAgent):
             obs_dim=obs_dim,
             hidden_dim=int(hidden_dim),
         ).to(self.device)
+        self.target_value = _ValueNetwork(
+            obs_dim=obs_dim,
+            hidden_dim=int(hidden_dim),
+        ).to(self.device)
+        self.target_value.load_state_dict(self.value_network.state_dict())
+        self.target_value.eval()
 
+        resolved_policy_lr = float(policy_lr if policy_lr is not None else learning_rate)
+        resolved_critic_lr = float(critic_lr if critic_lr is not None else learning_rate)
+        resolved_value_lr = float(value_lr if value_lr is not None else resolved_critic_lr)
         self.policy_optimizer = torch.optim.Adam(
             self.policy_network.parameters(),
-            lr=float(learning_rate),
+            lr=resolved_policy_lr,
             weight_decay=float(weight_decay),
         )
         self.critic_optimizer = torch.optim.Adam(
             self.critic.parameters(),
-            lr=float(learning_rate),
+            lr=resolved_critic_lr,
             weight_decay=float(weight_decay),
         )
         self.value_optimizer = torch.optim.Adam(
             self.value_network.parameters(),
-            lr=float(learning_rate),
+            lr=resolved_value_lr,
             weight_decay=float(weight_decay),
         )
 
+        legacy_awr_temperature = float(self.beta if self.beta is not None else (1.0 / self.temperature))
+        legacy_max_adv_weight = (
+            float(self.weight_clip_max)
+            if self.weight_clip_enabled
+            else float(max_adv_weight if max_adv_weight is not None else 100.0)
+        )
         self._config: dict[str, Any] = {
             "hidden_dim": int(hidden_dim),
             "diffusion_steps": int(diffusion_steps),
             "reward_weight": float(reward_weight),
             "learning_rate": float(learning_rate),
+            "policy_lr": resolved_policy_lr,
+            "critic_lr": resolved_critic_lr,
+            "value_lr": resolved_value_lr,
             "weight_decay": float(weight_decay),
             "gamma": float(gamma),
+            "tau": float(tau),
             "expectile": float(expectile),
-            "awr_temperature": float(awr_temperature),
-            "max_adv_weight": float(max_adv_weight),
+            "temperature": float(self.temperature),
+            "beta": None if self.beta is None else float(self.beta),
+            "weight_clip_enabled": bool(self.weight_clip_enabled),
+            "weight_clip_max": float(self.weight_clip_max),
+            "utd_ratio": int(self.utd_ratio),
+            "algo_semantics_id": self.algo_semantics_id,
+            # Backward-compat export keys.
+            "awr_temperature": legacy_awr_temperature,
+            "max_adv_weight": legacy_max_adv_weight,
         }
 
     def _to_tensor_obs(self, observations: ObservationBatch) -> dict[str, torch.Tensor]:
@@ -135,6 +187,25 @@ class IDQLAgent(OfflineRLAgent):
             size=(batch_n,),
             device=self.device,
         )
+
+    def _compute_advantage_weights(self, advantage: torch.Tensor) -> torch.Tensor:
+        if self.beta is None:
+            weights = torch.exp(advantage / self.temperature)
+        else:
+            weights = torch.exp(self.beta * advantage)
+        if self.weight_clip_enabled:
+            weights = torch.clamp(weights, min=0.0, max=self.weight_clip_max)
+        # Keep scale stable across batches.
+        return weights / weights.mean().clamp(min=1e-6)
+
+    @torch.no_grad()
+    def _soft_update_target_value(self) -> None:
+        for target_param, param in zip(
+            self.target_value.parameters(),
+            self.value_network.parameters(),
+            strict=True,
+        ):
+            target_param.data.mul_(1.0 - self.tau).add_(param.data, alpha=self.tau)
 
     def _sample_actions(
         self,
@@ -195,7 +266,6 @@ class IDQLAgent(OfflineRLAgent):
         self.policy_network.train()
         self.critic.train()
         self.value_network.train()
-
         for _ in range(local_epochs):
             permutation = torch.randperm(num_samples, device=self.device)
             for start in range(0, num_samples, local_batch_size):
@@ -207,32 +277,33 @@ class IDQLAgent(OfflineRLAgent):
                 done_local = done_tensor[idx]
                 batch_n = int(clean_action.shape[0])
 
-                obs_feat = self.policy_network.encode_obs(batch_obs)
-                obs_feat_detached = obs_feat.detach()
-                with torch.no_grad():
-                    next_feat_detached = self.policy_network.encode_obs(batch_next_obs).detach()
-                    next_v = self.value_network(next_feat_detached)
-                    td_target = reward_local + (1.0 - done_local) * self.gamma * next_v
+                for _ in range(self.utd_ratio):
+                    obs_feat_detached = self.policy_network.encode_obs(batch_obs).detach()
+                    with torch.no_grad():
+                        next_feat_detached = self.policy_network.encode_obs(batch_next_obs).detach()
+                        next_v = self.target_value(next_feat_detached)
+                        td_target = reward_local + (1.0 - done_local) * self.gamma * next_v
 
-                q1_pred, q2_pred = self.critic(obs_feat_detached, clean_action)
-                critic_loss = F.mse_loss(q1_pred, td_target) + F.mse_loss(q2_pred, td_target)
-                self.critic_optimizer.zero_grad(set_to_none=True)
-                critic_loss.backward()
-                self.critic_optimizer.step()
+                    q1_pred, q2_pred = self.critic(obs_feat_detached, clean_action)
+                    critic_loss = F.mse_loss(q1_pred, td_target) + F.mse_loss(q2_pred, td_target)
+                    self.critic_optimizer.zero_grad(set_to_none=True)
+                    critic_loss.backward()
+                    self.critic_optimizer.step()
 
-                with torch.no_grad():
-                    q_min_detached = self.critic.min_q(obs_feat_detached, clean_action)
-                v_pred = self.value_network(obs_feat_detached)
-                diff = q_min_detached - v_pred
-                weight = torch.where(
-                    diff > 0.0,
-                    torch.full_like(diff, self.expectile),
-                    torch.full_like(diff, 1.0 - self.expectile),
-                )
-                value_loss = (weight * diff.pow(2)).mean()
-                self.value_optimizer.zero_grad(set_to_none=True)
-                value_loss.backward()
-                self.value_optimizer.step()
+                    with torch.no_grad():
+                        q_min_detached = self.critic.min_q(obs_feat_detached, clean_action)
+                    v_pred = self.value_network(obs_feat_detached)
+                    diff = q_min_detached - v_pred
+                    expectile_weight = torch.where(
+                        diff > 0.0,
+                        torch.full_like(diff, self.expectile),
+                        torch.full_like(diff, 1.0 - self.expectile),
+                    )
+                    value_loss = (expectile_weight * diff.pow(2)).mean()
+                    self.value_optimizer.zero_grad(set_to_none=True)
+                    value_loss.backward()
+                    self.value_optimizer.step()
+                    self._soft_update_target_value()
 
                 steps = self._sample_training_timesteps(batch_n)
                 alpha = steps.to(dtype=torch.float32).unsqueeze(-1) / float(self.diffusion_steps)
@@ -240,13 +311,14 @@ class IDQLAgent(OfflineRLAgent):
                 noisy_action = torch.sqrt(1.0 - alpha) * clean_action + torch.sqrt(alpha) * noise
                 pred_action = self.policy_network(batch_obs, noisy_action, steps)
 
+                obs_feat_for_actor = self.policy_network.encode_obs(batch_obs)
                 with torch.no_grad():
-                    q_adv = self.critic.min_q(obs_feat, clean_action)
-                    v_adv = self.value_network(obs_feat)
+                    q_adv = self.critic.min_q(obs_feat_for_actor.detach(), clean_action)
+                    v_adv = self.value_network(obs_feat_for_actor.detach())
                     adv = q_adv - v_adv
-                    awr_weight = torch.exp(self.awr_temperature * adv).clamp(max=self.max_adv_weight)
-                    reward_weight = 1.0 + self.reward_weight * torch.relu(reward_local)
-                    sample_weight = awr_weight * reward_weight
+                    awr_weight = self._compute_advantage_weights(adv)
+                    reward_factor = 1.0 + self.reward_weight * torch.relu(reward_local)
+                    sample_weight = awr_weight * reward_factor
 
                 bc_error = ((pred_action - clean_action) ** 2).mean(dim=-1, keepdim=True)
                 actor_loss = (sample_weight * bc_error).mean()
@@ -289,6 +361,7 @@ class IDQLAgent(OfflineRLAgent):
             "policy_network": self.policy_network.state_dict(),
             "critic": self.critic.state_dict(),
             "value_network": self.value_network.state_dict(),
+            "target_value": self.target_value.state_dict(),
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
@@ -296,6 +369,8 @@ class IDQLAgent(OfflineRLAgent):
             self.policy_network.load_state_dict(dict(state["policy_network"]), strict=True)
             self.critic.load_state_dict(dict(state["critic"]), strict=True)
             self.value_network.load_state_dict(dict(state["value_network"]), strict=True)
+            target_state = state.get("target_value", state["value_network"])
+            self.target_value.load_state_dict(dict(target_state), strict=True)
             return
         self.policy_network.load_state_dict(dict(state), strict=True)
 
@@ -306,6 +381,7 @@ class IDQLAgent(OfflineRLAgent):
             {
                 "algorithm": self.key,
                 "config": dict(self._config),
+                "algo_semantics_id": self.algo_semantics_id,
                 "model_state_dict": self.state_dict(),
             },
             output_path,
@@ -340,12 +416,30 @@ class IDQLAgent(OfflineRLAgent):
             diffusion_steps=int(config.get("diffusion_steps", 6)),
             reward_weight=float(config.get("reward_weight", 1.0)),
             learning_rate=float(config.get("learning_rate", 1e-3)),
+            policy_lr=_maybe_float(config.get("policy_lr")),
+            critic_lr=_maybe_float(config.get("critic_lr")),
+            value_lr=_maybe_float(config.get("value_lr")),
             weight_decay=float(config.get("weight_decay", 0.0)),
             gamma=float(config.get("gamma", 0.99)),
+            tau=float(config.get("tau", 0.01)),
             expectile=float(config.get("expectile", 0.7)),
-            awr_temperature=float(config.get("awr_temperature", 3.0)),
-            max_adv_weight=float(config.get("max_adv_weight", 100.0)),
+            temperature=float(config.get("temperature", 1.0)),
+            beta=_maybe_float(config.get("beta")),
+            weight_clip_enabled=bool(config.get("weight_clip_enabled", True)),
+            weight_clip_max=float(config.get("weight_clip_max", config.get("max_adv_weight", 20.0))),
+            utd_ratio=int(config.get("utd_ratio", 1)),
+            awr_temperature=_maybe_float(config.get("awr_temperature")),
+            max_adv_weight=_maybe_float(config.get("max_adv_weight")),
             device=requested_device,
         )
         agent.load_state_dict(state if isinstance(state, Mapping) else {})
         return agent
+
+
+def _maybe_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None

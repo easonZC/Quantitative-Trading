@@ -608,5 +608,5 @@ def test_final_optuna_roster_guard_rejects_algorithm_outside_candidates(tmp_path
         "enabled_non_diffusion": ["sac", "ppo"],
     }
 
-    with pytest.raises(RuntimeError, match="not allowed by conf/exec/rl_candidates.yaml"):
+    with pytest.raises(RuntimeError, match="forbids banned algorithm|not allowed by conf/exec/rl_candidates.yaml"):
         _assert_finalists_use_phase3_roster(finalists, rl_candidates=rl_candidates)

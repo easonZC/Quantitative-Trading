@@ -42,10 +42,11 @@ registry_ids:
     - diffusion_ql
     - dtql
     - idql
+    - idql_mid
     - diffusion_bc_proxy
 ```
 
-> `diffusion_bc_proxy` is marked as `SMOKE_ONLY` and cannot be promoted in REAL mode.
+> `idql_mid` is `SMOKE_ONLY`; `diffusion_bc_proxy` is `BANNED` and cannot enter Phase3.
 
 ## Project Implementation Status (Single Source of Truth)
 
@@ -57,8 +58,9 @@ registry_ids:
 | Encoder | `fallback_gru` | ✅ | `src/models/encoders/gated_conv_gru_encoder.py` | Internal fallback (SMOKE ok; REAL discouraged) |
 | Diffusion RL | `diffusion_ql` | ✅ | `src/rl_agents/diffusion_ql.py` | Repo: `Zhendong-Wang/Diffusion-Policies-for-Offline-RL`; Paper: `arXiv:2208.06193` |
 | Diffusion RL | `dtql` | ✅ | `src/rl_agents/dtql.py` | Repo: `TianyuCodings/Diffusion_Trusted_Q_Learning`; Paper: `arXiv:2405.19690` |
-| Diffusion RL | `diffusion_bc_proxy` | ✅ (SMOKE_ONLY) | `src/rl_agents/diffusion_bc_proxy.py` | Internal smoke proxy; REAL promotion forbidden |
+| Diffusion RL | `diffusion_bc_proxy` | ✅ (BANNED for Phase3) | `src/rl_agents/diffusion_bc_proxy.py` | Internal proxy; Phase3 hard-forbidden |
 | Diffusion RL | `idql` | ✅ | `src/rl_agents/idql.py` | Repo: `philippe-eecs/IDQL`; Paper: `arXiv:2304.10573` |
+| Diffusion RL | `idql_mid` | ✅ (SMOKE_ONLY) | `src/rl_agents/idql_mid.py` | Legacy project-adapted IDQL for regression/smoke only |
 | Diffusion RL | `edp` | ⏳ | `src/rl_agents/edp.py` | (planned; add repo+paper when ready) |
 | Online RL | `sac` | ✅ | `src/policies/sb3_sac.py` | Stable-Baselines3 |
 | Online RL | `ppo` | ✅ | `src/policies/sb3_ppo.py` | Stable-Baselines3 |
@@ -77,7 +79,7 @@ registry_ids:
 |---|---|---|---|
 | diffusion_candidates | `diffusion_q1` | `implemented` | ✅ Alias to `diffusion_ql` (runtime canonical key) |
 | diffusion_candidates | `dtql` | `implemented` | ✅ Official diffusion candidate |
-| diffusion_candidates | `idql` | `planned` | ⏳ Implemented in code, kept planned in roster by default |
+| diffusion_candidates | `idql` | `implemented` | ✅ Official IDQL candidate (Phase3 enabled) |
 | non_diffusion_candidates | `sac` | `implemented` | ✅ Official non-diffusion candidate |
 | non_diffusion_candidates | `ppo` | `implemented` | ✅ Official non-diffusion candidate |
 
@@ -86,7 +88,7 @@ registry_ids:
 - Runtime must load candidates only from `conf/exec/rl_candidates.yaml`.
 - Only keys whose `status` is included in `enabled_statuses` are activated for Phase 3 loops.
 - With current default `enabled_statuses: [implemented]`, active keys are:
-  - `diffusion_q1` (alias to `diffusion_ql`), `dtql`, `sac`, `ppo`
+  - `diffusion_q1` (alias to `diffusion_ql`), `dtql`, `idql`, `sac`, `ppo`
 
 **Hard rule:** Phase 3 “Plug-and-play RL” may only use keys in this official roster. Do not improvise algorithm names in code/config/report.
 

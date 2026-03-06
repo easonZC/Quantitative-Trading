@@ -4,7 +4,7 @@
 本审计覆盖当前项目里实际可用的：
 - Encoder: `tcn`, `patchtst`, `mamba_ssm`（及 `fallback_gru`）
 - Mixer: `attn`, `deepsets`, `none`
-- RL: `sac`, `ppo`, `diffusion_ql`, `dtql`, `idql`（`diffusion_bc_proxy` 作为 smoke-only）
+- RL: `sac`, `ppo`, `diffusion_ql`, `dtql`, `idql`, `idql_mid`（`diffusion_bc_proxy` 已禁用）
 
 审计目标：对照 `docs/MODEL_ZOO.md` 与官方论文/官方仓库实现，判断“是否同一类算法、是否有关键偏差、偏差风险”。
 
@@ -32,8 +32,9 @@
 - `sac/ppo`: **高对齐**（直接封装 SB3 加载与预测）。
 - `diffusion_ql`: **中对齐**（核心是 diffusion actor + Q-learning + BC 组合；但训练数据/训练流程是项目化简版）。
 - `dtql`: **中对齐**（在 `DiffusionQL` 基础上加入 trust regularization；与论文完整训练细节仍有差距）。
-- `idql`: **中对齐**（已实现 expectile value + advantage-weighted actor；仍是工程化简版，不是官方 JAX 全细节逐项复刻）。
-- `diffusion_bc_proxy`: **低对齐（故意）**，是内部 smoke 代理，不应当作为官方算法替代。
+- `idql`: **高对齐**（official-faithful 路线：expectile value、advantage-weighted actor、weight clip、语义ID可审计）。
+- `idql_mid`: **smoke-only**（保留旧工程版用于回归/烟测，不进入 Phase3）。
+- `diffusion_bc_proxy`: **banned**（禁止进入 Phase3）。
 
 ## 3. 逐项审计
 
@@ -94,19 +95,23 @@
 - 差异点：
   - 与 [R10][R11] 完整论文/官方实验设置相比，当前实现是“核心思想映射版”，不是逐模块 1:1 复刻。
 
-### 3.8 IDQL（本次新增真实实现）
+### 3.8 IDQL（`idql`，官方高对齐）
 - 本地实现证据：
-  - `src/rl_agents/idql.py:223-235`（expectile value update）
-  - `src/rl_agents/idql.py:243-253`（advantage-weighted actor）
-  - `src/rl_agents/idql.py:41-123`（关键超参与网络定义）
-- 对齐判断：中。
+  - `src/rl_agents/idql.py`（expectile value regression）
+  - `src/rl_agents/idql.py`（advantage-weighted actor update）
+  - `src/rl_agents/idql.py`（weight clip / 语义ID / 可审计配置字段）
+- 对齐判断：高。
 - 与 [R12][R13] 对比：
-  - 已覆盖 IDQL 核心思想（expectile + advantage weighting + diffusion actor）。
-  - 仍有工程化简化（例如部分训练细节/分支未逐项复刻官方 JAX 实验脚本）。
+  - 已按本项目约束对齐 IDQL 核心语义：`expectile`、`exp(A/temperature)`（兼容 beta）、`weight_clip`。
+  - 报告口径固定写入：`algo_semantics_id=idql_official_v1`。
 
-### 3.9 diffusion_bc_proxy
+### 3.9 IDQL 中对齐回归版本（`idql_mid`）
+- 本地实现证据：`src/rl_agents/idql_mid.py`
+- 结论：保留旧工程实现用于回归/烟测，不参与 Phase3 排名与正式训练。
+
+### 3.10 diffusion_bc_proxy
 - 本地实现证据：`src/rl_agents/diffusion_bc_proxy.py`
-- 结论：内部 smoke-only 代理，不能等价官方算法；保留仅用于历史兼容/快速烟测。
+- 结论：`banned`，Phase3 代码层面硬拒绝。
 
 ## 4. 与 MODEL_ZOO 一致性
 - `docs/MODEL_ZOO.md` 的 machine-readable registry 已补齐 `idql`。

@@ -72,6 +72,8 @@ RL_AGENT_REGISTRY: dict[str, str] = {
     "diffusion_ql": "diffusion_ql",
     "dtql": "dtql",
     "idql": "idql",
+    "idql_mid": "idql_mid",
+    "idql_project": "idql_mid",
     "diffusion_bc_proxy": "diffusion_bc_proxy",
 }
 
@@ -82,6 +84,7 @@ STRUCTURAL_ALGORITHM_OFFSETS: dict[str, int] = {
     "dtql": 4,
     "idql": 5,
     "diffusion_bc_proxy": 6,
+    "idql_mid": 7,
 }
 
 DIFFUSION_ALGORITHM_KEYS: set[str] = {
@@ -89,6 +92,7 @@ DIFFUSION_ALGORITHM_KEYS: set[str] = {
     "diffusion_ql",
     "dtql",
     "idql",
+    "idql_mid",
     "edp",
     "diffusion_bc_proxy",
     "diffusion_ql_proxy",
@@ -97,12 +101,58 @@ DIFFUSION_ALGORITHM_KEYS: set[str] = {
 SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS: set[str] = {
     "diffusion_bc_proxy",
     "diffusion_ql_proxy",
+    "idql_mid",
 }
 
 PHASE3_TOP_K_DIFFUSION = 2
 PHASE3_TOP_K_NON_DIFFUSION = 2
 PHASE4_REAL_BLIND_START_DATE = "2024-01-01"
 PHASE4_REAL_BLIND_END_DATE = "2026-02-20"
+MODEL_ALIGNMENT_CONFIG_PATH = PROJECT_ROOT / "conf/model_alignment.yaml"
+DEFAULT_DATA_MODE = "rollout_dataset"
+DEFAULT_EVAL_PROTOCOL_ID = "v1"
+
+ALIGNMENT_TIER_VALUES: set[str] = {
+    "high",
+    "mid",
+    "low",
+    "smoke",
+    "banned",
+}
+IMPL_MODE_VALUES: set[str] = {
+    "official-faithful",
+    "project-adapted",
+}
+
+_ALIGNMENT_KEY_ALIASES: dict[str, dict[str, str]] = {
+    "encoders": {
+        "tcn": "tcn",
+        "mamba": "mamba",
+        "mamba_ssm": "mamba",
+        "fallback_gru": "mamba",
+        "patchtst": "patchtst",
+        "patch_tst": "patchtst",
+    },
+    "mixers": {
+        "none": "none",
+        "attn": "attn",
+        "attention": "attn",
+        "deepsets": "deepsets",
+        "deep_sets": "deepsets",
+    },
+    "rl_agents": {
+        "sac": "sac",
+        "ppo": "ppo",
+        "diffusion_q1": "diffusion_ql",
+        "diffusion_ql": "diffusion_ql",
+        "dtql": "dtql",
+        "idql": "idql",
+        "idql_mid": "idql_mid",
+        "diffusion_bc_proxy": "diffusion_bc_proxy",
+    },
+}
+
+_MODEL_ALIGNMENT_CACHE: dict[str, Any] | None = None
 
 
 def _resolve_project_path(path_like: str | Path) -> Path:
@@ -140,6 +190,244 @@ def get_runtime_registry_ids() -> dict[str, set[str]]:
         "mapping": set(EXECUTION_MAPPING_REGISTRY.values()),
         "rl_agent": set(RL_AGENT_REGISTRY.values()),
     }
+
+
+def _normalize_alignment_key(value: Any) -> str:
+    return str(value).strip().lower().replace("-", "_")
+
+
+def _resolve_alignment_key(*, section: str, key: Any) -> str:
+    normalized = _normalize_alignment_key(key)
+    aliases = _ALIGNMENT_KEY_ALIASES.get(section, {})
+    return aliases.get(normalized, normalized)
+
+
+def _load_model_alignment_registry(*, force_reload: bool = False) -> dict[str, Any]:
+    global _MODEL_ALIGNMENT_CACHE
+
+    if _MODEL_ALIGNMENT_CACHE is not None and not force_reload:
+        return _MODEL_ALIGNMENT_CACHE
+
+    if not MODEL_ALIGNMENT_CONFIG_PATH.exists():
+        raise FileNotFoundError(f"Model alignment config does not exist: {MODEL_ALIGNMENT_CONFIG_PATH}")
+
+    with MODEL_ALIGNMENT_CONFIG_PATH.open("r", encoding="utf-8") as fp:
+        raw_payload = yaml.safe_load(fp) or {}
+    if not isinstance(raw_payload, dict):
+        raise ValueError(f"Invalid model alignment payload: {MODEL_ALIGNMENT_CONFIG_PATH}")
+
+    normalized_payload: dict[str, Any] = {
+        "_path": str(MODEL_ALIGNMENT_CONFIG_PATH),
+        "encoders": {},
+        "mixers": {},
+        "rl_agents": {},
+    }
+    for section in ("encoders", "mixers", "rl_agents"):
+        section_payload = raw_payload.get(section, {})
+        if not isinstance(section_payload, dict):
+            raise ValueError(f"model_alignment.{section} must be a mapping.")
+
+        normalized_section: dict[str, dict[str, str]] = {}
+        for raw_key, raw_value in section_payload.items():
+            if not isinstance(raw_value, dict):
+                raise ValueError(f"model_alignment.{section}.{raw_key} must be a mapping.")
+            canonical_key = _resolve_alignment_key(section=section, key=raw_key)
+            alignment_tier = str(raw_value.get("alignment_tier", "low")).strip().lower()
+            if alignment_tier not in ALIGNMENT_TIER_VALUES:
+                raise ValueError(
+                    f"model_alignment.{section}.{raw_key}.alignment_tier must be one of "
+                    f"{sorted(ALIGNMENT_TIER_VALUES)}, got {alignment_tier!r}.",
+                )
+            impl_mode = str(raw_value.get("impl_mode", "project-adapted")).strip().lower()
+            if impl_mode not in IMPL_MODE_VALUES:
+                raise ValueError(
+                    f"model_alignment.{section}.{raw_key}.impl_mode must be one of "
+                    f"{sorted(IMPL_MODE_VALUES)}, got {impl_mode!r}.",
+                )
+            impl_mode_version = str(raw_value.get("impl_mode_version", "unknown")).strip()
+            if not impl_mode_version:
+                impl_mode_version = "unknown"
+            normalized_section[canonical_key] = {
+                "alignment_tier": alignment_tier,
+                "impl_mode": impl_mode,
+                "impl_mode_version": impl_mode_version,
+            }
+        normalized_payload[section] = normalized_section
+
+    _MODEL_ALIGNMENT_CACHE = normalized_payload
+    return normalized_payload
+
+
+def _get_alignment_entry(
+    *,
+    section: str,
+    key: Any,
+    alignment_registry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    registry = _load_model_alignment_registry() if alignment_registry is None else alignment_registry
+    canonical_key = _resolve_alignment_key(section=section, key=key)
+    section_payload = registry.get(section, {})
+    if not isinstance(section_payload, dict):
+        section_payload = {}
+    entry = section_payload.get(canonical_key)
+    if not isinstance(entry, dict):
+        entry = {
+            "alignment_tier": "low",
+            "impl_mode": "project-adapted",
+            "impl_mode_version": "unknown",
+        }
+    payload = dict(entry)
+    payload["resolved_key"] = canonical_key
+    return payload
+
+
+def _build_alignment_metadata(
+    *,
+    algorithm: str,
+    temporal: str,
+    mixer: str,
+    alignment_registry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    registry = _load_model_alignment_registry() if alignment_registry is None else alignment_registry
+    algo_entry = _get_alignment_entry(
+        section="rl_agents",
+        key=algorithm,
+        alignment_registry=registry,
+    )
+    encoder_entry = _get_alignment_entry(
+        section="encoders",
+        key=temporal,
+        alignment_registry=registry,
+    )
+    mixer_entry = _get_alignment_entry(
+        section="mixers",
+        key=mixer,
+        alignment_registry=registry,
+    )
+    return {
+        "algo_key": str(algo_entry["resolved_key"]),
+        "encoder_key": str(encoder_entry["resolved_key"]),
+        "mixer_key": str(mixer_entry["resolved_key"]),
+        "alignment_tier": str(algo_entry["alignment_tier"]),
+        "impl_mode": str(algo_entry["impl_mode"]),
+        "impl_mode_version": str(algo_entry["impl_mode_version"]),
+        "alignment": {
+            "algo": algo_entry,
+            "encoder": encoder_entry,
+            "mixer": mixer_entry,
+        },
+    }
+
+
+def _build_report_runtime_metadata(
+    *,
+    manifest: dict[str, Any],
+    data_mode: str = DEFAULT_DATA_MODE,
+    eval_protocol_id: str = DEFAULT_EVAL_PROTOCOL_ID,
+) -> dict[str, Any]:
+    return {
+        "data_mode": str(data_mode),
+        "eval_protocol_id": str(eval_protocol_id),
+        "seed": int(manifest.get("seed", 0)),
+        "git_sha": str(manifest.get("git_sha", "unknown")),
+        "config_hash": str(manifest.get("config_hash", "unknown")),
+    }
+
+
+def _resolve_temporal_mixer(
+    *,
+    variant: MatrixVariant | str | None = None,
+    temporal: str | None = None,
+    mixer: str | None = None,
+) -> tuple[str, str]:
+    if temporal is not None and mixer is not None:
+        return str(temporal), str(mixer)
+    if isinstance(variant, MatrixVariant):
+        return str(variant.temporal), str(variant.mixer)
+    if isinstance(variant, str) and variant:
+        try:
+            parsed_temporal, parsed_mixer, _ = _parse_variant_signature(variant)
+            return parsed_temporal, parsed_mixer
+        except Exception:
+            pass
+    return str(temporal or "unknown"), str(mixer or "unknown")
+
+
+def _resolve_algo_semantics_id(algorithm: str) -> str:
+    normalized = _normalize_algorithm_name(algorithm)
+    known = {
+        "sac": "sac_sb3_v1",
+        "ppo": "ppo_sb3_v1",
+        "diffusion_ql": "diffusion_ql_v1",
+        "dtql": "dtql_v1",
+        "idql": "idql_official_v1",
+        "idql_mid": "idql_mid_project_v1",
+        "diffusion_bc_proxy": "diffusion_bc_proxy_v1",
+    }
+    return known.get(normalized, f"{normalized}_v1")
+
+
+def _with_report_identity(
+    payload: dict[str, Any],
+    *,
+    manifest: dict[str, Any],
+    algorithm: str,
+    variant: MatrixVariant | str | None = None,
+    temporal: str | None = None,
+    mixer: str | None = None,
+    alignment_registry: dict[str, Any] | None = None,
+    data_mode: str = DEFAULT_DATA_MODE,
+    eval_protocol_id: str = DEFAULT_EVAL_PROTOCOL_ID,
+) -> dict[str, Any]:
+    resolved_temporal, resolved_mixer = _resolve_temporal_mixer(
+        variant=variant,
+        temporal=temporal,
+        mixer=mixer,
+    )
+    enriched = dict(payload)
+    enriched.update(
+        _build_alignment_metadata(
+            algorithm=str(algorithm),
+            temporal=resolved_temporal,
+            mixer=resolved_mixer,
+            alignment_registry=alignment_registry,
+        ),
+    )
+    enriched.update(
+        _build_report_runtime_metadata(
+            manifest=manifest,
+            data_mode=data_mode,
+            eval_protocol_id=eval_protocol_id,
+        ),
+    )
+    enriched.setdefault("algo_semantics_id", _resolve_algo_semantics_id(str(algorithm)))
+    return enriched
+
+
+def _enforce_phase3_alignment_gate(
+    *,
+    algorithm: str,
+    stage_name: str,
+    alignment_registry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    entry = _get_alignment_entry(
+        section="rl_agents",
+        key=algorithm,
+        alignment_registry=alignment_registry,
+    )
+    tier = str(entry.get("alignment_tier", "low")).strip().lower()
+    resolved = str(entry.get("resolved_key", _normalize_algorithm_name(algorithm)))
+    if tier == "banned":
+        raise RuntimeError(
+            f"{stage_name} forbids banned algorithm: {resolved}. "
+            "Check conf/model_alignment.yaml alignment_tier.",
+        )
+    if tier == "smoke":
+        raise RuntimeError(
+            f"{stage_name} forbids smoke-tier algorithm: {resolved}. "
+            "Smoke-tier algorithms are only allowed in validate/dry-run scripts.",
+        )
+    return entry
 
 
 @dataclass(frozen=True)
@@ -2259,6 +2547,26 @@ def _build_offline_diffusion_policy_from_checkpoint(
         init_kwargs["bc_weight"] = float(config.get("bc_weight", 1.0))
     if normalized_algorithm == "idql":
         init_kwargs["gamma"] = float(config.get("gamma", 0.99))
+        init_kwargs["tau"] = float(config.get("tau", 0.01))
+        init_kwargs["expectile"] = float(config.get("expectile", 0.7))
+        init_kwargs["temperature"] = float(config.get("temperature", 1.0))
+        if config.get("beta") is not None:
+            init_kwargs["beta"] = float(config["beta"])
+        init_kwargs["weight_clip_enabled"] = bool(config.get("weight_clip_enabled", True))
+        init_kwargs["weight_clip_max"] = float(config.get("weight_clip_max", 20.0))
+        init_kwargs["utd_ratio"] = int(config.get("utd_ratio", 1))
+        if config.get("policy_lr") is not None:
+            init_kwargs["policy_lr"] = float(config["policy_lr"])
+        if config.get("critic_lr") is not None:
+            init_kwargs["critic_lr"] = float(config["critic_lr"])
+        if config.get("value_lr") is not None:
+            init_kwargs["value_lr"] = float(config["value_lr"])
+        if config.get("awr_temperature") is not None:
+            init_kwargs["awr_temperature"] = float(config["awr_temperature"])
+        if config.get("max_adv_weight") is not None:
+            init_kwargs["max_adv_weight"] = float(config["max_adv_weight"])
+    if normalized_algorithm == "idql_mid":
+        init_kwargs["gamma"] = float(config.get("gamma", 0.99))
         init_kwargs["expectile"] = float(config.get("expectile", 0.7))
         init_kwargs["awr_temperature"] = float(config.get("awr_temperature", 3.0))
         init_kwargs["max_adv_weight"] = float(config.get("max_adv_weight", 100.0))
@@ -2732,6 +3040,30 @@ def _build_metrics_payload_from_folds(
         )
         if value is not None
     ]
+    action_entropy_values = [
+        value
+        for value in (
+            _to_optional_float(item.get("action_entropy"))
+            for item in metrics_by_fold
+        )
+        if value is not None
+    ]
+    cash_ratio_values = [
+        value
+        for value in (
+            _to_optional_float(item.get("cash_ratio"))
+            for item in metrics_by_fold
+        )
+        if value is not None
+    ]
+    max_weight_values = [
+        value
+        for value in (
+            _to_optional_float(item.get("max_weight"))
+            for item in metrics_by_fold
+        )
+        if value is not None
+    ]
     metrics_agg = {
         "n_folds": len(metrics_by_fold),
         "val_sharpe_mean": float(np.mean(sharpe_values)),
@@ -2740,6 +3072,11 @@ def _build_metrics_payload_from_folds(
             None if not max_drawdown_values else float(np.mean(max_drawdown_values))
         ),
         "turnover_mean": None if not turnover_values else float(np.mean(turnover_values)),
+        "action_entropy_mean": (
+            None if not action_entropy_values else float(np.mean(action_entropy_values))
+        ),
+        "cash_ratio_mean": None if not cash_ratio_values else float(np.mean(cash_ratio_values)),
+        "max_weight_mean": None if not max_weight_values else float(np.mean(max_weight_values)),
     }
     val_score = float(metrics_agg["val_sharpe_mean"])
     return metrics_agg, val_score
@@ -2765,6 +3102,9 @@ def _evaluate_policy_with_validation_folds(
                 "total_return": float(metrics["total_return"]),
                 "max_drawdown": float(metrics["max_drawdown"]),
                 "turnover": float(metrics["turnover"]),
+                "action_entropy": float(metrics.get("action_entropy", 0.0)),
+                "cash_ratio": float(metrics.get("cash_ratio", 0.0)),
+                "max_weight": float(metrics.get("max_weight", 0.0)),
             },
         ]
         metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
@@ -2790,6 +3130,9 @@ def _evaluate_policy_with_validation_folds(
                 "total_return": float(fold_metrics["total_return"]),
                 "max_drawdown": float(fold_metrics["max_drawdown"]),
                 "turnover": float(fold_metrics["turnover"]),
+                "action_entropy": float(fold_metrics.get("action_entropy", 0.0)),
+                "cash_ratio": float(fold_metrics.get("cash_ratio", 0.0)),
+                "max_weight": float(fold_metrics.get("max_weight", 0.0)),
             },
         )
 
@@ -3405,14 +3748,30 @@ def _build_temporal_encoder(
         return encoder
     if temporal_name == "PatchTST":
         patch_cfg = dict(model_cfg.get("patchtst", {}))
+        n_layers = int(patch_cfg.get("n_layers", patch_cfg.get("num_layers", 2)))
+        attn_dropout = float(patch_cfg.get("attn_dropout", patch_cfg.get("dropout", 0.1)))
+        fc_dropout = float(
+            patch_cfg.get(
+                "fc_dropout",
+                patch_cfg.get("head_dropout", patch_cfg.get("dropout", 0.1)),
+            ),
+        )
         return PatchTSTTemporalEncoder(
             input_features=input_features,
             d_model=int(patch_cfg.get("d_model", 64)),
             patch_len=int(patch_cfg.get("patch_len", 4)),
             stride=int(patch_cfg.get("stride", 4)),
             n_heads=int(patch_cfg.get("n_heads", 4)),
-            num_layers=int(patch_cfg.get("num_layers", 2)),
-            dropout=float(patch_cfg.get("dropout", 0.1)),
+            n_layers=n_layers,
+            d_ff_ratio=float(patch_cfg.get("d_ff_ratio", 4.0)),
+            attn_dropout=attn_dropout,
+            fc_dropout=fc_dropout,
+            norm_type=str(patch_cfg.get("norm_type", "layernorm")),
+            norm_first=bool(patch_cfg.get("norm_first", True)),
+            pooling_strategy=str(patch_cfg.get("pooling_strategy", "cls")),
+            revin_enabled=bool(patch_cfg.get("revin_enabled", True)),
+            revin_affine=bool(patch_cfg.get("revin_affine", True)),
+            revin_eps=float(patch_cfg.get("revin_eps", 1e-5)),
             max_patches=int(patch_cfg.get("max_patches", 64)),
         )
     raise ValueError(f"Unsupported temporal encoder: {temporal_name}")
@@ -3501,6 +3860,9 @@ def _evaluate_matrix_policy(
         nav_end = nav_start
         nav_series = [nav_start]
         turnover_ratios: list[float] = []
+        action_entropy_values: list[float] = []
+        cash_ratio_values: list[float] = []
+        max_weight_values: list[float] = []
 
         while True:
             action, _ = model.predict(obs, deterministic=True)
@@ -3512,6 +3874,19 @@ def _evaluate_matrix_policy(
             nav_end = float(info["nav"])
             nav_series.append(nav_end)
             turnover_ratios.append(float(info.get("turnover_ratio", 0.0)))
+            w_target = np.asarray(info.get("w_target", []), dtype=np.float64).reshape(-1)
+            if w_target.size >= 2:
+                weights = np.clip(w_target, 0.0, np.inf)
+                total = float(weights.sum())
+                if total <= 1e-12:
+                    probs = np.full_like(weights, 1.0 / float(weights.shape[0]))
+                else:
+                    probs = np.clip(weights / total, 1e-12, 1.0)
+                    probs = probs / float(probs.sum())
+                action_entropy_values.append(float(-(probs * np.log(probs)).sum()))
+                cash_ratio_values.append(float(np.clip(w_target[-1], 0.0, 1.0)))
+                if w_target.shape[0] > 1:
+                    max_weight_values.append(float(np.max(np.clip(w_target[:-1], 0.0, 1.0))))
             if terminated or truncated:
                 break
     finally:
@@ -3521,12 +3896,18 @@ def _evaluate_matrix_policy(
     total_return = float(nav_end / max(nav_start, 1e-12) - 1.0)
     max_drawdown = _compute_max_drawdown(np.asarray(nav_series, dtype=np.float64))
     turnover = float(np.mean(turnover_ratios)) if turnover_ratios else 0.0
+    action_entropy = float(np.mean(action_entropy_values)) if action_entropy_values else 0.0
+    cash_ratio = float(np.mean(cash_ratio_values)) if cash_ratio_values else 0.0
+    max_weight = float(np.mean(max_weight_values)) if max_weight_values else 0.0
     eval_total_sec = time.perf_counter() - eval_started_at
     return {
         "val_sharpe": float(val_sharpe),
         "total_return": float(total_return),
         "max_drawdown": float(max_drawdown),
         "turnover": float(turnover),
+        "action_entropy": float(action_entropy),
+        "cash_ratio": float(cash_ratio),
+        "max_weight": float(max_weight),
         "eval_total_sec": float(eval_total_sec),
         "env_step_sec_total": float(env_step_sec_total),
         "env_step_count": float(env_step_count),
@@ -4434,20 +4815,27 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
             by_variant[signature] = result
 
     best_overall = max(ranking_results, key=lambda x: x.val_sharpe)
+    alignment_registry = _load_model_alignment_registry()
     leaderboard = [
-        {
-            "variant": item.variant.signature,
-            "seed": item.seed,
-            "logit_scale": item.logit_scale,
-            "cash_scale": item.cash_scale,
-            "val_sharpe": item.val_sharpe,
-            "total_return": item.total_return,
-            "metrics_by_fold": item.metrics_by_fold,
-            "metrics_agg": item.metrics_agg,
-            "val_score": item.val_score,
-            "deploy_trained": bool(item.deploy_trained),
-            "checkpoint_path": str(item.checkpoint_path),
-        }
+        _with_report_identity(
+            {
+                "variant": item.variant.signature,
+                "seed": item.seed,
+                "logit_scale": item.logit_scale,
+                "cash_scale": item.cash_scale,
+                "val_sharpe": item.val_sharpe,
+                "total_return": item.total_return,
+                "metrics_by_fold": item.metrics_by_fold,
+                "metrics_agg": item.metrics_agg,
+                "val_score": item.val_score,
+                "deploy_trained": bool(item.deploy_trained),
+                "checkpoint_path": str(item.checkpoint_path),
+            },
+            manifest=manifest,
+            algorithm="sac",
+            variant=item.variant,
+            alignment_registry=alignment_registry,
+        )
         for item in sorted(by_variant.values(), key=lambda x: x.val_sharpe, reverse=True)
     ]
 
@@ -4489,6 +4877,8 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
     report_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
+        "report_runtime": _build_report_runtime_metadata(manifest=manifest),
+        "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "n_variants": len(variants),
         "n_trials": len(ranking_results),
         "n_trials_total": len(all_results),
@@ -4532,6 +4922,13 @@ def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
         },
         "leaderboard": leaderboard,
     }
+    report_payload["best_overall"] = _with_report_identity(
+        dict(report_payload["best_overall"]),
+        manifest=manifest,
+        algorithm="sac",
+        variant=best_overall.variant,
+        alignment_registry=alignment_registry,
+    )
 
     report_path = run_dir / "matrix_report.json"
     with report_path.open("w", encoding="utf-8") as fp:
@@ -4857,6 +5254,7 @@ def _normalize_algorithm_name(name: str) -> str:
         "diffusion_ql_proxy": "diffusion_bc_proxy",
         "diffusionbcproxy": "diffusion_bc_proxy",
         "diffusion_bc": "diffusion_bc_proxy",
+        "idql_project": "idql_mid",
     }
     canonical = aliases.get(normalized, normalized)
     return RL_AGENT_REGISTRY.get(canonical, canonical)
@@ -4945,8 +5343,34 @@ def _build_temporal_trial_space(
         patch_lens = [int(v) for v in patch_cfg.get("patch_len", [8, 16, 32])]
         stride_ratios = [float(v) for v in patch_cfg.get("stride_ratio", [0.25, 0.5, 1.0])]
         d_models = [int(v) for v in patch_cfg.get("d_model", [64, 128, 256])]
-        num_layers = [int(v) for v in patch_cfg.get("num_layers", [2, 3, 4])]
-        dropouts = [float(v) for v in patch_cfg.get("dropout", [0.05, 0.15, 0.25])]
+        num_layers = [
+            int(v)
+            for v in patch_cfg.get(
+                "n_layers",
+                patch_cfg.get("num_layers", [2, 3, 4]),
+            )
+        ]
+        attn_dropouts = [
+            float(v)
+            for v in patch_cfg.get(
+                "attn_dropout",
+                patch_cfg.get("dropout", [0.05, 0.15, 0.25]),
+            )
+        ]
+        fc_dropouts = [
+            float(v)
+            for v in patch_cfg.get(
+                "fc_dropout",
+                patch_cfg.get("head_dropout", patch_cfg.get("dropout", [0.05, 0.15, 0.25])),
+            )
+        ]
+        d_ff_ratios = [float(v) for v in _as_list(patch_cfg.get("d_ff_ratio", [4.0]))]
+        norm_types = [str(v) for v in _as_list(patch_cfg.get("norm_type", ["layernorm"]))]
+        norm_first_values = [bool(v) for v in _as_list(patch_cfg.get("norm_first", [True]))]
+        pooling_values = [str(v) for v in _as_list(patch_cfg.get("pooling_strategy", ["cls"]))]
+        revin_enabled_values = [bool(v) for v in _as_list(patch_cfg.get("revin_enabled", [True]))]
+        revin_affine_values = [bool(v) for v in _as_list(patch_cfg.get("revin_affine", [True]))]
+        revin_eps_values = [float(v) for v in _as_list(patch_cfg.get("revin_eps", [1e-5]))]
         default_heads_map = {64: [4, 8], 128: [8, 16], 256: [8, 16]}
         raw_heads_map = patch_cfg.get("n_heads_by_d_model", default_heads_map)
         heads_map: dict[int, list[int]] = {}
@@ -4958,12 +5382,34 @@ def _build_temporal_trial_space(
                 heads_map[d_model] = [int(value)]
 
         combos: list[dict[str, Any]] = []
-        for patch_len, ratio, d_model, depth, dropout in itertools.product(
+        for (
+            patch_len,
+            ratio,
+            d_model,
+            depth,
+            attn_dropout,
+            fc_dropout,
+            d_ff_ratio,
+            norm_type,
+            norm_first,
+            pooling_strategy,
+            revin_enabled,
+            revin_affine,
+            revin_eps,
+        ) in itertools.product(
             patch_lens,
             stride_ratios,
             d_models,
             num_layers,
-            dropouts,
+            attn_dropouts,
+            fc_dropouts,
+            d_ff_ratios,
+            norm_types,
+            norm_first_values,
+            pooling_values,
+            revin_enabled_values,
+            revin_affine_values,
+            revin_eps_values,
         ):
             stride = max(1, int(round(patch_len * ratio)))
             head_choices = heads_map.get(d_model, [h for h in (4, 8, 16) if d_model % h == 0])
@@ -4977,7 +5423,17 @@ def _build_temporal_trial_space(
                         "d_model": d_model,
                         "n_heads": int(n_heads),
                         "num_layers": depth,
-                        "dropout": dropout,
+                        "n_layers": depth,
+                        "dropout": float(attn_dropout),
+                        "attn_dropout": float(attn_dropout),
+                        "fc_dropout": float(fc_dropout),
+                        "d_ff_ratio": float(d_ff_ratio),
+                        "norm_type": str(norm_type),
+                        "norm_first": bool(norm_first),
+                        "pooling_strategy": str(pooling_strategy),
+                        "revin_enabled": bool(revin_enabled),
+                        "revin_affine": bool(revin_affine),
+                        "revin_eps": float(revin_eps),
                     },
                 )
         return combos
@@ -5162,14 +5618,42 @@ def _apply_structural_overrides(
         model_cfg["mamba"] = mamba_cfg
     elif variant.temporal == "PatchTST":
         patch_cfg = dict(model_cfg.get("patchtst", {}))
+        n_layers = int(temporal_override.get("n_layers", temporal_override.get("num_layers", 2)))
+        attn_dropout = float(
+            temporal_override.get(
+                "attn_dropout",
+                temporal_override.get("dropout", patch_cfg.get("attn_dropout", patch_cfg.get("dropout", 0.1))),
+            ),
+        )
+        fc_dropout = float(
+            temporal_override.get(
+                "fc_dropout",
+                temporal_override.get(
+                    "head_dropout",
+                    patch_cfg.get("fc_dropout", patch_cfg.get("head_dropout", patch_cfg.get("dropout", 0.1))),
+                ),
+            ),
+        )
         patch_cfg.update(
             {
                 "patch_len": int(temporal_override["patch_len"]),
                 "stride": int(temporal_override["stride"]),
                 "d_model": int(temporal_override["d_model"]),
                 "n_heads": int(temporal_override["n_heads"]),
-                "num_layers": int(temporal_override["num_layers"]),
-                "dropout": float(temporal_override["dropout"]),
+                "num_layers": n_layers,
+                "n_layers": n_layers,
+                "dropout": attn_dropout,
+                "attn_dropout": attn_dropout,
+                "fc_dropout": fc_dropout,
+                "d_ff_ratio": float(temporal_override.get("d_ff_ratio", patch_cfg.get("d_ff_ratio", 4.0))),
+                "norm_type": str(temporal_override.get("norm_type", patch_cfg.get("norm_type", "layernorm"))),
+                "norm_first": bool(temporal_override.get("norm_first", patch_cfg.get("norm_first", True))),
+                "pooling_strategy": str(
+                    temporal_override.get("pooling_strategy", patch_cfg.get("pooling_strategy", "cls")),
+                ),
+                "revin_enabled": bool(temporal_override.get("revin_enabled", patch_cfg.get("revin_enabled", True))),
+                "revin_affine": bool(temporal_override.get("revin_affine", patch_cfg.get("revin_affine", True))),
+                "revin_eps": float(temporal_override.get("revin_eps", patch_cfg.get("revin_eps", 1e-5))),
             },
         )
         model_cfg["patchtst"] = patch_cfg
@@ -6003,10 +6487,24 @@ def _run_single_diffusion_trial(
     q_weight = float(diffusion_cfg.get("q_weight", 1.0))
     bc_weight = float(diffusion_cfg.get("bc_weight", 1.0))
     expectile = float(diffusion_cfg.get("expectile", 0.7))
+    temperature = float(diffusion_cfg.get("temperature", 1.0))
+    beta = _to_optional_float(diffusion_cfg.get("beta"))
+    policy_lr = _to_optional_float(diffusion_cfg.get("policy_lr"))
+    critic_lr = _to_optional_float(diffusion_cfg.get("critic_lr"))
+    value_lr = _to_optional_float(diffusion_cfg.get("value_lr"))
+    weight_clip_enabled = bool(diffusion_cfg.get("weight_clip_enabled", True))
+    weight_clip_max = float(diffusion_cfg.get("weight_clip_max", diffusion_cfg.get("max_adv_weight", 20.0)))
+    utd_ratio = max(1, int(diffusion_cfg.get("utd_ratio", diffusion_cfg.get("update_to_data_ratio", 1))))
+    guidance_scale = _to_optional_float(diffusion_cfg.get("guidance_scale"))
     awr_temperature = float(diffusion_cfg.get("awr_temperature", 3.0))
     max_adv_weight = float(diffusion_cfg.get("max_adv_weight", 100.0))
     trust_region_weight = float(diffusion_cfg.get("trust_region_weight", 0.5))
     trust_noise_std = float(diffusion_cfg.get("trust_noise_std", 0.05))
+    algo_semantics_id = _resolve_algo_semantics_id(normalized_algorithm)
+
+    resolved_policy_lr = float(policy_lr if policy_lr is not None else learning_rate)
+    resolved_critic_lr = float(critic_lr if critic_lr is not None else learning_rate)
+    resolved_value_lr = float(value_lr if value_lr is not None else resolved_critic_lr)
 
     def _build_dataset_path(dataset_tag: str) -> Path:
         safe_tag = "".join(ch if ch.isalnum() else "_" for ch in str(dataset_tag)).strip("_")
@@ -6077,6 +6575,23 @@ def _run_single_diffusion_trial(
             agent_kwargs["bc_weight"] = bc_weight
         if normalized_algorithm == "idql":
             agent_kwargs["gamma"] = gamma
+            agent_kwargs["tau"] = tau
+            agent_kwargs["expectile"] = expectile
+            agent_kwargs["temperature"] = temperature
+            agent_kwargs["weight_clip_enabled"] = weight_clip_enabled
+            agent_kwargs["weight_clip_max"] = weight_clip_max
+            agent_kwargs["utd_ratio"] = utd_ratio
+            agent_kwargs["policy_lr"] = resolved_policy_lr
+            agent_kwargs["critic_lr"] = resolved_critic_lr
+            agent_kwargs["value_lr"] = resolved_value_lr
+            if beta is not None:
+                agent_kwargs["beta"] = beta
+            if _to_optional_float(diffusion_cfg.get("awr_temperature")) is not None:
+                agent_kwargs["awr_temperature"] = float(awr_temperature)
+            if _to_optional_float(diffusion_cfg.get("max_adv_weight")) is not None:
+                agent_kwargs["max_adv_weight"] = float(max_adv_weight)
+        if normalized_algorithm == "idql_mid":
+            agent_kwargs["gamma"] = gamma
             agent_kwargs["expectile"] = expectile
             agent_kwargs["awr_temperature"] = awr_temperature
             agent_kwargs["max_adv_weight"] = max_adv_weight
@@ -6121,6 +6636,9 @@ def _run_single_diffusion_trial(
                     "total_return": float(fold_metrics["total_return"]),
                     "max_drawdown": float(fold_metrics["max_drawdown"]),
                     "turnover": float(fold_metrics["turnover"]),
+                    "action_entropy": float(fold_metrics.get("action_entropy", 0.0)),
+                    "cash_ratio": float(fold_metrics.get("cash_ratio", 0.0)),
+                    "max_weight": float(fold_metrics.get("max_weight", 0.0)),
                 },
             )
 
@@ -6150,6 +6668,52 @@ def _run_single_diffusion_trial(
         val_sharpe = float(metrics_agg["val_sharpe_mean"])
         total_return = float(metrics_agg["total_return_mean"])
 
+    metrics_agg = dict(metrics_agg)
+    metrics_agg.update(
+        {
+            "algo_semantics_id": str(algo_semantics_id),
+            "data_mode": DEFAULT_DATA_MODE,
+            "diffusion_steps": int(diffusion_steps),
+            "policy_lr": float(resolved_policy_lr),
+            "critic_lr": float(resolved_critic_lr),
+            "value_lr": float(resolved_value_lr),
+            "gamma": float(gamma),
+            "tau": float(tau),
+            "guidance_scale": None if guidance_scale is None else float(guidance_scale),
+            "batch_size": int(batch_size),
+            "utd_ratio": int(utd_ratio),
+            "update_to_data_ratio": int(utd_ratio),
+            "expectile": float(expectile),
+            "temperature": float(temperature),
+            "beta": None if beta is None else float(beta),
+            "weight_clip_enabled": bool(weight_clip_enabled),
+            "weight_clip_max": float(weight_clip_max),
+        },
+    )
+    if metrics_agg.get("action_entropy_mean") is None:
+        action_entropy_values = [
+            float(item["action_entropy"])
+            for item in metrics_by_fold
+            if _to_optional_float(item.get("action_entropy")) is not None
+        ]
+        metrics_agg["action_entropy_mean"] = (
+            None if not action_entropy_values else float(np.mean(action_entropy_values))
+        )
+    if metrics_agg.get("cash_ratio_mean") is None:
+        cash_ratio_values = [
+            float(item["cash_ratio"])
+            for item in metrics_by_fold
+            if _to_optional_float(item.get("cash_ratio")) is not None
+        ]
+        metrics_agg["cash_ratio_mean"] = None if not cash_ratio_values else float(np.mean(cash_ratio_values))
+    if metrics_agg.get("max_weight_mean") is None:
+        max_weight_values = [
+            float(item["max_weight"])
+            for item in metrics_by_fold
+            if _to_optional_float(item.get("max_weight")) is not None
+        ]
+        metrics_agg["max_weight_mean"] = None if not max_weight_values else float(np.mean(max_weight_values))
+
     checkpoint_name = (
         f"{variant.signature}_{normalized_algorithm}_sid{structural_id}_seed{seed}"
         f"_ls{_safe_float_tag(logit_scale)}_cs{_safe_float_tag(cash_scale)}.pt"
@@ -6161,14 +6725,33 @@ def _run_single_diffusion_trial(
         "diffusion_steps": diffusion_steps,
         "reward_weight": reward_weight,
         "learning_rate": learning_rate,
+        "policy_lr": resolved_policy_lr,
+        "critic_lr": resolved_critic_lr,
+        "value_lr": resolved_value_lr,
         "weight_decay": weight_decay,
+        "batch_size": batch_size,
+        "utd_ratio": utd_ratio,
+        "update_to_data_ratio": utd_ratio,
+        "algo_semantics_id": algo_semantics_id,
+        "data_mode": DEFAULT_DATA_MODE,
     }
     if normalized_algorithm in {"diffusion_ql", "dtql"}:
         checkpoint_cfg["gamma"] = gamma
         checkpoint_cfg["tau"] = tau
         checkpoint_cfg["q_weight"] = q_weight
         checkpoint_cfg["bc_weight"] = bc_weight
+        checkpoint_cfg["guidance_scale"] = None if guidance_scale is None else float(guidance_scale)
     if normalized_algorithm == "idql":
+        checkpoint_cfg["gamma"] = gamma
+        checkpoint_cfg["tau"] = tau
+        checkpoint_cfg["expectile"] = expectile
+        checkpoint_cfg["temperature"] = temperature
+        checkpoint_cfg["beta"] = None if beta is None else float(beta)
+        checkpoint_cfg["weight_clip_enabled"] = bool(weight_clip_enabled)
+        checkpoint_cfg["weight_clip_max"] = float(weight_clip_max)
+        checkpoint_cfg["awr_temperature"] = awr_temperature
+        checkpoint_cfg["max_adv_weight"] = max_adv_weight
+    if normalized_algorithm == "idql_mid":
         checkpoint_cfg["gamma"] = gamma
         checkpoint_cfg["expectile"] = expectile
         checkpoint_cfg["awr_temperature"] = awr_temperature
@@ -6196,6 +6779,8 @@ def _run_single_diffusion_trial(
             "offline_dataset_path": str(dataset_path),
             "config": checkpoint_cfg,
             "model_cfg": model_cfg,
+            "algo_semantics_id": str(algo_semantics_id),
+            "data_mode": DEFAULT_DATA_MODE,
         },
         checkpoint_path,
     )
@@ -6359,6 +6944,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
 
     rl_candidates = _load_phase3_rl_candidates(auto_cfg)
     algorithm_names = list(rl_candidates["enabled_algorithms"])
+    alignment_registry = _load_model_alignment_registry()
 
     runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
     _assert_real_k_train_locked_to_15(
@@ -6394,6 +6980,11 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         normalized = _normalize_algorithm_name(name)
         if normalized in seen_algorithms:
             continue
+        _enforce_phase3_alignment_gate(
+            algorithm=normalized,
+            stage_name="Phase3 structural_auto_iteration",
+            alignment_registry=alignment_registry,
+        )
         if _is_diffusion_algorithm(normalized):
             normalized = _validate_diffusion_algorithm_mode(
                 algorithm=normalized,
@@ -6758,38 +7349,50 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         ),
     ):
         report_trials.append(
+            _with_report_identity(
+                {
+                    "variant": item.variant.signature,
+                    "algorithm": item.algorithm,
+                    "seed": item.seed,
+                    "structural_id": item.structural_id,
+                    "logit_scale": item.logit_scale,
+                    "cash_scale": item.cash_scale,
+                    "topk": item.topk,
+                    "val_sharpe": item.val_sharpe,
+                    "total_return": item.total_return,
+                    "metrics_by_fold": item.metrics_by_fold,
+                    "metrics_agg": item.metrics_agg,
+                    "val_score": item.val_score,
+                    "checkpoint_path": str(item.checkpoint_path),
+                    "model_overrides": item.model_overrides,
+                },
+                manifest=manifest,
+                algorithm=item.algorithm,
+                variant=item.variant,
+                alignment_registry=alignment_registry,
+            ),
+        )
+
+    def _champion_item_payload(item: AutoIterationTrialResult, *, group: str) -> dict[str, Any]:
+        return _with_report_identity(
             {
+                "group": group,
                 "variant": item.variant.signature,
                 "algorithm": item.algorithm,
                 "seed": item.seed,
                 "structural_id": item.structural_id,
-                "logit_scale": item.logit_scale,
-                "cash_scale": item.cash_scale,
-                "topk": item.topk,
                 "val_sharpe": item.val_sharpe,
                 "total_return": item.total_return,
                 "metrics_by_fold": item.metrics_by_fold,
                 "metrics_agg": item.metrics_agg,
                 "val_score": item.val_score,
                 "checkpoint_path": str(item.checkpoint_path),
-                "model_overrides": item.model_overrides,
             },
+            manifest=manifest,
+            algorithm=item.algorithm,
+            variant=item.variant,
+            alignment_registry=alignment_registry,
         )
-
-    def _champion_item_payload(item: AutoIterationTrialResult, *, group: str) -> dict[str, Any]:
-        return {
-            "group": group,
-            "variant": item.variant.signature,
-            "algorithm": item.algorithm,
-            "seed": item.seed,
-            "structural_id": item.structural_id,
-            "val_sharpe": item.val_sharpe,
-            "total_return": item.total_return,
-            "metrics_by_fold": item.metrics_by_fold,
-            "metrics_agg": item.metrics_agg,
-            "val_score": item.val_score,
-            "checkpoint_path": str(item.checkpoint_path),
-        }
 
     champions_payload = {
         "diffusion": [
@@ -6804,11 +7407,15 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     champion_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
+        "report_runtime": _build_report_runtime_metadata(manifest=manifest),
+        "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "champions": champions_payload,
     }
     report_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
+        "report_runtime": _build_report_runtime_metadata(manifest=manifest),
+        "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "source_baseline_report": str(baseline_report_path),
         "cv_folds_path": cv_folds_path,
         "validation_folds": validation_folds,
@@ -6818,6 +7425,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             "enabled_statuses": rl_candidates["enabled_statuses"],
             "diffusion_candidates": rl_candidates["diffusion_candidates"],
             "non_diffusion_candidates": rl_candidates["non_diffusion_candidates"],
+            "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         },
         "selection_rule": {
             "top_k_diffusion": top_k_diffusion,
@@ -6848,6 +7456,13 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         "champions": champions_payload,
         "trials": report_trials,
     }
+    report_payload["best_overall"] = _with_report_identity(
+        dict(report_payload["best_overall"]),
+        manifest=manifest,
+        algorithm=best_overall.algorithm,
+        variant=best_overall.variant,
+        alignment_registry=alignment_registry,
+    )
 
     report_path = run_dir / "auto_iteration_report.json"
     with report_path.open("w", encoding="utf-8") as fp:
@@ -7177,6 +7792,7 @@ def _assert_finalists_use_phase3_roster(
     finalists: list[FinalistCandidate],
     *,
     rl_candidates: dict[str, Any],
+    alignment_registry: dict[str, Any] | None = None,
 ) -> None:
     required_count = PHASE3_TOP_K_DIFFUSION + PHASE3_TOP_K_NON_DIFFUSION
     if len(finalists) != required_count:
@@ -7200,6 +7816,11 @@ def _assert_finalists_use_phase3_roster(
 
     for finalist in finalists:
         algorithm = _normalize_algorithm_name(finalist.algorithm)
+        _enforce_phase3_alignment_gate(
+            algorithm=algorithm,
+            stage_name="Phase3 finalists",
+            alignment_registry=alignment_registry,
+        )
         if finalist.group == "diffusion":
             if algorithm not in allowed_diffusion:
                 raise RuntimeError(
@@ -7383,7 +8004,7 @@ def build_final_optuna_trial_specs(
         ):
             if key in algo_cfg:
                 base_rl[key] = algo_cfg[key]
-    elif finalist.algorithm in {"diffusion_ql", "dtql", "idql", "diffusion_bc_proxy"}:
+    elif finalist.algorithm in {"diffusion_ql", "dtql", "idql", "idql_mid", "diffusion_bc_proxy"}:
         for key in (
             "learning_rate",
             "batch_size",
@@ -7394,11 +8015,27 @@ def build_final_optuna_trial_specs(
         ):
             if key in algo_cfg:
                 base_rl[key] = algo_cfg[key]
-        if finalist.algorithm in {"diffusion_ql", "dtql", "idql"}:
+        if finalist.algorithm in {"diffusion_ql", "dtql", "idql", "idql_mid"}:
             for key in ("gamma", "tau", "q_weight", "bc_weight"):
                 if key in algo_cfg:
                     base_rl[key] = algo_cfg[key]
         if finalist.algorithm == "idql":
+            for key in (
+                "expectile",
+                "temperature",
+                "beta",
+                "weight_clip_enabled",
+                "weight_clip_max",
+                "utd_ratio",
+                "policy_lr",
+                "critic_lr",
+                "value_lr",
+                "awr_temperature",
+                "max_adv_weight",
+            ):
+                if key in algo_cfg:
+                    base_rl[key] = algo_cfg[key]
+        if finalist.algorithm == "idql_mid":
             for key in ("expectile", "awr_temperature", "max_adv_weight"):
                 if key in algo_cfg:
                     base_rl[key] = algo_cfg[key]
@@ -7615,6 +8252,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         stage_name="Phase3 final_optuna_tuning",
     )
     rl_candidates = _load_phase3_rl_candidates(final_cfg)
+    alignment_registry = _load_model_alignment_registry()
     finalists = select_final_optuna_finalists(
         auto_report,
         top_k_diffusion=top_k_diffusion,
@@ -7626,9 +8264,17 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     _assert_finalists_use_phase3_roster(
         finalists,
         rl_candidates=rl_candidates,
+        alignment_registry=alignment_registry,
     )
     if not finalists:
         raise RuntimeError("No finalists selected for final Optuna tuning.")
+
+    for finalist in finalists:
+        _enforce_phase3_alignment_gate(
+            algorithm=finalist.algorithm,
+            stage_name="Phase3 final_optuna_tuning",
+            alignment_registry=alignment_registry,
+        )
 
     optuna_cfg = dict(search_cfg.get("optuna", {}))
     use_real_optuna = bool(optuna_cfg.get("enabled", True))
@@ -7821,8 +8467,12 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             "gradient_steps",
                             "hidden_dim",
                             "diffusion_steps",
+                            "utd_ratio",
+                            "update_to_data_ratio",
                         }:
                             rl_override[key] = int(sampled)
+                        elif key in {"weight_clip_enabled"}:
+                            rl_override[key] = bool(sampled)
                         else:
                             try:
                                 rl_override[key] = float(sampled)
@@ -8226,38 +8876,44 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         destination = best_models_dir / f"{name_stem}{suffix}.pth"
         shutil.copy2(best_item.checkpoint_path, destination)
 
-        record = {
-            "finalist_id": finalist.finalist_id,
-            "group": finalist.group,
-            "group_rank": finalist.rank,
-            "variant": finalist.variant.signature,
-            "encoder": finalist.variant.temporal,
-            "mixer": finalist.variant.mixer,
-            "mapping": finalist.variant.execution_mapping,
-            "algorithm": finalist.algorithm,
-            "source_metrics_by_fold": finalist.metrics_by_fold,
-            "source_metrics_agg": finalist.metrics_agg,
-            "source_val_score": finalist.val_score,
-            "metrics_by_fold": best_item.metrics_by_fold,
-            "metrics_agg": best_item.metrics_agg,
-            "val_score": best_item.val_score,
-            "seed": best_item.seed,
-            "trial_id": best_item.trial_id,
-            "val_sharpe": best_item.val_sharpe,
-            "total_return": best_item.total_return,
-            "logit_scale": best_item.logit_scale,
-            "cash_scale": best_item.cash_scale,
-            "topk": best_item.topk,
-            "lookback": best_item.lookback,
-            "band_weight": best_item.band_weight,
-            "band_notional": best_item.band_notional,
-            "min_trade_notional": best_item.min_trade_notional,
-            "min_weight": best_item.min_weight,
-            "rl_overrides": best_item.rl_overrides,
-            "source_checkpoint_path": str(best_item.checkpoint_path),
-            "checkpoint_path": str(destination),
-            "best_model_path": str(destination),
-        }
+        record = _with_report_identity(
+            {
+                "finalist_id": finalist.finalist_id,
+                "group": finalist.group,
+                "group_rank": finalist.rank,
+                "variant": finalist.variant.signature,
+                "encoder": finalist.variant.temporal,
+                "mixer": finalist.variant.mixer,
+                "mapping": finalist.variant.execution_mapping,
+                "algorithm": finalist.algorithm,
+                "source_metrics_by_fold": finalist.metrics_by_fold,
+                "source_metrics_agg": finalist.metrics_agg,
+                "source_val_score": finalist.val_score,
+                "metrics_by_fold": best_item.metrics_by_fold,
+                "metrics_agg": best_item.metrics_agg,
+                "val_score": best_item.val_score,
+                "seed": best_item.seed,
+                "trial_id": best_item.trial_id,
+                "val_sharpe": best_item.val_sharpe,
+                "total_return": best_item.total_return,
+                "logit_scale": best_item.logit_scale,
+                "cash_scale": best_item.cash_scale,
+                "topk": best_item.topk,
+                "lookback": best_item.lookback,
+                "band_weight": best_item.band_weight,
+                "band_notional": best_item.band_notional,
+                "min_trade_notional": best_item.min_trade_notional,
+                "min_weight": best_item.min_weight,
+                "rl_overrides": best_item.rl_overrides,
+                "source_checkpoint_path": str(best_item.checkpoint_path),
+                "checkpoint_path": str(destination),
+                "best_model_path": str(destination),
+            },
+            manifest=manifest,
+            algorithm=finalist.algorithm,
+            variant=finalist.variant,
+            alignment_registry=alignment_registry,
+        )
         promoted_models.append(record)
         print(
             "BEST_MODEL_PROMOTE "
@@ -8289,35 +8945,43 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         ),
     ):
         report_trials.append(
-            {
-                "finalist_id": item.finalist.finalist_id,
-                "group": item.finalist.group,
-                "variant": item.finalist.variant.signature,
-                "algorithm": item.finalist.algorithm,
-                "trial_id": item.trial_id,
-                "seed": item.seed,
-                "logit_scale": item.logit_scale,
-                "cash_scale": item.cash_scale,
-                "topk": item.topk,
-                "lookback": item.lookback,
-                "band_weight": item.band_weight,
-                "band_notional": item.band_notional,
-                "min_trade_notional": item.min_trade_notional,
-                "min_weight": item.min_weight,
-                "rl_overrides": item.rl_overrides,
-                "temporal_override": item.temporal_override,
-                "mixer_override": item.mixer_override,
-                "val_sharpe": item.val_sharpe,
-                "total_return": item.total_return,
-                "metrics_by_fold": item.metrics_by_fold,
-                "metrics_agg": item.metrics_agg,
-                "val_score": item.val_score,
-                "checkpoint_path": str(item.checkpoint_path),
-            },
+            _with_report_identity(
+                {
+                    "finalist_id": item.finalist.finalist_id,
+                    "group": item.finalist.group,
+                    "variant": item.finalist.variant.signature,
+                    "algorithm": item.finalist.algorithm,
+                    "trial_id": item.trial_id,
+                    "seed": item.seed,
+                    "logit_scale": item.logit_scale,
+                    "cash_scale": item.cash_scale,
+                    "topk": item.topk,
+                    "lookback": item.lookback,
+                    "band_weight": item.band_weight,
+                    "band_notional": item.band_notional,
+                    "min_trade_notional": item.min_trade_notional,
+                    "min_weight": item.min_weight,
+                    "rl_overrides": item.rl_overrides,
+                    "temporal_override": item.temporal_override,
+                    "mixer_override": item.mixer_override,
+                    "val_sharpe": item.val_sharpe,
+                    "total_return": item.total_return,
+                    "metrics_by_fold": item.metrics_by_fold,
+                    "metrics_agg": item.metrics_agg,
+                    "val_score": item.val_score,
+                    "checkpoint_path": str(item.checkpoint_path),
+                },
+                manifest=manifest,
+                algorithm=item.finalist.algorithm,
+                variant=item.finalist.variant,
+                alignment_registry=alignment_registry,
+            ),
         )
     report_payload = {
         "manifest": manifest,
         "dry_run": bool(dry_run),
+        "report_runtime": _build_report_runtime_metadata(manifest=manifest),
+        "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "source_auto_iteration_report": str(report_path),
         "cv_folds_path": cv_folds_path,
         "validation_folds": validation_folds,
@@ -8333,6 +8997,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "roster_config_path": rl_candidates["config_path"],
             "enabled_diffusion": rl_candidates["enabled_diffusion"],
             "enabled_non_diffusion": rl_candidates["enabled_non_diffusion"],
+            "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         },
         "phase3_1_scale_probe_winner": {
             "logit_scale": phase3_1_logit_scale,
@@ -8349,21 +9014,27 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             },
         },
         "finalists": [
-            {
-                "finalist_id": finalist.finalist_id,
-                "group": finalist.group,
-                "group_rank": finalist.rank,
-                "variant": finalist.variant.signature,
-                "algorithm": finalist.algorithm,
-                "seed": finalist.seed,
-                "structural_id": finalist.structural_id,
-                "source_val_sharpe": finalist.val_sharpe,
-                "source_total_return": finalist.total_return,
-                "metrics_by_fold": finalist.metrics_by_fold,
-                "metrics_agg": finalist.metrics_agg,
-                "val_score": finalist.val_score,
-                "source_checkpoint_path": str(finalist.checkpoint_path),
-            }
+            _with_report_identity(
+                {
+                    "finalist_id": finalist.finalist_id,
+                    "group": finalist.group,
+                    "group_rank": finalist.rank,
+                    "variant": finalist.variant.signature,
+                    "algorithm": finalist.algorithm,
+                    "seed": finalist.seed,
+                    "structural_id": finalist.structural_id,
+                    "source_val_sharpe": finalist.val_sharpe,
+                    "source_total_return": finalist.total_return,
+                    "metrics_by_fold": finalist.metrics_by_fold,
+                    "metrics_agg": finalist.metrics_agg,
+                    "val_score": finalist.val_score,
+                    "source_checkpoint_path": str(finalist.checkpoint_path),
+                },
+                manifest=manifest,
+                algorithm=finalist.algorithm,
+                variant=finalist.variant,
+                alignment_registry=alignment_registry,
+            )
             for finalist in finalists
         ],
         "n_trials": len(results),
@@ -8383,6 +9054,13 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "best_by_finalist": promoted_models,
         "trials": report_trials,
     }
+    report_payload["best_overall"] = _with_report_identity(
+        dict(report_payload["best_overall"]),
+        manifest=manifest,
+        algorithm=best_overall.finalist.algorithm,
+        variant=best_overall.finalist.variant,
+        alignment_registry=alignment_registry,
+    )
 
     report_path = run_dir / "final_optuna_report.json"
     with report_path.open("w", encoding="utf-8") as fp:
@@ -8395,6 +9073,8 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "manifest": manifest,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "dry_run": bool(dry_run),
+        "report_runtime": _build_report_runtime_metadata(manifest=manifest),
+        "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "source_final_optuna_report": str(report_path),
         "selected_models": promoted_models,
     }
@@ -10333,28 +11013,35 @@ def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: boo
         end_date=end_date,
         run_mode="REAL",
     )
+    alignment_registry = _load_model_alignment_registry()
 
     per_trial_payload = [
-        {
-            "model_id": item.model_id,
-            "variant": item.variant,
-            "algorithm": item.algorithm,
-            "fold_id": item.fold_id,
-            "k_live": item.k_live,
-            "band_weight": item.band_weight,
-            "band_notional": item.band_notional,
-            "min_weight": item.min_weight,
-            "min_trade_notional": item.min_trade_notional,
-            "n_days": item.n_days,
-            "return": item.total_return,
-            "sharpe": item.val_sharpe,
-            "max_drawdown": item.max_drawdown,
-            "turnover": item.mean_turnover_ratio,
-            "exec_fail_rate": item.execution_failure_rate,
-            "avg_orders_per_day": item.avg_orders_per_day,
-            "attempted_orders": item.attempted_orders,
-            "failed_orders": item.failed_orders,
-        }
+        _with_report_identity(
+            {
+                "model_id": item.model_id,
+                "variant": item.variant,
+                "algorithm": item.algorithm,
+                "fold_id": item.fold_id,
+                "k_live": item.k_live,
+                "band_weight": item.band_weight,
+                "band_notional": item.band_notional,
+                "min_weight": item.min_weight,
+                "min_trade_notional": item.min_trade_notional,
+                "n_days": item.n_days,
+                "return": item.total_return,
+                "sharpe": item.val_sharpe,
+                "max_drawdown": item.max_drawdown,
+                "turnover": item.mean_turnover_ratio,
+                "exec_fail_rate": item.execution_failure_rate,
+                "avg_orders_per_day": item.avg_orders_per_day,
+                "attempted_orders": item.attempted_orders,
+                "failed_orders": item.failed_orders,
+            },
+            manifest=manifest,
+            algorithm=item.algorithm,
+            variant=item.variant,
+            alignment_registry=alignment_registry,
+        )
         for item in results
     ]
 
@@ -10362,6 +11049,8 @@ def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: boo
         "manifest": manifest,
         "run_mode": "REAL",
         "dry_run": False,
+        "report_runtime": _build_report_runtime_metadata(manifest=manifest),
+        "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "source_best_models_report": str(report_path),
         "source_best_models_run_mode": source_run_mode,
         "cv_folds_path": folds_path,

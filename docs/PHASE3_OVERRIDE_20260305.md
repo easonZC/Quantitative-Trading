@@ -12,7 +12,7 @@
 ### 1.1 Roster 文件
 - 文件：`conf/exec/rl_candidates.yaml`
 - 当前保留：
-  - diffusion：`diffusion_q1`(implemented), `dtql`(implemented), `idql`(planned)
+  - diffusion：`diffusion_q1`(implemented), `dtql`(implemented), `idql`(implemented)
   - non-diffusion：`sac`(implemented), `ppo`(implemented)
 - 备注：`diffusion_q1` 在运行时归一化为 canonical key `diffusion_ql`。
 
@@ -126,7 +126,20 @@
 - 备注：`tests/test_conf_layering.py` 仍引用历史已删除配置 `conf/train/matrix_18_sac.yaml`，属于仓库既有遗留。
 
 ## 7) 当前状态与建议
-- 当前默认运行（`enabled_statuses: [implemented]`）不会自动跑 `idql`（因为 roster 中 `idql` 仍为 `planned`）。
-- 如需在 Phase3 启用 IDQL，有两种方式：
-  1. 将 `conf/exec/rl_candidates.yaml` 中 `idql` 状态改为 `implemented`。
-  2. 或将 `enabled_statuses` 增加 `planned`。
+- 当前默认运行（`enabled_statuses: [implemented]`）会启用 `idql`。
+- `idql_mid` 仅用于 smoke/回归，不进入 Phase3。
+- `diffusion_bc_proxy` 已被 alignment 硬禁（Phase3 会直接拒绝）。
+
+## 8) 2026-03-05 追加（对齐分层制度）
+- 新增统一对齐注册表：`conf/model_alignment.yaml`
+  - 覆盖 `encoders` / `mixers` / `rl_agents`
+  - 字段：`alignment_tier` / `impl_mode` / `impl_mode_version`
+- 新增 Phase3 硬门禁：
+  - `banned` / `smoke` 算法在 Phase3 入口直接拒绝
+- 报告注入元数据：
+  - `algo_key` / `encoder_key` / `mixer_key`
+  - `alignment_tier` / `impl_mode` / `impl_mode_version`
+  - `data_mode` / `eval_protocol_id` / `seed` / `git_sha` / `config_hash`
+- IDQL 拆分：
+  - `idql`：official-faithful（`idql_official_v1`）
+  - `idql_mid`：project-adapted smoke-only

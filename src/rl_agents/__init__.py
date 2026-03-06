@@ -5,11 +5,13 @@ from .diffusion_ql_proxy import DiffusionQLProxyAgent
 from .dtql import DTQLAgent
 from .edp import EDPAgent
 from .idql import IDQLAgent
+from .idql_mid import IDQLMidAgent
 
 IMPLEMENTED_RL_AGENT_KEYS: tuple[str, ...] = (
     "diffusion_ql",
     "dtql",
     "idql",
+    "idql_mid",
     "diffusion_bc_proxy",
 )
 PLANNED_RL_AGENT_KEYS: tuple[str, ...] = (
@@ -19,6 +21,7 @@ PLANNED_RL_AGENT_KEYS: tuple[str, ...] = (
 RL_AGENT_ALIASES: dict[str, str] = {
     "diffusion_q1": "diffusion_ql",
     "diffusion_ql_proxy": "diffusion_bc_proxy",
+    "idql_project": "idql_mid",
 }
 
 RL_AGENT_CLASS_REGISTRY: dict[str, type[OfflineRLAgent]] = {
@@ -26,6 +29,7 @@ RL_AGENT_CLASS_REGISTRY: dict[str, type[OfflineRLAgent]] = {
     "dtql": DTQLAgent,
     "diffusion_bc_proxy": DiffusionBCProxyAgent,
     "idql": IDQLAgent,
+    "idql_mid": IDQLMidAgent,
     "edp": EDPAgent,
 }
 
@@ -59,6 +63,8 @@ __all__ = [
     "DTQLAgent",
     "DiffusionBCProxyAgent",
     "DiffusionQLProxyAgent",
+    "IDQLAgent",
+    "IDQLMidAgent",
     "IMPLEMENTED_RL_AGENT_KEYS",
     "PLANNED_RL_AGENT_KEYS",
     "RL_AGENT_ALIASES",

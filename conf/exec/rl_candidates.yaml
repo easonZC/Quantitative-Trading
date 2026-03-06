@@ -4,7 +4,7 @@ diffusion_candidates:
   - key: dtql
     status: implemented
   - key: idql
-    status: planned
+    status: implemented
 
 non_diffusion_candidates:
   - key: sac

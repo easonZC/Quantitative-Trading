@@ -64,8 +64,16 @@ search:
       "64": [4, 8]
       "128": [8, 16]
       "256": [8, 16]
-    num_layers: [2, 3, 4]
-    dropout: [0.05, 0.15, 0.25]
+    n_layers: [2, 3, 4]
+    d_ff_ratio: [2.0, 4.0]
+    attn_dropout: [0.05, 0.15, 0.25]
+    fc_dropout: [0.05, 0.15, 0.25]
+    norm_type: [layernorm]
+    norm_first: [true]
+    pooling_strategy: [cls]
+    revin_enabled: [true]
+    revin_affine: [true]
+    revin_eps: [0.00001]
 
   mixer_attn:
     n_heads: [4, 8, 16]
@@ -121,15 +129,22 @@ search:
       trust_noise_std: [0.01, 0.05]
     idql:
       learning_rate: [0.0005, 0.001]
+      policy_lr: [0.0005, 0.001]
+      critic_lr: [0.0005, 0.001]
+      value_lr: [0.0005, 0.001]
       batch_size: [8, 16]
       hidden_dim: [64, 128, 256]
       diffusion_steps: [4, 6, 8]
       reward_weight: [0.5, 1.0, 1.5]
       weight_decay: [0.0, 0.0001]
       gamma: [0.97, 0.99]
+      tau: [0.005, 0.01]
       expectile: [0.6, 0.7, 0.8]
-      awr_temperature: [1.0, 3.0, 5.0]
-      max_adv_weight: [20.0, 50.0, 100.0]
+      temperature: [0.7, 1.0, 1.5]
+      beta: [0.7, 1.0, 1.5]
+      weight_clip_enabled: [true]
+      weight_clip_max: [20.0, 50.0]
+      utd_ratio: [1, 2]
 
 rl:
   n_envs: 16
@@ -199,14 +214,21 @@ rl:
     epochs: 160
     batch_size: 16
     learning_rate: 0.001
+    policy_lr: 0.001
+    critic_lr: 0.001
+    value_lr: 0.001
     weight_decay: 0.0
     hidden_dim: 128
     diffusion_steps: 6
     reward_weight: 1.0
     gamma: 0.99
+    tau: 0.01
     expectile: 0.7
-    awr_temperature: 3.0
-    max_adv_weight: 100.0
+    temperature: 1.0
+    beta: 1.0
+    weight_clip_enabled: true
+    weight_clip_max: 20.0
+    utd_ratio: 1
 
 run:
   run_mode: REAL
