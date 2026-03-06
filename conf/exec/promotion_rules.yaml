@@ -14,7 +14,7 @@ soft_score:
   formula: rank(sharpe) + rank(cagr) + rank(-max_drawdown) + rank(-turnover)
   ranking_direction: descending_metric_rank
   weights:
-    sharpe: 1.0
+    sharpe: 2.0
     cagr: 1.0
     max_drawdown: 1.0
     turnover: 1.0

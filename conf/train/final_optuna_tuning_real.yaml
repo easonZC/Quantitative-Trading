@@ -28,7 +28,7 @@ model:
     encoder_impl: mamba_ssm
 
 search:
-  max_trials_per_model: 4
+  max_trials_per_model: 20
   dry_run_max_trials_per_model: 1
 
   logit_scales: [0.5, 1.0, 2.0]
@@ -38,6 +38,7 @@ search:
     enabled: true
     sampler_seed: 20260303
     pruner: hyperband
+    scale_range_ratio: 1.6
     enqueue_base_trial: true
     seed_aggregation:
       n_seeds: 1

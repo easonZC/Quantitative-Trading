@@ -111,6 +111,7 @@ SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS: set[str] = {
 
 PHASE3_TOP_K_DIFFUSION = 2
 PHASE3_TOP_K_NON_DIFFUSION = 2
+PHASE3_MIN_DIFFUSION = 1
 PHASE4_REAL_BLIND_START_DATE = "2024-01-01"
 PHASE4_REAL_BLIND_END_DATE = "2026-02-20"
 MODEL_ALIGNMENT_CONFIG_PATH = PROJECT_ROOT / "conf/model_alignment.yaml"
@@ -538,6 +539,12 @@ class FinalOptunaTrialResult:
     metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
     metrics_agg: dict[str, Any] = field(default_factory=dict)
     val_score: float = 0.0
+
+
+class _Phase3FoldPruned(RuntimeError):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = str(reason)
 
 
 @dataclass(frozen=True)
@@ -1891,6 +1898,72 @@ def _run_matrix_trial_tasks(
             results_by_index[int(unresolved_task.trial_index)] = retry_item
 
     return [results_by_index[item.trial_index] for item in ordered_tasks]
+
+
+def _run_phase3_trial_call(
+    *,
+    algorithm: str,
+    call_kwargs: dict[str, Any],
+) -> tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]:
+    normalized_algorithm = _normalize_algorithm_name(algorithm)
+    if _is_diffusion_algorithm(normalized_algorithm):
+        return _run_single_diffusion_trial(**call_kwargs)
+    return _run_single_structural_sb3_trial(**call_kwargs)
+
+
+def _execute_phase3_trial_calls(
+    *,
+    calls: list[dict[str, Any]],
+    parallel_workers: int,
+    stage_name: str,
+) -> list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]]:
+    if not calls:
+        return []
+
+    ordered_calls = list(calls)
+    if parallel_workers <= 1 or len(ordered_calls) <= 1:
+        outputs: list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]] = []
+        for call in ordered_calls:
+            result = _run_phase3_trial_call(
+                algorithm=str(call["algorithm"]),
+                call_kwargs=dict(call["call_kwargs"]),
+            )
+            outputs.append((call, result))
+        return outputs
+
+    max_workers = max(1, min(int(parallel_workers), len(ordered_calls)))
+    ctx = mp.get_context("spawn")
+    print(
+        "PHASE3_PARALLEL_STAGE "
+        f"stage={stage_name} "
+        f"workers={max_workers} "
+        f"tasks={len(ordered_calls)} "
+        "start_method=spawn",
+        flush=True,
+    )
+
+    outputs: list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]] = []
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=max_workers,
+        mp_context=ctx,
+    ) as executor:
+        future_meta: dict[
+            concurrent.futures.Future[tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]],
+            dict[str, Any],
+        ] = {}
+        for call in ordered_calls:
+            future = executor.submit(
+                _run_phase3_trial_call,
+                algorithm=str(call["algorithm"]),
+                call_kwargs=dict(call["call_kwargs"]),
+            )
+            future_meta[future] = call
+
+        for future in concurrent.futures.as_completed(future_meta):
+            call = future_meta[future]
+            result = future.result()
+            outputs.append((call, result))
+    return outputs
 
 
 def _summarize_logit_pilot_results(
@@ -5760,7 +5833,8 @@ def _resolve_phase3_top2_rule(cfg: dict[str, Any], *, stage_name: str) -> tuple[
         or configured_non_diffusion != PHASE3_TOP_K_NON_DIFFUSION
     ):
         raise ValueError(
-            f"{stage_name} enforces Top-2 vs Top-2 finalists; "
+            f"{stage_name} enforces target Top-2 diffusion + Top-2 non-diffusion finalists "
+            "(with minimum one diffusion and non-diffusion fallback); "
             f"got top_k_diffusion={configured_diffusion}, "
             f"top_k_non_diffusion={configured_non_diffusion}.",
         )
@@ -6000,9 +6074,11 @@ def select_structural_champions(
         or int(top_k_non_diffusion) != PHASE3_TOP_K_NON_DIFFUSION
     ):
         raise ValueError(
-            "Phase3 champion selection is fixed to Top-2 diffusion vs Top-2 non-diffusion.",
+            "Phase3 champion selection is fixed to target Top-2 diffusion + Top-2 non-diffusion "
+            "(minimum one diffusion + non-diffusion fallback).",
         )
-    diffusion_candidates = [item for item in results if _is_diffusion_algorithm(item.algorithm)]
+    all_diffusion_candidates = [item for item in results if _is_diffusion_algorithm(item.algorithm)]
+    diffusion_candidates = list(all_diffusion_candidates)
     non_diffusion_candidates = [item for item in results if not _is_diffusion_algorithm(item.algorithm)]
     diffusion_rejections: list[str] = []
     non_diffusion_rejections: list[str] = []
@@ -6051,6 +6127,10 @@ def select_structural_champions(
         non_diffusion_candidates,
         score_weights=resolved_score_weights,
     )
+    _apply_soft_scores_to_auto_iteration_trials(
+        all_diffusion_candidates,
+        score_weights=resolved_score_weights,
+    )
     diffusion = sorted(
         diffusion_candidates,
         key=lambda x: _phase3_trial_sort_key(
@@ -6071,39 +6151,23 @@ def select_structural_champions(
             structural_id=x.structural_id,
         ),
     )
+    all_diffusion_ranked = sorted(
+        all_diffusion_candidates,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.structural_id,
+        ),
+    )
 
-    if not diffusion and not non_diffusion:
+    if not diffusion and not non_diffusion and not all_diffusion_ranked:
         raise RuntimeError("No candidates remain after filtering; cannot select champions.")
-    if top_k_diffusion > 0 and not diffusion:
-        rejected_msg = ""
-        if diffusion_rejections:
-            rejected_msg = f" hard_filter_rejections={diffusion_rejections[:3]}"
-        print(
-            "AUTO_PROMOTION_DIFFUSION_GATE "
-            f"diffusion_candidates=0 diffusion_pass_hard_filter=0 diffusion_promoted=0 "
-            f"fallback_to_non_diffusion_slots={top_k_diffusion}",
-            flush=True,
-        )
-        total_slots = max(0, int(top_k_diffusion)) + max(0, int(top_k_non_diffusion))
-        if top_k_non_diffusion > 0 and not non_diffusion:
-            raise RuntimeError(f"No non-diffusion trials were produced.{rejected_msg}")
-        if len(non_diffusion) < total_slots:
-            raise RuntimeError(
-                "Insufficient non-diffusion trials for fallback promotion: "
-                f"required={total_slots}, got={len(non_diffusion)}.",
-            )
-        return {
-            "diffusion": [],
-            "non_diffusion": non_diffusion[:total_slots],
-            "meta": {
-                "diffusion_candidates": 0,
-                "diffusion_pass_hard_filter": 0,
-                "diffusion_promoted": 0,
-                "fallback_to_non_diffusion_slots": int(top_k_diffusion),
-                "forced_keep_best_diffusion": False,
-            },
-        }
-    if top_k_non_diffusion > 0 and not non_diffusion:
+    total_slots = max(0, int(top_k_diffusion)) + max(0, int(top_k_non_diffusion))
+    min_diffusion_required = 1 if all_diffusion_ranked else 0
+    min_diffusion_required = min(int(PHASE3_MIN_DIFFUSION), int(total_slots), int(min_diffusion_required))
+    if top_k_non_diffusion > 0 and not non_diffusion and total_slots > min_diffusion_required:
         rejected_msg = ""
         if non_diffusion_rejections:
             rejected_msg = f" hard_filter_rejections={non_diffusion_rejections[:3]}"
@@ -6133,6 +6197,7 @@ def select_structural_champions(
         diffusion_real_pass = list(diffusion)
 
     forced_keep_best_diffusion = False
+    min_diffusion_backfill = False
     if diffusion_real_pass:
         promoted_diffusion = diffusion_real_pass[: max(0, int(top_k_diffusion))]
     else:
@@ -6141,32 +6206,47 @@ def select_structural_champions(
             promoted_diffusion = [diffusion[0]]
             forced_keep_best_diffusion = True
 
-    total_slots = max(0, int(top_k_diffusion)) + max(0, int(top_k_non_diffusion))
-    fallback_to_non_diffusion_slots = max(0, total_slots - len(promoted_diffusion) - max(0, int(top_k_non_diffusion)))
-    promoted_non_diffusion = non_diffusion[: max(0, int(top_k_non_diffusion + fallback_to_non_diffusion_slots))]
+    if len(promoted_diffusion) < min_diffusion_required:
+        used_diffusion_ids = {id(item) for item in promoted_diffusion}
+        for item in all_diffusion_ranked:
+            if id(item) in used_diffusion_ids:
+                continue
+            promoted_diffusion.append(item)
+            forced_keep_best_diffusion = True
+            min_diffusion_backfill = True
+            break
 
-    used_ids = {id(item) for item in promoted_diffusion}
-    used_ids.update(id(item) for item in promoted_non_diffusion)
-    if len(promoted_diffusion) + len(promoted_non_diffusion) < total_slots:
-        overflow = [item for item in non_diffusion if id(item) not in used_ids]
-        overflow.extend(item for item in diffusion_real_pass if id(item) not in used_ids)
-        for item in overflow:
-            if len(promoted_diffusion) + len(promoted_non_diffusion) >= total_slots:
-                break
-            promoted_non_diffusion.append(item)
-            used_ids.add(id(item))
+    fallback_to_non_diffusion_slots = max(
+        0,
+        total_slots - len(promoted_diffusion) - max(0, int(top_k_non_diffusion)),
+    )
+    required_non_diffusion = max(0, total_slots - len(promoted_diffusion))
+    if len(non_diffusion) < required_non_diffusion:
+        raise RuntimeError(
+            "Insufficient non-diffusion trials after diffusion fallback: "
+            f"required={required_non_diffusion}, got={len(non_diffusion)}.",
+        )
+    promoted_non_diffusion = non_diffusion[:required_non_diffusion]
 
-    if len(promoted_diffusion) + len(promoted_non_diffusion) < total_slots:
-        missing = total_slots - (len(promoted_diffusion) + len(promoted_non_diffusion))
-        raise RuntimeError(f"Insufficient candidates after fallback filling: missing={missing}")
+    promoted_total = len(promoted_diffusion) + len(promoted_non_diffusion)
+    if promoted_total != total_slots:
+        raise RuntimeError(
+            "Champion selection did not produce expected finalists: "
+            f"expected={total_slots}, got={promoted_total}.",
+        )
+    min_diffusion_satisfied = len(promoted_diffusion) >= min_diffusion_required
 
     print(
         "AUTO_PROMOTION_DIFFUSION_GATE "
         f"diffusion_candidates={len(diffusion)} "
+        f"diffusion_pool_total={len(all_diffusion_ranked)} "
         f"diffusion_pass_hard_filter={len(diffusion_real_pass)} "
         f"diffusion_promoted={len(promoted_diffusion)} "
+        f"min_diffusion_required={min_diffusion_required} "
+        f"min_diffusion_satisfied={int(min_diffusion_satisfied)} "
         f"fallback_to_non_diffusion_slots={fallback_to_non_diffusion_slots} "
-        f"forced_keep_best_diffusion={int(forced_keep_best_diffusion)}",
+        f"forced_keep_best_diffusion={int(forced_keep_best_diffusion)} "
+        f"min_diffusion_backfill={int(min_diffusion_backfill)}",
         flush=True,
     )
     if diffusion_real_rejections:
@@ -6181,10 +6261,14 @@ def select_structural_champions(
         "non_diffusion": promoted_non_diffusion[: max(0, total_slots - len(promoted_diffusion))],
         "meta": {
             "diffusion_candidates": len(diffusion),
+            "diffusion_pool_total": len(all_diffusion_ranked),
             "diffusion_pass_hard_filter": len(diffusion_real_pass),
             "diffusion_promoted": len(promoted_diffusion),
+            "min_diffusion_required": int(min_diffusion_required),
+            "min_diffusion_satisfied": bool(min_diffusion_satisfied),
             "fallback_to_non_diffusion_slots": int(fallback_to_non_diffusion_slots),
             "forced_keep_best_diffusion": bool(forced_keep_best_diffusion),
+            "min_diffusion_backfill": bool(min_diffusion_backfill),
             "diffusion_hard_filter_rejections": diffusion_real_rejections[:10],
         },
     }
@@ -6206,6 +6290,7 @@ def _run_single_structural_sb3_trial(
     tiny_paths: dict[str, Path],
     run_dir: Path,
     dry_run: bool,
+    fold_prune_hook: Callable[[dict[str, Any]], tuple[bool, str | None]] | None = None,
 ) -> tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
@@ -6463,6 +6548,17 @@ def _run_single_structural_sb3_trial(
                     "turnover": float(fold_metrics["turnover"]),
                 },
             )
+            if fold_prune_hook is not None:
+                should_prune, prune_reason = fold_prune_hook(
+                    {
+                        "fold_index": int(idx),
+                        "fold": dict(fold),
+                        "fold_metrics": dict(metrics_by_fold[-1]),
+                        "metrics_by_fold": copy.deepcopy(metrics_by_fold),
+                    },
+                )
+                if should_prune:
+                    raise _Phase3FoldPruned(prune_reason or "phase3_fold_pruned")
 
         metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
         val_sharpe = float(metrics_agg["val_sharpe_mean"])
@@ -6590,6 +6686,7 @@ def _run_single_diffusion_trial(
     tiny_paths: dict[str, Path],
     run_dir: Path,
     dry_run: bool,
+    fold_prune_hook: Callable[[dict[str, Any]], tuple[bool, str | None]] | None = None,
 ) -> tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
@@ -6795,6 +6892,17 @@ def _run_single_diffusion_trial(
                     "max_weight": float(fold_metrics.get("max_weight", 0.0)),
                 },
             )
+            if fold_prune_hook is not None:
+                should_prune, prune_reason = fold_prune_hook(
+                    {
+                        "fold_index": int(idx),
+                        "fold": dict(fold),
+                        "fold_metrics": dict(metrics_by_fold[-1]),
+                        "metrics_by_fold": copy.deepcopy(metrics_by_fold),
+                    },
+                )
+                if should_prune:
+                    raise _Phase3FoldPruned(prune_reason or "phase3_fold_pruned")
 
         metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
         val_sharpe = float(metrics_agg["val_sharpe_mean"])
@@ -7497,6 +7605,19 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         else:
             print("AUTO_DEFAULT_SCALE logit_scale=<none> cash_scale=<none>", flush=True)
 
+        stage1_env_cfg = dict(search_cfg.get("env", {}))
+        stage1_lookback_choices = [
+            int(v)
+            for v in _as_list(stage1_env_cfg.get("lookback", [8, 12, 16]))
+        ]
+        if not stage1_lookback_choices:
+            stage1_lookback_choices = [int(env_cfg.get("lookback", 8))]
+        print(
+            "AUTO_STAGE1_LOOKBACK_CHOICES "
+            f"choices={stage1_lookback_choices}",
+            flush=True,
+        )
+
         for baseline_idx, baseline in enumerate(selected_baselines, start=1):
             variant_name = str(baseline["variant"])
             temporal, mixer, execution_mapping = _parse_variant_signature(variant_name)
@@ -7523,6 +7644,10 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                     trial_spec["mapping"] = mapping
 
             for structural_id, trial_spec in enumerate(trial_specs, start=1):
+                trial_lookback = int(
+                    stage1_lookback_choices[(structural_id - 1) % len(stage1_lookback_choices)],
+                )
+                trial_spec["env"] = {"lookback": trial_lookback}
                 trial_model_cfg = _apply_structural_overrides(
                     base_model_cfg=model_cfg,
                     variant=variant,
@@ -7534,6 +7659,8 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                 cash_scale = float(mapping_cfg["cash_scale"])
                 topk = mapping_cfg["topk"]
                 topk_value = None if topk is None else int(topk)
+                trial_env_cfg = copy.deepcopy(env_cfg)
+                trial_env_cfg["lookback"] = int(trial_lookback)
 
                 for algorithm in algorithm_names:
                     trial_seed = seed + baseline_idx * 1_000 + structural_id * 31 + algo_offset.get(algorithm, 17)
@@ -7554,7 +7681,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                             cash_scale=cash_scale,
                             topk=topk_value,
                             validation_folds=validation_folds,
-                            env_cfg=env_cfg,
+                            env_cfg=trial_env_cfg,
                             model_cfg=trial_model_cfg,
                             rl_cfg=rl_cfg,
                             tiny_paths=tiny_paths,
@@ -7578,7 +7705,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                             cash_scale=cash_scale,
                             topk=topk_value,
                             validation_folds=validation_folds,
-                            env_cfg=env_cfg,
+                            env_cfg=trial_env_cfg,
                             model_cfg=trial_model_cfg,
                             rl_cfg=rl_cfg,
                             tiny_paths=tiny_paths,
@@ -7612,6 +7739,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                         f"logit_scale={logit_scale:.2f} "
                         f"cash_scale={cash_scale:.2f} "
                         f"topk={topk_value} "
+                        f"lookback={trial_lookback} "
                         f"val_sharpe={val_sharpe:.6f} "
                         f"total_return={total_return:.6f}",
                     )
@@ -7791,7 +7919,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         "selection_rule": {
             "top_k_diffusion": top_k_diffusion,
             "top_k_non_diffusion": top_k_non_diffusion,
-            "rule_name": "top2_vs_top2_with_diffusion_hardfilter_fallback",
+            "rule_name": "target_top2_diffusion_with_min1_and_non_diffusion_fallback",
             "stage1_hard_filters": _hard_filter_rule_payload(hard_filters_stage1),
             "real_hard_filters": _hard_filter_rule_payload(hard_filters_real),
             "soft_score": _phase3_soft_score_payload(
@@ -7926,12 +8054,16 @@ def select_final_optuna_finalists(
         or int(top_k_non_diffusion) != PHASE3_TOP_K_NON_DIFFUSION
     ):
         raise ValueError(
-            "Phase3 finalist selection is fixed to Top-2 diffusion vs Top-2 non-diffusion.",
+            "Phase3 finalist selection is fixed to target Top-2 diffusion + Top-2 non-diffusion "
+            "(minimum one diffusion + non-diffusion fallback).",
         )
     trials = list(auto_report.get("trials", []))
     if not trials:
         raise RuntimeError("Auto-iteration report has empty trials; cannot select final Optuna candidates.")
     required_count = PHASE3_TOP_K_DIFFUSION + PHASE3_TOP_K_NON_DIFFUSION
+    all_diffusion_raw = [
+        item for item in trials if _is_diffusion_algorithm(str(item.get("algorithm", "")))
+    ]
 
     trial_index: dict[tuple[str, str, int, int], dict[str, Any]] = {}
     for trial in trials:
@@ -8027,7 +8159,8 @@ def select_final_optuna_finalists(
                 non_diffusion_rejections.append(reason)
         non_diffusion_raw = filtered_non_diffusion_raw
 
-    available_count = len(diffusion_raw) + len(non_diffusion_raw)
+    diffusion_fallback_credit = 1 if (not diffusion_raw and all_diffusion_raw) else 0
+    available_count = len(diffusion_raw) + len(non_diffusion_raw) + int(diffusion_fallback_credit)
     if available_count < required_count:
         raise RuntimeError(
             "Insufficient finalists after hard filtering: "
@@ -8117,6 +8250,10 @@ def select_final_optuna_finalists(
         materialize(item, group="diffusion", rank=0)
         for item in diffusion_raw
     ]
+    all_diffusion_candidates = [
+        materialize(item, group="diffusion", rank=0)
+        for item in all_diffusion_raw
+    ]
     non_diffusion_candidates = [
         materialize(item, group="non_diffusion", rank=0)
         for item in non_diffusion_raw
@@ -8129,8 +8266,22 @@ def select_final_optuna_finalists(
         non_diffusion_candidates,
         score_weights=resolved_score_weights,
     )
+    _apply_soft_scores_to_finalist_candidates(
+        all_diffusion_candidates,
+        score_weights=resolved_score_weights,
+    )
     diffusion_ranked = sorted(
         diffusion_candidates,
+        key=lambda x: _phase3_trial_sort_key(
+            val_score=x.val_score,
+            val_sharpe=x.val_sharpe,
+            total_return=x.total_return,
+            seed=x.seed,
+            structural_id=x.structural_id,
+        ),
+    )
+    all_diffusion_ranked = sorted(
+        all_diffusion_candidates,
         key=lambda x: _phase3_trial_sort_key(
             val_score=x.val_score,
             val_sharpe=x.val_sharpe,
@@ -8149,28 +8300,29 @@ def select_final_optuna_finalists(
             structural_id=x.structural_id,
         ),
     )
+
     selected_diffusion = diffusion_ranked[: max(0, int(top_k_diffusion))]
-    selected_non_diffusion = non_diffusion_ranked[: max(0, int(top_k_non_diffusion))]
+    min_diffusion_required = 1 if all_diffusion_ranked else 0
+    min_diffusion_required = min(int(PHASE3_MIN_DIFFUSION), int(required_count), int(min_diffusion_required))
+    if len(selected_diffusion) < min_diffusion_required:
+        selected_ids = {id(item) for item in selected_diffusion}
+        for item in all_diffusion_ranked:
+            if id(item) in selected_ids:
+                continue
+            selected_diffusion.append(item)
+            selected_ids.add(id(item))
+            if len(selected_diffusion) >= min_diffusion_required:
+                break
 
     finalists.extend(selected_diffusion)
-    finalists.extend(selected_non_diffusion)
-
-    remaining_slots = required_count - len(finalists)
-    if remaining_slots > 0:
-        used = {id(item) for item in finalists}
-        overflow = [item for item in non_diffusion_ranked if id(item) not in used]
-        overflow.extend(item for item in diffusion_ranked if id(item) not in used)
-        overflow_sorted = sorted(
-            overflow,
-            key=lambda x: _phase3_trial_sort_key(
-                val_score=x.val_score,
-                val_sharpe=x.val_sharpe,
-                total_return=x.total_return,
-                seed=x.seed,
-                structural_id=x.structural_id,
-            ),
+    required_non_diffusion = max(0, int(required_count) - len(finalists))
+    if len(non_diffusion_ranked) < required_non_diffusion:
+        raise RuntimeError(
+            "Insufficient non-diffusion finalists after diffusion fallback: "
+            f"required={required_non_diffusion}, got={len(non_diffusion_ranked)}.",
         )
-        finalists.extend(overflow_sorted[:remaining_slots])
+    selected_non_diffusion = non_diffusion_ranked[:required_non_diffusion]
+    finalists.extend(selected_non_diffusion)
 
     if len(finalists) != required_count:
         raise RuntimeError(
@@ -8216,6 +8368,13 @@ def _assert_finalists_use_phase3_roster(
     if not allowed_diffusion or not allowed_non_diffusion:
         raise RuntimeError(
             "Phase3 RL roster is empty; check conf/exec/rl_candidates.yaml enabled_statuses.",
+        )
+
+    diffusion_count = sum(1 for item in finalists if str(item.group).strip().lower() == "diffusion")
+    if diffusion_count < int(PHASE3_MIN_DIFFUSION):
+        raise RuntimeError(
+            "Phase3 final promotion requires at least one diffusion finalist; "
+            f"got diffusion={diffusion_count}, non_diffusion={len(finalists) - diffusion_count}.",
         )
 
     for finalist in finalists:
@@ -8573,13 +8732,318 @@ def _resolve_loguniform_bounds(
     *,
     center: float | None,
     fallback_values: list[float],
+    range_ratio: float = 2.0,
 ) -> tuple[float, float]:
     positives = sorted({float(value) for value in fallback_values if float(value) > 0.0})
+    safe_ratio = max(1.01, float(range_ratio))
     if center is not None and center > 0.0:
-        return float(center * 0.5), float(center * 2.0)
+        return float(center / safe_ratio), float(center * safe_ratio)
     if positives:
         return float(min(positives)), float(max(positives))
     return 0.5, 2.0
+
+
+def _phase3_optuna_categorical(
+    trial: Any,
+    *,
+    param_name: str,
+    choices: list[Any],
+    default: Any,
+) -> Any:
+    resolved = list(choices)
+    if default is not None and default not in resolved:
+        resolved = [default, *resolved]
+    if not resolved:
+        return default
+    if len(resolved) == 1:
+        return resolved[0]
+    return trial.suggest_categorical(param_name, resolved)
+
+
+def _phase3_sample_temporal_override(
+    *,
+    trial: Any,
+    finalist: FinalistCandidate,
+    base_temporal: dict[str, Any],
+    search_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    temporal_override = copy.deepcopy(base_temporal)
+    temporal = finalist.variant.temporal
+    if temporal == "PatchTST":
+        patch_cfg = dict(search_cfg.get("patchtst", {}))
+        patch_len_choices = [int(v) for v in _as_list(patch_cfg.get("patch_len", [8, 16, 32]))]
+        stride_ratio_choices = [float(v) for v in _as_list(patch_cfg.get("stride_ratio", [0.25, 0.5, 1.0]))]
+        d_model_choices = [int(v) for v in _as_list(patch_cfg.get("d_model", [64, 128, 256]))]
+        n_layers_choices = [int(v) for v in _as_list(patch_cfg.get("n_layers", [2, 3, 4]))]
+        n_heads_map_raw = patch_cfg.get("n_heads_by_d_model", {})
+        n_heads_map = dict(n_heads_map_raw) if isinstance(n_heads_map_raw, dict) else {}
+
+        patch_len = int(
+            _phase3_optuna_categorical(
+                trial,
+                param_name="enc_patch_len",
+                choices=patch_len_choices,
+                default=int(temporal_override.get("patch_len", 16)),
+            ),
+        )
+        stride_ratio = float(
+            _phase3_optuna_categorical(
+                trial,
+                param_name="enc_stride_ratio",
+                choices=stride_ratio_choices,
+                default=0.5,
+            ),
+        )
+        d_model = int(
+            _phase3_optuna_categorical(
+                trial,
+                param_name="enc_d_model",
+                choices=d_model_choices,
+                default=int(temporal_override.get("d_model", 128)),
+            ),
+        )
+        n_layers = int(
+            _phase3_optuna_categorical(
+                trial,
+                param_name="enc_n_layers",
+                choices=n_layers_choices,
+                default=int(
+                    temporal_override.get(
+                        "n_layers",
+                        temporal_override.get("num_layers", 3),
+                    ),
+                ),
+            ),
+        )
+        head_candidates = [int(v) for v in _as_list(n_heads_map.get(str(d_model), [max(1, d_model // 16)]))]
+        base_n_heads = int(temporal_override.get("n_heads", head_candidates[0]))
+        if base_n_heads in head_candidates:
+            n_heads = int(base_n_heads)
+        else:
+            n_heads = int(head_candidates[0])
+        stride = max(1, int(round(float(patch_len) * float(stride_ratio))))
+        temporal_override.update(
+            {
+                "patch_len": int(patch_len),
+                "stride": int(stride),
+                "d_model": int(d_model),
+                "n_heads": int(n_heads),
+                "n_layers": int(n_layers),
+                "num_layers": int(n_layers),
+                "stride_ratio": float(stride_ratio),
+            },
+        )
+        return temporal_override
+
+    if temporal == "TCN":
+        tcn_cfg = dict(search_cfg.get("tcn", {}))
+        kernel_choices = [int(v) for v in _as_list(tcn_cfg.get("kernel_size", [2, 3, 5]))]
+        layer_choices = [int(v) for v in _as_list(tcn_cfg.get("num_layers", [4, 6, 8]))]
+        channel_choices = [int(v) for v in _as_list(tcn_cfg.get("channels", [32, 64, 128]))]
+        temporal_override.update(
+            {
+                "kernel_size": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="enc_kernel_size",
+                        choices=kernel_choices,
+                        default=int(temporal_override.get("kernel_size", 3)),
+                    ),
+                ),
+                "num_layers": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="enc_num_layers",
+                        choices=layer_choices,
+                        default=int(temporal_override.get("num_layers", 6)),
+                    ),
+                ),
+                "channel_width": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="enc_channels",
+                        choices=channel_choices,
+                        default=int(temporal_override.get("channel_width", 64)),
+                    ),
+                ),
+            },
+        )
+        return temporal_override
+
+    if temporal == "Mamba":
+        mamba_cfg = dict(search_cfg.get("mamba", {}))
+        d_model_choices = [int(v) for v in _as_list(mamba_cfg.get("d_model", [64, 128, 256]))]
+        layer_choices = [int(v) for v in _as_list(mamba_cfg.get("n_layers", [2, 4, 6]))]
+        d_conv_choices = [int(v) for v in _as_list(mamba_cfg.get("d_conv", [2, 4]))]
+        temporal_override.update(
+            {
+                "d_model": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="enc_d_model",
+                        choices=d_model_choices,
+                        default=int(temporal_override.get("d_model", 128)),
+                    ),
+                ),
+                "n_layers": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="enc_n_layers",
+                        choices=layer_choices,
+                        default=int(temporal_override.get("n_layers", 4)),
+                    ),
+                ),
+                "d_conv": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="enc_d_conv",
+                        choices=d_conv_choices,
+                        default=int(temporal_override.get("d_conv", 2)),
+                    ),
+                ),
+            },
+        )
+        return temporal_override
+
+    return temporal_override
+
+
+def _phase3_sample_mixer_override(
+    *,
+    trial: Any,
+    finalist: FinalistCandidate,
+    base_mixer: dict[str, Any],
+    search_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    mixer_override = copy.deepcopy(base_mixer)
+    mixer = finalist.variant.mixer
+    if mixer == "Attn":
+        mixer_cfg = dict(search_cfg.get("mixer_attn", {}))
+        head_choices = [int(v) for v in _as_list(mixer_cfg.get("n_heads", [4, 8, 16]))]
+        layer_choices = [int(v) for v in _as_list(mixer_cfg.get("num_layers", [1, 2, 3]))]
+        mixer_override.update(
+            {
+                "n_heads": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="mix_n_heads",
+                        choices=head_choices,
+                        default=int(mixer_override.get("n_heads", 8)),
+                    ),
+                ),
+                "num_layers": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="mix_num_layers",
+                        choices=layer_choices,
+                        default=int(mixer_override.get("num_layers", 1)),
+                    ),
+                ),
+            },
+        )
+        return mixer_override
+
+    if mixer == "DeepSets":
+        mixer_cfg = dict(search_cfg.get("mixer_deepsets", {}))
+        hidden_choices = [int(v) for v in _as_list(mixer_cfg.get("hidden_dim", [64, 128, 256]))]
+        layer_choices = [int(v) for v in _as_list(mixer_cfg.get("num_layers", [1, 2, 3]))]
+        mixer_override.update(
+            {
+                "hidden_dim": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="mix_hidden_dim",
+                        choices=hidden_choices,
+                        default=int(mixer_override.get("hidden_dim", 128)),
+                    ),
+                ),
+                "num_layers": int(
+                    _phase3_optuna_categorical(
+                        trial,
+                        param_name="mix_num_layers",
+                        choices=layer_choices,
+                        default=int(mixer_override.get("num_layers", 2)),
+                    ),
+                ),
+                "pool": "mean",
+            },
+        )
+        return mixer_override
+
+    return mixer_override
+
+
+def _phase3_sample_rl_override(
+    *,
+    trial: Any,
+    finalist: FinalistCandidate,
+    base_rl: dict[str, Any],
+    search_cfg: dict[str, Any],
+    learning_rate: float,
+) -> dict[str, Any]:
+    algo = _normalize_algorithm_name(finalist.algorithm)
+    algo_search = dict(dict(search_cfg.get("rl", {})).get(algo, {}))
+    rl_override: dict[str, Any] = {"learning_rate": float(learning_rate)}
+    if algo == "idql":
+        rl_override["policy_lr"] = float(learning_rate)
+        rl_override["critic_lr"] = float(learning_rate)
+        rl_override["value_lr"] = float(learning_rate)
+
+    def _int_choice(name: str, key: str, default: int) -> int:
+        choices = [int(v) for v in _as_list(algo_search.get(key, [default]))]
+        return int(_phase3_optuna_categorical(trial, param_name=name, choices=choices, default=int(base_rl.get(key, default))))
+
+    def _float_choice(name: str, key: str, default: float) -> float:
+        choices = [float(v) for v in _as_list(algo_search.get(key, [default]))]
+        return float(
+            _phase3_optuna_categorical(
+                trial,
+                param_name=name,
+                choices=choices,
+                default=float(base_rl.get(key, default)),
+            ),
+        )
+
+    if algo == "sac":
+        rl_override["batch_size"] = _int_choice("rl_batch_size", "batch_size", 16)
+        rl_override["gamma"] = _float_choice("rl_gamma", "gamma", 0.99)
+        rl_override["tau"] = _float_choice("rl_tau", "tau", 0.005)
+        return rl_override
+    if algo == "ppo":
+        rl_override["clip_range"] = _float_choice("rl_clip_range", "clip_range", 0.2)
+        rl_override["gae_lambda"] = _float_choice("rl_gae_lambda", "gae_lambda", 0.95)
+        rl_override["ent_coef"] = _float_choice("rl_ent_coef", "ent_coef", 0.005)
+        rl_override["n_steps"] = _int_choice("rl_n_steps", "n_steps", 128)
+        return rl_override
+    if algo == "idql":
+        rl_override["diffusion_steps"] = _int_choice("rl_diffusion_steps", "diffusion_steps", 6)
+        rl_override["expectile"] = _float_choice("rl_expectile", "expectile", 0.7)
+        rl_override["temperature"] = _float_choice("rl_temperature", "temperature", 1.0)
+        rl_override["weight_clip_max"] = _float_choice("rl_weight_clip_max", "weight_clip_max", 20.0)
+        return rl_override
+    if algo in {"diffusion_ql", "dtql"}:
+        rl_override["diffusion_steps"] = _int_choice("rl_diffusion_steps", "diffusion_steps", 6)
+        rl_override["hidden_dim"] = _int_choice("rl_hidden_dim", "hidden_dim", 128)
+        rl_override["q_weight"] = _float_choice("rl_q_weight", "q_weight", 1.0)
+        if algo == "dtql":
+            rl_override["trust_region_weight"] = _float_choice(
+                "rl_trust_region_weight",
+                "trust_region_weight",
+                0.5,
+            )
+        return rl_override
+    return rl_override
+
+
+def _phase3_fold_prune_bucket(reason: str) -> str:
+    text = str(reason).strip().lower()
+    if text.startswith("hard_gate"):
+        return "hard_gate"
+    if text.startswith("hyperband"):
+        return "hyperband"
+    if text.startswith("gap_rule"):
+        return "gap_rule"
+    return "other"
 
 
 def _suggest_trial_value(
@@ -8714,8 +9178,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
 
     optuna_cfg = dict(search_cfg.get("optuna", {}))
     use_real_optuna = bool(optuna_cfg.get("enabled", True))
-    env_search_cfg = dict(search_cfg.get("env", {}))
-    lookback_choices = [int(v) for v in _as_list(env_search_cfg.get("lookback"))] or [int(env_cfg.get("lookback", 8))]
+    lookback_choices = [8, 12, 16]
     max_lookback = max([int(env_cfg.get("lookback", 8)), *lookback_choices])
     trial_plan: list[tuple[int, int, FinalistCandidate, dict[str, Any]]] = []
     if not use_real_optuna:
@@ -8777,6 +9240,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     if aggregate_method not in {"median", "mean_std"}:
         aggregate_method = "median"
     aggregate_std_penalty = float(aggregation_cfg.get("std_penalty", 0.25))
+    scale_range_ratio = float(optuna_cfg.get("scale_range_ratio", 1.6))
+    final_optuna_fold_prune_counts: dict[str, dict[str, int]] = {}
+    print(
+        "FINAL_OPTUNA_FOLD_PRUNE_CONFIG "
+        f"scale_range_ratio={scale_range_ratio:.3f} "
+        "hard_gate=max_drawdown<=0.35,max_turnover<=0.30,min_total_return>=0.0 "
+        "gap_rule=median_sharpe_so_far<best_median_sharpe-0.2 after>=2folds",
+        flush=True,
+    )
     try:
         if use_real_optuna:
             optuna = _load_optuna_module()
@@ -8800,14 +9272,14 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             max_trials = max(1, max_trials)
 
             for finalist_idx, finalist in enumerate(finalists, start=1):
-                structural_candidates = build_structural_trial_specs(
+                structural_defaults = build_structural_trial_specs(
                     finalist.variant,
                     model_cfg=model_cfg,
                     search_cfg=search_cfg,
                     dry_run=dry_run,
                     seed=seed + finalist_idx * 97,
                 )
-                default_structural = copy.deepcopy(structural_candidates[0])
+                default_structural = copy.deepcopy(structural_defaults[0])
                 base_temporal = dict(finalist.model_overrides.get("temporal", {}))
                 base_mixer = dict(finalist.model_overrides.get("mixer", {}))
                 if not base_temporal:
@@ -8825,15 +9297,35 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     "min_weight": float(env_cfg.get("min_weight", 0.0)),
                 }
                 base_rl = dict(rl_cfg.get(finalist.algorithm, {}))
-                algo_search = dict(dict(search_cfg.get("rl", {})).get(finalist.algorithm, {}))
                 scale_logit_bounds = _resolve_loguniform_bounds(
                     center=phase3_1_logit_scale if phase3_1_logit_scale is not None else finalist.logit_scale,
                     fallback_values=[float(v) for v in _as_list(search_cfg.get("logit_scales", [finalist.logit_scale]))],
+                    range_ratio=scale_range_ratio,
                 )
                 scale_cash_bounds = _resolve_loguniform_bounds(
                     center=phase3_1_cash_scale if phase3_1_cash_scale is not None else finalist.cash_scale,
                     fallback_values=[float(v) for v in _as_list(search_cfg.get("cash_scales", [finalist.cash_scale]))],
+                    range_ratio=scale_range_ratio,
                 )
+                print(
+                    "FINAL_OPTUNA_SCALE_BOUNDS "
+                    f"finalist={finalist.finalist_id} "
+                    f"logit_scale_low={float(scale_logit_bounds[0]):.6f} "
+                    f"logit_scale_high={float(scale_logit_bounds[1]):.6f} "
+                    f"cash_scale_low={float(scale_cash_bounds[0]):.6f} "
+                    f"cash_scale_high={float(scale_cash_bounds[1]):.6f} "
+                    f"trials={max_trials}",
+                    flush=True,
+                )
+                best_median_sharpe_ref = {"value": float("-inf")}
+                finalist_prune_counts = {
+                    "hard_gate": 0,
+                    "hyperband": 0,
+                    "gap_rule": 0,
+                    "other": 0,
+                    "total": 0,
+                }
+                final_optuna_fold_prune_counts[finalist.finalist_id] = finalist_prune_counts
 
                 study = optuna.create_study(
                     direction="minimize",
@@ -8851,20 +9343,18 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         + algo_offset.get(finalist.algorithm, 19)
                     )
 
-                    if len(structural_candidates) <= 1:
-                        structural = copy.deepcopy(default_structural)
-                    else:
-                        structural_idx = int(
-                            trial.suggest_int(
-                                "structural_idx",
-                                0,
-                                len(structural_candidates) - 1,
-                            ),
-                        )
-                        structural = copy.deepcopy(structural_candidates[structural_idx])
-
-                    temporal_override = copy.deepcopy(dict(structural.get("temporal", base_temporal)))
-                    mixer_override = copy.deepcopy(dict(structural.get("mixer", base_mixer)))
+                    temporal_override = _phase3_sample_temporal_override(
+                        trial=trial,
+                        finalist=finalist,
+                        base_temporal=base_temporal,
+                        search_cfg=search_cfg,
+                    )
+                    mixer_override = _phase3_sample_mixer_override(
+                        trial=trial,
+                        finalist=finalist,
+                        base_mixer=base_mixer,
+                        search_cfg=search_cfg,
+                    )
                     logit_scale = float(
                         trial.suggest_float(
                             "logit_scale",
@@ -8883,43 +9373,28 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     )
                     topk = finalist.topk
                     lookback = int(
-                        _suggest_trial_value(
+                        _phase3_optuna_categorical(
                             trial,
                             param_name="lookback",
-                            raw_space=lookback_choices,
+                            choices=lookback_choices,
                             default=base_env["lookback"],
                         ),
                     )
-
-                    rl_override = copy.deepcopy(base_rl)
-                    for key, raw_space in algo_search.items():
-                        sampled = _suggest_trial_value(
+                    learning_rate = float(
+                        _phase3_optuna_categorical(
                             trial,
-                            param_name=f"rl_{key}",
-                            raw_space=raw_space,
-                            default=rl_override.get(key),
-                        )
-                        if sampled is None:
-                            continue
-                        if key in {
-                            "batch_size",
-                            "n_steps",
-                            "n_epochs",
-                            "train_freq",
-                            "gradient_steps",
-                            "hidden_dim",
-                            "diffusion_steps",
-                            "utd_ratio",
-                            "update_to_data_ratio",
-                        }:
-                            rl_override[key] = int(sampled)
-                        elif key in {"weight_clip_enabled"}:
-                            rl_override[key] = bool(sampled)
-                        else:
-                            try:
-                                rl_override[key] = float(sampled)
-                            except (TypeError, ValueError):
-                                rl_override[key] = sampled
+                            param_name="learning_rate",
+                            choices=[1e-4, 3e-4],
+                            default=float(base_rl.get("learning_rate", 3e-4)),
+                        ),
+                    )
+                    rl_override = _phase3_sample_rl_override(
+                        trial=trial,
+                        finalist=finalist,
+                        base_rl=base_rl,
+                        search_cfg=search_cfg,
+                        learning_rate=learning_rate,
+                    )
 
                     trial_model_cfg = _apply_structural_overrides(
                         base_model_cfg=model_cfg,
@@ -8945,60 +9420,121 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     algo_cfg_local.update(dict(rl_override))
                     trial_rl_cfg[finalist.algorithm] = algo_cfg_local
 
+                    def _fold_prune_hook(payload: dict[str, Any]) -> tuple[bool, str | None]:
+                        fold_index = int(payload.get("fold_index", 0))
+                        fold_metrics = dict(payload.get("fold_metrics", {}))
+                        metrics_so_far = list(payload.get("metrics_by_fold", []))
+                        sharpe_values = [float(item.get("val_sharpe", 0.0)) for item in metrics_so_far]
+                        median_sharpe_so_far = float(np.median(np.asarray(sharpe_values, dtype=np.float64)))
+                        total_return_fold = float(fold_metrics.get("total_return", 0.0))
+                        max_drawdown_fold = _to_optional_float(fold_metrics.get("max_drawdown"))
+                        turnover_fold = _to_optional_float(fold_metrics.get("turnover"))
+
+                        trial.report(float(-median_sharpe_so_far), step=max(1, fold_index))
+
+                        hard_gate_failed = (
+                            total_return_fold < 0.0
+                            or (
+                                max_drawdown_fold is not None
+                                and max_drawdown_fold > float(hard_filters.max_drawdown_limit)
+                            )
+                            or (
+                                turnover_fold is not None
+                                and turnover_fold > float(hard_filters.max_turnover_limit)
+                            )
+                        )
+                        if hard_gate_failed:
+                            return (
+                                True,
+                                "hard_gate:return<0_or_mdd>0.35_or_turnover>0.30",
+                            )
+                        if trial.should_prune():
+                            return True, "hyperband:trial.should_prune"
+
+                        best_median_so_far = float(best_median_sharpe_ref["value"])
+                        if (
+                            len(metrics_so_far) >= 2
+                            and np.isfinite(best_median_so_far)
+                            and (median_sharpe_so_far < (best_median_so_far - 0.2))
+                        ):
+                            return (
+                                True,
+                                f"gap_rule:median_sharpe<{best_median_so_far - 0.2:.6f}",
+                            )
+                        return False, None
+
                     seed_run_payloads: list[dict[str, Any]] = []
                     sharpe_values: list[float] = []
                     return_values: list[float] = []
                     for seed_idx in range(n_seed_aggregate):
                         run_seed = int(trial_seed + (seed_idx * 100_003))
                         run_structural_id = int((trial_id * 100) + (seed_idx + 1))
-                        if _is_diffusion_algorithm(finalist.algorithm):
-                            (
-                                val_sharpe,
-                                total_return,
-                                checkpoint_path,
-                                metrics_by_fold,
-                                metrics_agg,
-                                val_score,
-                            ) = _run_single_diffusion_trial(
-                                variant=finalist.variant,
-                                algorithm=finalist.algorithm,
-                                seed=run_seed,
-                                structural_id=run_structural_id,
-                                logit_scale=logit_scale,
-                                cash_scale=cash_scale,
-                                topk=topk,
-                                validation_folds=validation_folds,
-                                env_cfg=trial_env_cfg,
-                                model_cfg=trial_model_cfg,
-                                rl_cfg=trial_rl_cfg,
-                                tiny_paths=tiny_paths,
-                                run_dir=run_dir,
-                                dry_run=dry_run,
+                        try:
+                            if _is_diffusion_algorithm(finalist.algorithm):
+                                (
+                                    val_sharpe,
+                                    total_return,
+                                    checkpoint_path,
+                                    metrics_by_fold,
+                                    metrics_agg,
+                                    val_score,
+                                ) = _run_single_diffusion_trial(
+                                    variant=finalist.variant,
+                                    algorithm=finalist.algorithm,
+                                    seed=run_seed,
+                                    structural_id=run_structural_id,
+                                    logit_scale=logit_scale,
+                                    cash_scale=cash_scale,
+                                    topk=topk,
+                                    validation_folds=validation_folds,
+                                    env_cfg=trial_env_cfg,
+                                    model_cfg=trial_model_cfg,
+                                    rl_cfg=trial_rl_cfg,
+                                    tiny_paths=tiny_paths,
+                                    run_dir=run_dir,
+                                    dry_run=dry_run,
+                                    fold_prune_hook=_fold_prune_hook,
+                                )
+                            else:
+                                (
+                                    val_sharpe,
+                                    total_return,
+                                    checkpoint_path,
+                                    metrics_by_fold,
+                                    metrics_agg,
+                                    val_score,
+                                ) = _run_single_structural_sb3_trial(
+                                    variant=finalist.variant,
+                                    algorithm=finalist.algorithm,
+                                    seed=run_seed,
+                                    structural_id=run_structural_id,
+                                    logit_scale=logit_scale,
+                                    cash_scale=cash_scale,
+                                    topk=topk,
+                                    validation_folds=validation_folds,
+                                    env_cfg=trial_env_cfg,
+                                    model_cfg=trial_model_cfg,
+                                    rl_cfg=trial_rl_cfg,
+                                    tiny_paths=tiny_paths,
+                                    run_dir=run_dir,
+                                    dry_run=dry_run,
+                                    fold_prune_hook=_fold_prune_hook,
+                                )
+                        except _Phase3FoldPruned as fold_pruned_exc:
+                            reason = str(fold_pruned_exc.reason)
+                            bucket = _phase3_fold_prune_bucket(reason)
+                            finalist_prune_counts["total"] = int(finalist_prune_counts["total"]) + 1
+                            finalist_prune_counts[bucket] = int(finalist_prune_counts.get(bucket, 0)) + 1
+                            trial.set_user_attr("phase3_fold_prune_reason", reason)
+                            print(
+                                "FINAL_OPTUNA_FOLD_PRUNE "
+                                f"finalist={finalist.finalist_id} "
+                                f"trial_id={trial_id} "
+                                f"seed={run_seed} "
+                                f"reason={reason}",
+                                flush=True,
                             )
-                        else:
-                            (
-                                val_sharpe,
-                                total_return,
-                                checkpoint_path,
-                                metrics_by_fold,
-                                metrics_agg,
-                                val_score,
-                            ) = _run_single_structural_sb3_trial(
-                                variant=finalist.variant,
-                                algorithm=finalist.algorithm,
-                                seed=run_seed,
-                                structural_id=run_structural_id,
-                                logit_scale=logit_scale,
-                                cash_scale=cash_scale,
-                                topk=topk,
-                                validation_folds=validation_folds,
-                                env_cfg=trial_env_cfg,
-                                model_cfg=trial_model_cfg,
-                                rl_cfg=trial_rl_cfg,
-                                tiny_paths=tiny_paths,
-                                run_dir=run_dir,
-                                dry_run=dry_run,
-                            )
+                            raise optuna.TrialPruned(reason)
 
                         sharpe_values.append(float(val_sharpe))
                         return_values.append(float(total_return))
@@ -9070,6 +9606,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         val_score=float(aggregate_score),
                     )
                     results.append(result)
+                    best_median_sharpe_ref["value"] = max(float(best_median_sharpe_ref["value"]), float(agg_val_sharpe))
                     trial.set_user_attr("phase3_seed_agg_method", aggregate_method)
                     trial.set_user_attr("phase3_seed_agg_n", int(n_seed_aggregate))
                     trial.set_user_attr("phase3_val_sharpe", float(agg_val_sharpe))
@@ -9083,6 +9620,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         f"cash_scale={cash_scale:.4f} "
                         f"topk={topk} "
                         f"lookback={lookback} "
+                        f"learning_rate={learning_rate:.6f} "
                         f"seed_agg={aggregate_method}x{n_seed_aggregate} "
                         f"objective={aggregate_score:.6f} "
                         f"val_sharpe={agg_val_sharpe:.6f} "
@@ -9095,21 +9633,65 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         "logit_scale": float(finalist.logit_scale),
                         "cash_scale": float(finalist.cash_scale),
                         "lookback": int(base_env["lookback"]),
+                        "learning_rate": float(base_rl.get("learning_rate", 3e-4)),
                     }
-                    if len(structural_candidates) > 1:
-                        base_params["structural_idx"] = 0
-                    for key, raw_space in algo_search.items():
-                        choices = _as_list(raw_space)
-                        if not choices:
-                            continue
-                        base_value = base_rl.get(key)
-                        if base_value in choices:
-                            base_params[f"rl_{key}"] = base_value
-                        else:
-                            base_params[f"rl_{key}"] = choices[0]
+                    if finalist.variant.temporal == "PatchTST":
+                        base_params["enc_patch_len"] = int(base_temporal.get("patch_len", 16))
+                        base_params["enc_stride_ratio"] = float(base_temporal.get("stride_ratio", 0.5))
+                        base_params["enc_d_model"] = int(base_temporal.get("d_model", 128))
+                        base_params["enc_n_layers"] = int(
+                            base_temporal.get("n_layers", base_temporal.get("num_layers", 3)),
+                        )
+                    elif finalist.variant.temporal == "TCN":
+                        base_params["enc_kernel_size"] = int(base_temporal.get("kernel_size", 3))
+                        base_params["enc_num_layers"] = int(base_temporal.get("num_layers", 6))
+                        base_params["enc_channels"] = int(base_temporal.get("channel_width", 64))
+                    elif finalist.variant.temporal == "Mamba":
+                        base_params["enc_d_model"] = int(base_temporal.get("d_model", 128))
+                        base_params["enc_n_layers"] = int(base_temporal.get("n_layers", 4))
+                        base_params["enc_d_conv"] = int(base_temporal.get("d_conv", 2))
+
+                    if finalist.variant.mixer == "Attn":
+                        base_params["mix_n_heads"] = int(base_mixer.get("n_heads", 8))
+                        base_params["mix_num_layers"] = int(base_mixer.get("num_layers", 1))
+                    elif finalist.variant.mixer == "DeepSets":
+                        base_params["mix_hidden_dim"] = int(base_mixer.get("hidden_dim", 128))
+                        base_params["mix_num_layers"] = int(base_mixer.get("num_layers", 2))
+
+                    normalized_algo = _normalize_algorithm_name(finalist.algorithm)
+                    if normalized_algo == "sac":
+                        base_params["rl_batch_size"] = int(base_rl.get("batch_size", 16))
+                        base_params["rl_gamma"] = float(base_rl.get("gamma", 0.99))
+                        base_params["rl_tau"] = float(base_rl.get("tau", 0.005))
+                    elif normalized_algo == "ppo":
+                        base_params["rl_clip_range"] = float(base_rl.get("clip_range", 0.2))
+                        base_params["rl_gae_lambda"] = float(base_rl.get("gae_lambda", 0.95))
+                        base_params["rl_ent_coef"] = float(base_rl.get("ent_coef", 0.005))
+                        base_params["rl_n_steps"] = int(base_rl.get("n_steps", 128))
+                    elif normalized_algo == "idql":
+                        base_params["rl_diffusion_steps"] = int(base_rl.get("diffusion_steps", 6))
+                        base_params["rl_expectile"] = float(base_rl.get("expectile", 0.7))
+                        base_params["rl_temperature"] = float(base_rl.get("temperature", 1.0))
+                        base_params["rl_weight_clip_max"] = float(base_rl.get("weight_clip_max", 20.0))
+                    elif normalized_algo in {"diffusion_ql", "dtql"}:
+                        base_params["rl_diffusion_steps"] = int(base_rl.get("diffusion_steps", 6))
+                        base_params["rl_hidden_dim"] = int(base_rl.get("hidden_dim", 128))
+                        base_params["rl_q_weight"] = float(base_rl.get("q_weight", 1.0))
+                        if normalized_algo == "dtql":
+                            base_params["rl_trust_region_weight"] = float(base_rl.get("trust_region_weight", 0.5))
                     study.enqueue_trial(base_params)
 
                 study.optimize(_objective, n_trials=max_trials, show_progress_bar=False)
+                print(
+                    "FINAL_OPTUNA_FOLD_PRUNE_SUMMARY "
+                    f"finalist={finalist.finalist_id} "
+                    f"total={int(finalist_prune_counts['total'])} "
+                    f"hard_gate={int(finalist_prune_counts['hard_gate'])} "
+                    f"hyperband={int(finalist_prune_counts['hyperband'])} "
+                    f"gap_rule={int(finalist_prune_counts['gap_rule'])} "
+                    f"other={int(finalist_prune_counts['other'])}",
+                    flush=True,
+                )
         else:
             for finalist_idx, trial_id, finalist, spec in trial_plan:
                 trial_seed = (
@@ -9383,6 +9965,17 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             flush=True,
         )
 
+    total_fold_prune_counts = {
+        "total": 0,
+        "hard_gate": 0,
+        "hyperband": 0,
+        "gap_rule": 0,
+        "other": 0,
+    }
+    for counts in final_optuna_fold_prune_counts.values():
+        for key in total_fold_prune_counts:
+            total_fold_prune_counts[key] += int(counts.get(key, 0))
+
     report_trials = []
     for item in sorted(
         results,
@@ -9441,7 +10034,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "selection_rule": {
             "top_k_diffusion": top_k_diffusion,
             "top_k_non_diffusion": top_k_non_diffusion,
-            "rule_name": "top2_vs_top2_with_diffusion_hardfilter_fallback",
+            "rule_name": "target_top2_diffusion_with_min1_and_non_diffusion_fallback",
             "hard_filters": _hard_filter_rule_payload(hard_filters),
             "soft_score": _phase3_soft_score_payload(
                 weights=score_weights,
@@ -9461,10 +10054,22 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "enabled": bool(use_real_optuna),
             "sampler": "TPESampler(multivariate=True, group=True)",
             "pruner": str(optuna_cfg.get("pruner", "hyperband")),
+            "scale_range_ratio": float(scale_range_ratio),
             "seed_aggregation": {
                 "method": aggregate_method,
                 "n_seeds": int(n_seed_aggregate),
                 "std_penalty": float(aggregate_std_penalty),
+            },
+            "fold_pruning": {
+                "enabled": bool(use_real_optuna),
+                "threshold_gap": 0.2,
+                "hard_gate": {
+                    "min_total_return": 0.0,
+                    "max_drawdown": 0.35,
+                    "max_turnover": 0.30,
+                },
+                "counts_by_finalist": final_optuna_fold_prune_counts,
+                "total_counts": total_fold_prune_counts,
             },
         },
         "finalists": [
@@ -12152,7 +12757,7 @@ def run_phase4_lean_sanity_real(config: dict[str, Any], *, dry_run: bool) -> Non
         "dry_run": False,
         "source_best_models_report": str(best_models_report),
         "source_best_models_run_mode": source_run_mode,
-        "selection_rule": "top2_vs_top2_hardcoded",
+        "selection_rule": "target_top2_diffusion_with_min1_and_non_diffusion_fallback",
         "validation_window": {
             "start_date": str(resolved_start_date),
             "end_date": str(resolved_end_date),
