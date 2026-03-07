@@ -1,0 +1,28 @@
+includes:
+  - conf/data/sp100_phase_b_raw.yaml
+  - conf/env/pseudo_moc_baseline.yaml
+  - conf/exec/lean_local.yaml
+  - conf/exec/moomoo_fee.yaml
+  - conf/exec/price_stage_b.yaml
+
+runner: phase_b_paper_trading
+seed: 20260303
+
+input:
+  four_track_root: runs/reports
+  friction_root: runs/friction_calibration
+
+paper:
+  start_date: "2025-01-02"
+  end_date: "2026-02-20"
+  max_tracking_error_pct: 10.0
+  max_steps: null
+  dry_run_use_tiny_data: true
+  dry_run_tiny_start_date: "2023-01-03"
+  dry_run_tiny_days: 320
+  dry_run_start_date: "2023-07-03"
+  dry_run_end_date: "2023-12-29"
+  dry_run_max_steps: 40
+
+run:
+  output_dir: runs/paper_trading

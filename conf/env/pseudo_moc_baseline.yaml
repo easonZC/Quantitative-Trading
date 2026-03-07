@@ -1,0 +1,5 @@
+includes:
+  - conf/env/intraday_baseline.yaml
+
+env:
+  execution_mode: PSEUDO_MOC_FRACTIONAL

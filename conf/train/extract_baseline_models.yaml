@@ -1,0 +1,9 @@
+includes:
+  - conf/exec/moomoo_fee.yaml
+
+runner: extract_baseline_models
+
+promotion:
+  matrix_root: runs/matrix
+  output_dir: baseline_models
+  promotion_rules_path: conf/exec/promotion_rules.yaml

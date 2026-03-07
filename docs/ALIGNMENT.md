@@ -1,0 +1,50 @@
+# 对齐分层与 Phase3 准入规则
+
+## 1. 目的
+- 为 Encoder / Mixer / RL Agent 提供统一的可审计对齐标签。
+- 将“可跑”与“可进入 Phase3 排名”分离，避免低对齐实现混入正式流水线。
+
+## 2. 对齐注册表
+- 配置文件：`conf/model_alignment.yaml`
+- 分组：`encoders` / `mixers` / `rl_agents`
+- 每个条目字段：
+  - `alignment_tier`: `high | mid | low | smoke | banned`
+  - `impl_mode`: `official-faithful | project-adapted`
+  - `impl_mode_version`: 实现版本号（字符串）
+
+## 3. 分层定义
+- `high`: 核心算法语义与官方实现高度一致，可用于正式 Phase3。
+- `mid`: 项目化改造版本，核心思想一致，可用于正式 Phase3（需在报告写明语义ID）。
+- `low`: 可运行但偏差较大，不建议进入正式排名。
+- `smoke`: 仅用于回归/烟测，不得进入 Phase3。
+- `banned`: 明确禁止进入 Phase3。
+
+## 4. Phase3 硬规则（代码层面）
+- `alignment_tier == banned`：Phase3 直接拒绝运行。
+- `alignment_tier == smoke`：Phase3 直接拒绝运行，仅允许 validate/dry-run 脚本。
+- 当前关键约束：
+  - `diffusion_bc_proxy` = `banned`
+  - `idql_mid` = `smoke`
+  - `idql` = `high`
+
+## 5. 报告元数据要求
+Phase2/Phase3/Phase4 关键报告条目统一写入：
+- `algo_key` / `encoder_key` / `mixer_key`
+- `alignment_tier` / `impl_mode` / `impl_mode_version`
+- `data_mode`（默认 `rollout_dataset`）
+- `eval_protocol_id`（默认 `v1`）
+- `seed` / `git_sha` / `config_hash`
+- `algo_semantics_id`（用于算法语义审计）
+
+## 6. 变更原则
+- 任何影响历史可比性的实现变更，必须 bump `impl_mode_version`。
+- 新增算法 key 必须先登记到 `conf/model_alignment.yaml`，再接入训练流水线。
+
+## 7. 最小验证脚本
+- 脚本：`scripts/validate_alignment_patchtst_diffusion.py`
+- 用途：
+  - 打印 alignment 注册表快照
+  - 运行 4 组最小 dry-run 校验（SAC/TCN、SAC/PatchTST、Diffusion-QL/PatchTST、IDQL/PatchTST）
+  - 验证 `idql_mid` 与 `diffusion_bc_proxy` 在 Phase3 的硬拒绝
+- 运行命令：
+  - `python scripts/validate_alignment_patchtst_diffusion.py --output-dir runs/alignment_validate`

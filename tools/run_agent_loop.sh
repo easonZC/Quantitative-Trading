@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ITER_MAX=${ITER_MAX:-500}
+# 这是一个自动化 Agent 循环执行脚本，核心功能是：
+# 1. 从 TODO.md 中提取未完成的任务（- [ ]
+# 2. 调用 autopush 脚本执行任务
+# 3. 记录日志并统计连续失败次数，超过阈值则自动停止循环，防止死循环
+# 4. 单轮最多执行 ITER_MAX 次，默认 100 次，每次循环后休眠 SLEEP_SEC 秒，默认 60 秒
+ITER_MAX=${ITER_MAX:-100}
 SLEEP_SEC=${SLEEP_SEC:-60}
 FAIL_THRESHOLD=5  # 连续失败 5 次就开启熔断
 fail_count=0
@@ -51,7 +56,7 @@ for ((i=1; i<=ITER_MAX; i++)); do
 2. 当你认为代码修改完毕并通过测试后：
    a) 你必须打开项目根目录的 TODO.md 文件，找到你刚才执行的这个任务，将开头的 '- [ ]' 修改为 '- [x]'。
    b) 你必须打开项目根目录的 AGENT_STATE.md 文件，将你的执行记录简要更新至该文件。
-3. 把上述两份文档与代码的改动一起 git commit 并结束运行。切勿自己发明新任务去干！"
+3. 如果上下文中存在 runs/_last_pytest.log 且内容为报错，你的【首要任务】是先查明并修复该报错（往往发生在上一次循环中），修复后再次确保核心逻辑跑通。所有代码和文档修改将被外层脚本自动 commit，你无需手动执行 git 操作！"
 
   # 3. 执行核心 (调用 autopush)
   set +e

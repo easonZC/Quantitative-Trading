@@ -1,0 +1,21 @@
+includes:
+  - conf/data/sp100_adj.yaml
+  - conf/env/intraday_baseline.yaml
+  - conf/exec/moomoo_fee.yaml
+
+runner: phase4_friction_calibration_real
+seed: 20260304
+
+input:
+  best_models_report: best_models/best_models_report.json
+
+friction_calibration_real:
+  cv_folds_path: conf/exec/cv_folds.yaml
+  friction_grid_path: conf/exec/friction_grid.yaml
+  objective:
+    order_weight: 0.05
+    failure_weight: 1.00
+
+run:
+  run_mode: REAL
+  output_dir: runs/friction_calibration

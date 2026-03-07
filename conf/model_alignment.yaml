@@ -1,0 +1,61 @@
+encoders:
+  tcn:
+    alignment_tier: high
+    impl_mode: official-faithful
+    impl_mode_version: "20260305_tcn_v1"
+  mamba:
+    alignment_tier: mid
+    impl_mode: project-adapted
+    impl_mode_version: "20260305_mamba_project_v1"
+  patchtst:
+    alignment_tier: high
+    impl_mode: official-faithful
+    impl_mode_version: "20260305_patchtst_hialign"
+
+mixers:
+  none:
+    alignment_tier: high
+    impl_mode: project-adapted
+    impl_mode_version: "20260305_none_v1"
+  attn:
+    alignment_tier: high
+    impl_mode: project-adapted
+    impl_mode_version: "20260305_attn_v1"
+  deepsets:
+    alignment_tier: high
+    impl_mode: official-faithful
+    impl_mode_version: "20260305_deepsets_v1"
+
+rl_agents:
+  sac:
+    alignment_tier: high
+    impl_mode: official-faithful
+    impl_mode_version: "20260305_sb3_sac_v1"
+  ppo:
+    alignment_tier: high
+    impl_mode: official-faithful
+    impl_mode_version: "20260305_sb3_ppo_v1"
+  diffusion_ql:
+    alignment_tier: mid
+    impl_mode: project-adapted
+    impl_mode_version: "20260305_diffusion_ql_v1"
+  dtql:
+    alignment_tier: mid
+    impl_mode: project-adapted
+    impl_mode_version: "20260305_dtql_v1"
+  idql:
+    alignment_tier: high
+    impl_mode: official-faithful
+    impl_mode_version: "20260305_idql_official_v1"
+  idql_mid:
+    alignment_tier: smoke
+    impl_mode: project-adapted
+    impl_mode_version: "20260305_idql_mid_smoke"
+  diffusion_bc_proxy:
+    alignment_tier: banned
+    impl_mode: project-adapted
+    impl_mode_version: "20260305_banned"
+  edp:
+    alignment_tier: low
+    impl_mode: project-adapted
+    impl_mode_version: "20260305_edp_planned"

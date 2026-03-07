@@ -54,14 +54,12 @@ fi
 
 # 验收
 set +e
-pytest -q 2>&1 | tee "${RUN_DIR}/pytest.log"
+
+PYTHONPATH=. pytest -q 2>&1 | tee "${RUN_DIR}/pytest.log"
 rc_pytest=${PIPESTATUS[0]}
 set -e
-cp -f "${RUN_DIR}/pytest.log" runs/_last_pytest.log || true
-
-if [[ $rc_pytest -ne 0 ]]; then
-  echo "pytest failed (rc=${rc_pytest})"
-  exit $rc_pytest
+if [[ -f "${RUN_DIR}/pytest.log" ]]; then
+  cat "${RUN_DIR}/pytest.log" > "runs/_last_pytest.log.tmp" && mv -f "runs/_last_pytest.log.tmp" "runs/_last_pytest.log" || true
 fi
 
 # 有改动才提交
@@ -75,4 +73,9 @@ if ! git diff --quiet; then
   echo "Pushed branch: $branch"
 else
   echo "No changes to commit."
+fi
+
+if [[ $rc_pytest -ne 0 ]]; then
+  echo "pytest failed (rc=${rc_pytest})"
+  exit $rc_pytest
 fi

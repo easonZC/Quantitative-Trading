@@ -1,0 +1,9 @@
+includes:
+  - conf/data/sp100_adj.yaml
+
+env:
+  intraday_snapshot_path: data/intraday/raw/snapshot_1545.parquet
+  intraday_exec_path: data/intraday/raw/exec_sequence_v2.parquet
+
+run:
+  data_version: sp100_phase_b_raw_v1

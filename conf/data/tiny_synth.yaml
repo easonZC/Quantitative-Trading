@@ -1,0 +1,8 @@
+env:
+  use_tiny_data: true
+  tiny_days: 24
+  tiny_start_date: "2024-01-02"
+  universe_col: symbol
+
+run:
+  data_version: tiny_synth_v1

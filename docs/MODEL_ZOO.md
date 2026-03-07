@@ -10,6 +10,110 @@
 > 重要：本项目主线采用 **SchemeA（Logits Action）**：Policy 输出连续动作 `a_t∈[-1,1]^(N+1)`（logits/偏好分），环境/执行层将 logits 映射为可执行权重（entmax/sparsemax + hard TopK + band/min_notional 等执行约束）。  
 > 这保证了与 SB3/Tianshou 等标准 RL 工具链兼容，同时把“可执行约束”统一放在执行端，避免口径漂移。
 
+## 🚨 Agent Global Rules (MUST FOLLOW)
+
+1) **MODEL_ZOO is the single source of truth.** Any new `encoder/mixer/mapping/rl_agent` key must be registered here (with external anchor + project path + status) **before** it is used in code.  
+2) **No improvisation on algorithm names.** Phase 3 “Plug-and-play RL” must read candidates from `conf/exec/rl_candidates.yaml` only.  
+3) **Online vs Offline/Generative placement rule:**  
+   - Online RL inference wrappers (SB3 SAC/PPO) live in `src/policies/` and are loaded via `PolicyLoader`.  
+   - Offline/Generative RL implementations (Diffusion‑QL/DTQL/IDQL/EDP/TD3+BC/IQL/DT) live in `src/rl_agents/`.
+
+## Registry IDs (Machine Readable, enforced by tests)
+
+> Source: runtime registry constants in `src/train.py`.
+
+```yaml
+registry_ids:
+  encoder:
+    - tcn
+    - mamba_ssm
+    - fallback_gru
+    - patchtst
+  mixer:
+    - none
+    - attn
+    - deepsets
+  mapping:
+    - entmax_only
+    - entmax_hard
+  rl_agent:
+    - sac
+    - ppo
+    - diffusion_ql
+    - dtql
+    - idql
+    - idql_mid
+    - diffusion_bc_proxy
+```
+
+> `idql_mid` is `SMOKE_ONLY`; `diffusion_bc_proxy` is `BANNED` and cannot enter Phase3.
+
+## Project Implementation Status (Single Source of Truth)
+
+> **Rule:** Any model/agent used in `REAL` runs must appear in this table with `Implemented=True`, a repo-verified reference, and a concrete path in this project.
+
+| Category | Key (registry id) | Implemented | Project Path (must exist) | External Anchor |
+|---|---:|---:|---|---|
+| Encoder | `mamba_ssm` | ✅ | `src/models/encoders/mamba_ssm_encoder.py` | Official repo: `state-spaces/mamba`; Paper: `arXiv:2312.00752`; pip: `mamba-ssm` |
+| Encoder | `fallback_gru` | ✅ | `src/models/encoders/gated_conv_gru_encoder.py` | Internal fallback (SMOKE ok; REAL discouraged) |
+| Diffusion RL | `diffusion_ql` | ✅ | `src/rl_agents/diffusion_ql.py` | Repo: `Zhendong-Wang/Diffusion-Policies-for-Offline-RL`; Paper: `arXiv:2208.06193` |
+| Diffusion RL | `dtql` | ✅ | `src/rl_agents/dtql.py` | Repo: `TianyuCodings/Diffusion_Trusted_Q_Learning`; Paper: `arXiv:2405.19690` |
+| Diffusion RL | `diffusion_bc_proxy` | ✅ (BANNED for Phase3) | `src/rl_agents/diffusion_bc_proxy.py` | Internal proxy; Phase3 hard-forbidden |
+| Diffusion RL | `idql` | ✅ | `src/rl_agents/idql.py` | Repo: `philippe-eecs/IDQL`; Paper: `arXiv:2304.10573` |
+| Diffusion RL | `idql_mid` | ✅ (SMOKE_ONLY) | `src/rl_agents/idql_mid.py` | Legacy project-adapted IDQL for regression/smoke only |
+| Diffusion RL | `edp` | ⏳ | `src/rl_agents/edp.py` | (planned; add repo+paper when ready) |
+| Online RL | `sac` | ✅ | `src/policies/sb3_sac.py` | Stable-Baselines3 |
+| Online RL | `ppo` | ✅ | `src/policies/sb3_ppo.py` | Stable-Baselines3 |
+| Offline RL | `td3_bc` | ⏳ | `src/rl_agents/td3_bc.py` | Planned baseline (recommended) |
+| Offline RL | `iql` | ⏳ | `src/rl_agents/iql.py` | Planned baseline |
+
+> **Note:** Any `*_proxy` (e.g., diffusion proxies) must be labeled explicitly as `SMOKE_ONLY` and must not participate in promotion to `best_models/`.
+
+## Phase 3 RL Roster (Do not improvise)
+
+**Official roster (single source of truth):** `conf/exec/rl_candidates.yaml`
+
+### Official keys (exactly aligned with `rl_candidates.yaml`)
+
+| Group | Key | Status in roster | Official meaning |
+|---|---|---|---|
+| diffusion_candidates | `diffusion_q1` | `implemented` | ✅ Alias to `diffusion_ql` (runtime canonical key) |
+| diffusion_candidates | `dtql` | `implemented` | ✅ Official diffusion candidate |
+| diffusion_candidates | `idql` | `implemented` | ✅ Official IDQL candidate (Phase3 enabled) |
+| non_diffusion_candidates | `sac` | `implemented` | ✅ Official non-diffusion candidate |
+| non_diffusion_candidates | `ppo` | `implemented` | ✅ Official non-diffusion candidate |
+
+### Activation rule (for real trial loops)
+
+- Runtime must load candidates only from `conf/exec/rl_candidates.yaml`.
+- Only keys whose `status` is included in `enabled_statuses` are activated for Phase 3 loops.
+- With current default `enabled_statuses: [implemented]`, active keys are:
+  - `diffusion_q1` (alias to `diffusion_ql`), `dtql`, `idql`, `sac`, `ppo`
+
+**Hard rule:** Phase 3 “Plug-and-play RL” may only use keys in this official roster. Do not improvise algorithm names in code/config/report.
+
+## Reference Links (paper + repo + pip)
+
+```text
+Mamba (official)
+- GitHub: https://github.com/state-spaces/mamba
+- Paper:  https://arxiv.org/abs/2312.00752
+- Paper:  https://arxiv.org/abs/2405.21060
+- pip:    https://pypi.org/project/mamba-ssm/
+
+Diffusion-QL (official)
+- GitHub: https://github.com/Zhendong-Wang/Diffusion-Policies-for-Offline-RL
+- Paper:  https://arxiv.org/abs/2208.06193
+
+DTQL (official)
+- GitHub: https://github.com/TianyuCodings/Diffusion_Trusted_Q_Learning
+- Paper:  https://arxiv.org/abs/2405.19690
+
+IDQL (official)
+- GitHub: https://github.com/philippe-eecs/IDQL
+- Paper:  https://arxiv.org/abs/2304.10573
+```
+
 ## 🔥 Phase 3 自驱迭代：Optuna 调参靶点（Tuning Targets v2）
 
 当 `ARCHITECTURE.md` 进入 Phase 3（自驱型迭代）时，**不要**把搜索空间写成“随便加深/加宽”。在本项目（动态成分股、`mask[B,N]`、SchemeA logits→entmax/sparsemax→hard TopK→交易约束）里，最容易决定胜负的往往是 **结构级超参** 与 **执行映射端超参**。
@@ -124,7 +228,8 @@
 - `logit_scale ∈ [1.0, 20.0]`（log-uniform；控制“排名锐度/温度”，对换手和稀疏度极敏感）
 - `entmax_mode ∈ {entmax15, sparsemax, entmax_bisect}`
 - 若 `entmax_bisect`：`alpha ∈ [1.2, 2.0]`（alpha 越大越稀疏）
-- `K_train ∈ {20, 30, 50}`（训练软稀疏对应的 hard TopK；`K_live` 建议固定）
+- `K_train`（REAL Phase2/3）固定为 `15`；`K_live` 仅在 Phase4 LEAN 校准 `K ∈ {8,10,12,15,18}`。
+  - 历史 `K_train ∈ {20,30,50}` 仅允许用于 SMOKE/历史对照，不可用于 REAL 选拔与出榜。
 - `rebalance_band ∈ {0.0, 0.001, 0.0025, 0.005}`
 - `min_trade_notional ∈ {0, 5, 10, 20}`（小资金账户敏感）
 
@@ -713,4 +818,3 @@ timeline
 ```
 
 Key citations: sparsemax , Transformer , TD3 , SAC , entmax , TFT , Autoformer , Decision Transformer , TD3+BC , IQL , Diffusion‑QL , PatchTST , Mamba , IDQL , EDP , iTransformer .
-

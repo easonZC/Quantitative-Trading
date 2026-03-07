@@ -1,0 +1,12 @@
+env:
+  use_tiny_data: false
+  constituents_path: data/base/sp100_constituents_history.parquet
+  universe_path: data/base/sp100_superset_cleaned.csv
+  ohlcv_dir: data/base/ohlcv/adj
+  macro_path: data/features/macro/merged_macro_features.parquet
+  intraday_snapshot_path: data/intraday/adj/snapshot_1545_adj.parquet
+  intraday_exec_path: data/intraday/adj/exec_sequence_adj_v2.parquet
+  universe_col: symbol
+
+run:
+  data_version: sp100_adj_v1

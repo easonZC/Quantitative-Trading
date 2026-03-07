@@ -1,0 +1,6 @@
+price:
+  price_regime: stage_b
+  price_mode_train: adjusted
+  price_mode_bt: raw
+  price_mode_exec: raw
+  lean_data_normalization_mode: raw

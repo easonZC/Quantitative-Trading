@@ -1,0 +1,23 @@
+scheme: expanding_window
+description: "REAL walk-forward folds for Phase 5+ (at least 4 folds)."
+
+folds:
+  - fold_id: fold_1
+    train_end: "2019-12-31"
+    val_start: "2020-01-02"
+    val_end: "2020-12-31"
+
+  - fold_id: fold_2
+    train_end: "2020-12-31"
+    val_start: "2021-01-04"
+    val_end: "2021-12-31"
+
+  - fold_id: fold_3
+    train_end: "2021-12-31"
+    val_start: "2022-01-03"
+    val_end: "2022-12-30"
+
+  - fold_id: fold_4
+    train_end: "2022-12-30"
+    val_start: "2023-01-03"
+    val_end: "2023-12-29"

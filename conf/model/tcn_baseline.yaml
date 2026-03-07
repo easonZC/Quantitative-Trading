@@ -1,0 +1,5 @@
+model:
+  tcn:
+    channels: [32, 32, 32, 32]
+    kernel_size: 2
+    dropout: 0.2

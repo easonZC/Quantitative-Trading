@@ -15,9 +15,13 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+!conf/env/
+!conf/env/**
 
 # Project specifics
 .ipynb_checkpoints/
 .DS_Store
 .idea/
 .vscode/
+.deps/
+.depslite/
