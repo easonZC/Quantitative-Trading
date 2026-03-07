@@ -34,6 +34,7 @@ from src.metrics.scoring import (
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 _SUBPROC_THREAD_ENV_KEYS: tuple[str, ...] = (
     "OMP_NUM_THREADS",
@@ -1130,6 +1131,77 @@ def _resolve_phase3_stage1_hard_filters(
         max_drawdown_limit=float(max_drawdown if max_drawdown is not None else base_hard_filters.max_drawdown_limit),
         max_turnover_limit=float(max_turnover if max_turnover is not None else base_hard_filters.max_turnover_limit),
     )
+
+
+def _resolve_phase3_stage1_diffusion_guard(
+    *,
+    auto_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    raw_cfg = auto_cfg.get(
+        "phase3_stage1_diffusion_guard",
+        auto_cfg.get("phase3_stage1_diffusion_oom_guard", {}),
+    )
+    cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    enabled = _resolve_bool_flag(
+        cfg.get("enabled", True),
+        stage_name="structural_auto_iteration",
+        field_name="auto_iteration.phase3_stage1_diffusion_guard.enabled",
+        default=True,
+    )
+    return {
+        "enabled": bool(enabled),
+        "max_batch_size": int(cfg.get("max_batch_size", 4)),
+        "max_hidden_dim": int(cfg.get("max_hidden_dim", 64)),
+        "max_diffusion_steps": int(cfg.get("max_diffusion_steps", 4)),
+        "max_epochs": int(cfg.get("max_epochs", 32)),
+        "max_dry_run_epochs": int(cfg.get("max_dry_run_epochs", 4)),
+        "max_utd_ratio": int(cfg.get("max_utd_ratio", 1)),
+    }
+
+
+def _apply_phase3_stage1_diffusion_guard(
+    *,
+    rl_cfg: dict[str, Any],
+    guard_cfg: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    guarded_rl_cfg = copy.deepcopy(rl_cfg)
+    if not bool(guard_cfg.get("enabled", True)):
+        return guarded_rl_cfg, []
+
+    algo_keys = (
+        "diffusion_ql",
+        "dtql",
+        "idql",
+        "idql_mid",
+        "diffusion_bc_proxy",
+        "diffusion_ql_proxy",
+    )
+    caps = {
+        "batch_size": max(1, int(guard_cfg.get("max_batch_size", 4))),
+        "hidden_dim": max(1, int(guard_cfg.get("max_hidden_dim", 64))),
+        "diffusion_steps": max(1, int(guard_cfg.get("max_diffusion_steps", 4))),
+        "epochs": max(1, int(guard_cfg.get("max_epochs", 32))),
+        "dry_run_epochs": max(1, int(guard_cfg.get("max_dry_run_epochs", 4))),
+        "utd_ratio": max(1, int(guard_cfg.get("max_utd_ratio", 1))),
+    }
+
+    change_log: list[str] = []
+    for algo in algo_keys:
+        algo_cfg_raw = guarded_rl_cfg.get(algo)
+        if not isinstance(algo_cfg_raw, dict):
+            continue
+        algo_cfg = dict(algo_cfg_raw)
+        for key in ("batch_size", "hidden_dim", "diffusion_steps", "epochs", "dry_run_epochs", "utd_ratio"):
+            if key not in algo_cfg:
+                continue
+            old_value = int(algo_cfg[key])
+            new_value = min(old_value, int(caps[key]))
+            if new_value != old_value:
+                algo_cfg[key] = int(new_value)
+                change_log.append(f"{algo}.{key}:{old_value}->{new_value}")
+        guarded_rl_cfg[algo] = algo_cfg
+
+    return guarded_rl_cfg, change_log
 
 
 def _collect_execution_constraint_violations(
@@ -6690,6 +6762,7 @@ def _run_single_diffusion_trial(
 ) -> tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]:
     _append_local_deps()
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
 
     import torch
@@ -6756,6 +6829,14 @@ def _run_single_diffusion_trial(
     resolved_policy_lr = float(policy_lr if policy_lr is not None else learning_rate)
     resolved_critic_lr = float(critic_lr if critic_lr is not None else learning_rate)
     resolved_value_lr = float(value_lr if value_lr is not None else resolved_critic_lr)
+
+    def _maybe_release_cuda_cache() -> None:
+        if device.type != "cuda":
+            return
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def _build_dataset_path(dataset_tag: str) -> Path:
         safe_tag = "".join(ch if ch.isalnum() else "_" for ch in str(dataset_tag)).strip("_")
@@ -6903,6 +6984,7 @@ def _run_single_diffusion_trial(
                 )
                 if should_prune:
                     raise _Phase3FoldPruned(prune_reason or "phase3_fold_pruned")
+            _maybe_release_cuda_cache()
 
         metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
         val_sharpe = float(metrics_agg["val_sharpe_mean"])
@@ -6915,6 +6997,7 @@ def _run_single_diffusion_trial(
             train_seed=seed + 999_001,
             dataset_tag="deploy",
         )
+        _maybe_release_cuda_cache()
     else:
         agent, recon_loss, dataset_path = _train_diffusion_agent(
             train_env_kwargs=env_kwargs,
@@ -6927,6 +7010,7 @@ def _run_single_diffusion_trial(
             seed=seed + 19,
             validation_folds=validation_folds,
         )
+        _maybe_release_cuda_cache()
         val_sharpe = float(metrics_agg["val_sharpe_mean"])
         total_return = float(metrics_agg["total_return_mean"])
 
@@ -7096,139 +7180,129 @@ def _build_phase3_scale_probe_summary(
     winner_method: str,
     std_penalty: float,
 ) -> dict[str, Any]:
+    selection_rule = "cross_baseline_metric_min desc -> cross_baseline_metric_mean desc"
     payload: dict[str, Any] = {
         "enabled": bool(scale_probe_results),
         "winner_method": winner_method,
         "std_penalty": float(std_penalty),
         "n_trials": len(scale_probe_results),
+        "default_scale_selection_rule": selection_rule,
         "winner": None,
         "default_scale": None,
         "scale_probe_winner_by_baseline": {},
+        "scale_probe_cross_baseline_summary": [],
         "table": [],
     }
     if not scale_probe_results:
         return payload
 
-    def _build_rows(grouped_trials: dict[tuple[float, float], list[AutoIterationTrialResult]]) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for (logit_scale, cash_scale), group in grouped_trials.items():
-            sharpe_values = np.asarray([float(item.val_sharpe) for item in group], dtype=np.float64)
-            return_values = np.asarray([float(item.total_return) for item in group], dtype=np.float64)
-            val_score_values = np.asarray([float(item.val_score) for item in group], dtype=np.float64)
-            if winner_method == "mean_std":
-                objective = -(
-                    float(sharpe_values.mean())
-                    - (float(std_penalty) * float(sharpe_values.std(ddof=0)))
-                )
-            else:
-                objective = -float(np.median(sharpe_values))
-            rows.append(
-                {
-                    "logit_scale": float(logit_scale),
-                    "cash_scale": float(cash_scale),
-                    "n_trials": len(group),
-                    "val_sharpe_mean": float(sharpe_values.mean()),
-                    "val_sharpe_median": float(np.median(sharpe_values)),
-                    "val_sharpe_std": float(sharpe_values.std(ddof=0)),
-                    "total_return_mean": float(return_values.mean()),
-                    "val_score_mean": float(val_score_values.mean()),
-                    "winner_objective": float(objective),
-                },
-            )
-        rows.sort(
-            key=lambda item: (
-                float(item["winner_objective"]),
-                -float(item["val_sharpe_mean"]),
-                -float(item["total_return_mean"]),
-                float(item["logit_scale"]),
-                float(item["cash_scale"]),
-            ),
-        )
-        return rows
+    def _trial_fold_sharpe_median(item: AutoIterationTrialResult) -> float:
+        fold_sharpes: list[float] = []
+        for fold_payload in list(item.metrics_by_fold):
+            if not isinstance(fold_payload, dict):
+                continue
+            fold_val = _to_optional_float(fold_payload.get("val_sharpe"))
+            if fold_val is None:
+                continue
+            fold_sharpes.append(float(fold_val))
+        if fold_sharpes:
+            fold_arr = np.asarray(fold_sharpes, dtype=np.float64)
+            return float(np.median(fold_arr))
+        return float(item.val_sharpe)
 
-    grouped_global: dict[tuple[float, float], list[AutoIterationTrialResult]] = {}
-    by_baseline: dict[str, list[AutoIterationTrialResult]] = {}
+    by_baseline_scale: dict[str, dict[tuple[float, float], list[float]]] = {}
+    all_scales: set[tuple[float, float]] = set()
     for item in scale_probe_results:
-        scale_key = (float(item.logit_scale), float(item.cash_scale))
-        grouped_global.setdefault(scale_key, []).append(item)
         baseline_key = str(item.variant.signature)
-        by_baseline.setdefault(baseline_key, []).append(item)
-
-    leaderboard = _build_rows(grouped_global)
-    payload["table"] = leaderboard
+        scale_key = (float(item.logit_scale), float(item.cash_scale))
+        by_baseline_scale.setdefault(baseline_key, {}).setdefault(scale_key, []).append(
+            _trial_fold_sharpe_median(item),
+        )
+        all_scales.add(scale_key)
 
     baseline_winner_payload: dict[str, dict[str, Any]] = {}
-    default_scale_votes: dict[tuple[float, float], list[float]] = {}
-    for baseline_key in sorted(by_baseline):
-        grouped_baseline: dict[tuple[float, float], list[AutoIterationTrialResult]] = {}
-        for item in by_baseline[baseline_key]:
-            grouped_baseline.setdefault((float(item.logit_scale), float(item.cash_scale)), []).append(item)
-        baseline_rows = _build_rows(grouped_baseline)
-        if not baseline_rows:
-            continue
-        winner_row = dict(baseline_rows[0])
-        probe_metric = float(winner_row["val_sharpe_median"])
-        winner_row.update(
-            {
-                "probe_metric_name": "val_sharpe_median",
-                "probe_metric": probe_metric,
-            },
-        )
-        baseline_winner_payload[baseline_key] = winner_row
-        default_scale_votes.setdefault(
-            (float(winner_row["logit_scale"]), float(winner_row["cash_scale"])),
-            [],
-        ).append(probe_metric)
-    payload["scale_probe_winner_by_baseline"] = baseline_winner_payload
-
-    default_scale: dict[str, Any] | None = None
-    if default_scale_votes:
-        vote_rows: list[dict[str, Any]] = []
-        for (logit_scale, cash_scale), samples in default_scale_votes.items():
+    for baseline_key in sorted(by_baseline_scale):
+        candidate_rows: list[dict[str, Any]] = []
+        for (logit_scale, cash_scale), samples in by_baseline_scale[baseline_key].items():
             sample_arr = np.asarray(samples, dtype=np.float64)
-            vote_rows.append(
+            baseline_metric = float(np.median(sample_arr))
+            candidate_rows.append(
                 {
                     "logit_scale": float(logit_scale),
                     "cash_scale": float(cash_scale),
-                    "baseline_count": int(sample_arr.size),
-                    "probe_metric_median": float(np.median(sample_arr)),
-                    "probe_metric_mean": float(sample_arr.mean()),
-                    "selection_rule": "best_median_val_sharpe_across_baselines",
+                    "baseline_metric_name": "median_fold_val_sharpe",
+                    "baseline_metric": baseline_metric,
+                    "baseline_metric_mean": float(sample_arr.mean()),
+                    "baseline_metric_samples": [float(v) for v in sample_arr.tolist()],
+                    "n_trials": int(sample_arr.size),
+                    "probe_metric_name": "median_fold_val_sharpe",
+                    "probe_metric": baseline_metric,
                 },
             )
-        vote_rows.sort(
-            key=lambda item: (
-                -float(item["probe_metric_median"]),
-                -float(item["probe_metric_mean"]),
-                -int(item["baseline_count"]),
-                float(item["logit_scale"]),
-                float(item["cash_scale"]),
+        candidate_rows.sort(
+            key=lambda row: (
+                -float(row["baseline_metric"]),
+                -float(row["baseline_metric_mean"]),
+                float(row["logit_scale"]),
+                float(row["cash_scale"]),
             ),
         )
-        default_scale = dict(vote_rows[0])
-    elif leaderboard:
-        # Backward-compat fallback when per-baseline aggregation is unavailable.
-        top = leaderboard[0]
-        default_scale = {
-            "logit_scale": float(top["logit_scale"]),
-            "cash_scale": float(top["cash_scale"]),
-            "baseline_count": 0,
-            "probe_metric_median": float(top["val_sharpe_median"]),
-            "probe_metric_mean": float(top["val_sharpe_mean"]),
-            "selection_rule": "fallback_global_scale_probe_leader",
-        }
+        if candidate_rows:
+            baseline_winner_payload[baseline_key] = dict(candidate_rows[0])
+    payload["scale_probe_winner_by_baseline"] = baseline_winner_payload
 
-    payload["default_scale"] = default_scale
-    payload["winner"] = None if default_scale is None else dict(default_scale)
-    if payload["winner"] is not None and leaderboard:
-        payload["winner"].update(
+    cross_rows: list[dict[str, Any]] = []
+    for (logit_scale, cash_scale) in sorted(all_scales):
+        baseline_metric_by_baseline: dict[str, float] = {}
+        for baseline_key in sorted(by_baseline_scale):
+            samples = by_baseline_scale[baseline_key].get((float(logit_scale), float(cash_scale)))
+            if not samples:
+                continue
+            sample_arr = np.asarray(samples, dtype=np.float64)
+            baseline_metric_by_baseline[baseline_key] = float(np.median(sample_arr))
+        if not baseline_metric_by_baseline:
+            continue
+        baseline_metric_list = [
+            float(baseline_metric_by_baseline[baseline_key])
+            for baseline_key in sorted(baseline_metric_by_baseline)
+        ]
+        baseline_arr = np.asarray(baseline_metric_list, dtype=np.float64)
+        cross_rows.append(
             {
-                "winner_objective": float(leaderboard[0]["winner_objective"]),
-                "val_sharpe_mean": float(leaderboard[0]["val_sharpe_mean"]),
-                "val_sharpe_std": float(leaderboard[0]["val_sharpe_std"]),
-                "total_return_mean": float(leaderboard[0]["total_return_mean"]),
+                "logit_scale": float(logit_scale),
+                "cash_scale": float(cash_scale),
+                "baseline_metric_name": "median_fold_val_sharpe",
+                "baseline_metric_list": [float(v) for v in baseline_metric_list],
+                "baseline_metric_by_baseline": {
+                    baseline_key: float(value)
+                    for baseline_key, value in baseline_metric_by_baseline.items()
+                },
+                "cross_baseline_metric_min": float(baseline_arr.min()),
+                "cross_baseline_metric_mean": float(baseline_arr.mean()),
+                "n_baselines": int(baseline_arr.size),
+                "winner_objective": -float(baseline_arr.min()),
+                "selection_rule": selection_rule,
             },
         )
+
+    cross_rows.sort(
+        key=lambda row: (
+            -float(row["cross_baseline_metric_min"]),
+            -float(row["cross_baseline_metric_mean"]),
+            -int(row["n_baselines"]),
+            float(row["logit_scale"]),
+            float(row["cash_scale"]),
+        ),
+    )
+    payload["scale_probe_cross_baseline_summary"] = cross_rows
+    payload["table"] = cross_rows
+
+    default_scale: dict[str, Any] | None = None
+    if cross_rows:
+        default_scale = dict(cross_rows[0])
+        default_scale["selection_rule"] = selection_rule
+    payload["default_scale"] = default_scale
+    payload["winner"] = None if default_scale is None else dict(default_scale)
     return payload
 
 
@@ -7315,6 +7389,13 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         auto_cfg=auto_cfg,
         base_hard_filters=hard_filters_real,
     )
+    stage1_diffusion_guard_cfg = _resolve_phase3_stage1_diffusion_guard(
+        auto_cfg=auto_cfg,
+    )
+    stage1_rl_cfg, stage1_diffusion_guard_changes = _apply_phase3_stage1_diffusion_guard(
+        rl_cfg=rl_cfg,
+        guard_cfg=stage1_diffusion_guard_cfg,
+    )
     promotion_rules_path, score_weights = _resolve_soft_score_weights(auto_cfg)
     _assert_execution_constraints_for_real_promotion(
         stage_name="Phase3 structural_auto_iteration",
@@ -7335,6 +7416,25 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         f"max_turnover:{hard_filters_real.max_turnover_limit:.6f}",
         flush=True,
     )
+    print(
+        "AUTO_STAGE1_DIFFUSION_GUARD "
+        f"enabled={int(bool(stage1_diffusion_guard_cfg.get('enabled', True)))} "
+        f"max_batch_size={int(stage1_diffusion_guard_cfg.get('max_batch_size', 4))} "
+        f"max_hidden_dim={int(stage1_diffusion_guard_cfg.get('max_hidden_dim', 64))} "
+        f"max_diffusion_steps={int(stage1_diffusion_guard_cfg.get('max_diffusion_steps', 4))} "
+        f"max_epochs={int(stage1_diffusion_guard_cfg.get('max_epochs', 32))} "
+        f"max_dry_run_epochs={int(stage1_diffusion_guard_cfg.get('max_dry_run_epochs', 4))} "
+        f"max_utd_ratio={int(stage1_diffusion_guard_cfg.get('max_utd_ratio', 1))}",
+        flush=True,
+    )
+    if stage1_diffusion_guard_changes:
+        print(
+            "AUTO_STAGE1_DIFFUSION_GUARD_APPLIED "
+            f"changes={';'.join(stage1_diffusion_guard_changes)}",
+            flush=True,
+        )
+    else:
+        print("AUTO_STAGE1_DIFFUSION_GUARD_APPLIED changes=<none>", flush=True)
     validation_runtime_mode = "REAL" if (run_mode == "REAL" or dry_run) else "SMOKE"
     cv_folds_path, validation_folds = _resolve_validation_folds(
         auto_cfg,
@@ -7587,6 +7687,24 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             winner_method=str(scale_probe_cfg["winner_method"]),
             std_penalty=float(scale_probe_cfg["std_penalty"]),
         )
+        for cross_row in _as_list(scale_probe_summary.get("scale_probe_cross_baseline_summary", [])):
+            if not isinstance(cross_row, dict):
+                continue
+            metric_list = [
+                float(value)
+                for value in _as_list(cross_row.get("baseline_metric_list", []))
+                if _to_optional_float(value) is not None
+            ]
+            metric_token = ",".join(f"{value:.6f}" for value in metric_list)
+            print(
+                "AUTO_SCALE_CROSS_BASELINE "
+                f"logit_scale={float(cross_row.get('logit_scale', 0.0)):.4f} "
+                f"cash_scale={float(cross_row.get('cash_scale', 0.0)):.4f} "
+                f"baseline_metric_list=[{metric_token}] "
+                f"cross_baseline_metric_min={float(cross_row.get('cross_baseline_metric_min', 0.0)):.6f} "
+                f"cross_baseline_metric_mean={float(cross_row.get('cross_baseline_metric_mean', 0.0)):.6f}",
+                flush=True,
+            )
         default_scale_payload = scale_probe_summary.get("default_scale")
         default_logit_scale = _to_optional_float(
             default_scale_payload.get("logit_scale") if isinstance(default_scale_payload, dict) else None,
@@ -7599,7 +7717,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                 "AUTO_DEFAULT_SCALE "
                 f"logit_scale={float(default_logit_scale):.4f} "
                 f"cash_scale={float(default_cash_scale):.4f} "
-                f"selection_rule={str(default_scale_payload.get('selection_rule', 'n/a'))}",
+                f"cross_baseline_metric_min={float(default_scale_payload.get('cross_baseline_metric_min', 0.0)):.6f} "
+                f"cross_baseline_metric_mean={float(default_scale_payload.get('cross_baseline_metric_mean', 0.0)):.6f} "
+                f"selection_rule={str(scale_probe_summary.get('default_scale_selection_rule', default_scale_payload.get('selection_rule', 'n/a')))}",
                 flush=True,
             )
         else:
@@ -7683,7 +7803,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                             validation_folds=validation_folds,
                             env_cfg=trial_env_cfg,
                             model_cfg=trial_model_cfg,
-                            rl_cfg=rl_cfg,
+                            rl_cfg=stage1_rl_cfg,
                             tiny_paths=tiny_paths,
                             run_dir=run_dir,
                             dry_run=dry_run,
@@ -7707,7 +7827,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                             validation_folds=validation_folds,
                             env_cfg=trial_env_cfg,
                             model_cfg=trial_model_cfg,
-                            rl_cfg=rl_cfg,
+                            rl_cfg=stage1_rl_cfg,
                             tiny_paths=tiny_paths,
                             run_dir=run_dir,
                             dry_run=dry_run,

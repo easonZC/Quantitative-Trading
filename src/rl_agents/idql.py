@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,7 @@ class IDQLAgent(OfflineRLAgent):
             raise ValueError("Temporal encoder must expose output_dim for IDQL.")
 
         self.device = _resolve_runtime_device(device)
+        self._use_amp = self.device.type == "cuda"
         self.action_dim = int(action_dim)
         self.diffusion_steps = int(diffusion_steps)
         self.reward_weight = float(reward_weight)
@@ -174,9 +176,33 @@ class IDQLAgent(OfflineRLAgent):
             "max_adv_weight": legacy_max_adv_weight,
         }
 
-    def _to_tensor_obs(self, observations: ObservationBatch) -> dict[str, torch.Tensor]:
+    def _autocast_context(self):
+        if self._use_amp:
+            return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+        return nullcontext()
+
+    def _to_tensor_obs(
+        self,
+        observations: ObservationBatch,
+        *,
+        device: torch.device | str | None = None,
+    ) -> dict[str, torch.Tensor]:
+        target_device = self.device if device is None else torch.device(device)
         return {
-            key: torch.as_tensor(np.asarray(value, dtype=np.float32), dtype=torch.float32, device=self.device)
+            key: torch.as_tensor(np.asarray(value, dtype=np.float32), dtype=torch.float32, device=target_device)
+            for key, value in observations.items()
+        }
+
+    def _index_obs_batch(
+        self,
+        observations: Mapping[str, torch.Tensor],
+        idx: torch.Tensor,
+        *,
+        device: torch.device | str | None = None,
+    ) -> dict[str, torch.Tensor]:
+        target_device = self.device if device is None else torch.device(device)
+        return {
+            key: value.index_select(0, idx).to(target_device, non_blocking=True)
             for key, value in observations.items()
         }
 
@@ -238,22 +264,22 @@ class IDQLAgent(OfflineRLAgent):
         batch_size: int,
     ) -> float:
         dataset: OfflineRLDataset = read_offline_dataset(dataset_path)
-        obs_tensor = self._to_tensor_obs(dataset["observations"])
-        next_obs_tensor = self._to_tensor_obs(dataset["next_observations"])
+        obs_tensor = self._to_tensor_obs(dataset["observations"], device="cpu")
+        next_obs_tensor = self._to_tensor_obs(dataset["next_observations"], device="cpu")
         action_tensor = torch.as_tensor(
             np.asarray(dataset["actions"], dtype=np.float32),
             dtype=torch.float32,
-            device=self.device,
+            device="cpu",
         )
         reward_tensor = torch.as_tensor(
             np.asarray(dataset["rewards"], dtype=np.float32),
             dtype=torch.float32,
-            device=self.device,
+            device="cpu",
         ).unsqueeze(-1)
         done_tensor = torch.as_tensor(
             np.asarray(dataset["dones"], dtype=np.float32),
             dtype=torch.float32,
-            device=self.device,
+            device="cpu",
         ).unsqueeze(-1)
 
         num_samples = int(action_tensor.shape[0])
@@ -267,61 +293,72 @@ class IDQLAgent(OfflineRLAgent):
         self.critic.train()
         self.value_network.train()
         for _ in range(local_epochs):
-            permutation = torch.randperm(num_samples, device=self.device)
+            permutation = torch.randperm(num_samples, device="cpu")
             for start in range(0, num_samples, local_batch_size):
                 idx = permutation[start : start + local_batch_size]
-                batch_obs = {key: value[idx] for key, value in obs_tensor.items()}
-                batch_next_obs = {key: value[idx] for key, value in next_obs_tensor.items()}
-                clean_action = action_tensor[idx]
-                reward_local = reward_tensor[idx]
-                done_local = done_tensor[idx]
+                batch_obs = self._index_obs_batch(obs_tensor, idx)
+                batch_next_obs = self._index_obs_batch(next_obs_tensor, idx)
+                clean_action = action_tensor.index_select(0, idx).to(self.device, non_blocking=True)
+                reward_local = reward_tensor.index_select(0, idx).to(self.device, non_blocking=True)
+                done_local = done_tensor.index_select(0, idx).to(self.device, non_blocking=True)
                 batch_n = int(clean_action.shape[0])
 
                 for _ in range(self.utd_ratio):
-                    obs_feat_detached = self.policy_network.encode_obs(batch_obs).detach()
+                    with self._autocast_context():
+                        obs_feat_detached = self.policy_network.encode_obs(batch_obs).detach()
                     with torch.no_grad():
-                        next_feat_detached = self.policy_network.encode_obs(batch_next_obs).detach()
-                        next_v = self.target_value(next_feat_detached)
-                        td_target = reward_local + (1.0 - done_local) * self.gamma * next_v
+                        with self._autocast_context():
+                            next_feat_detached = self.policy_network.encode_obs(batch_next_obs).detach()
+                            next_v = self.target_value(next_feat_detached)
+                            td_target = reward_local + (1.0 - done_local) * self.gamma * next_v
 
-                    q1_pred, q2_pred = self.critic(obs_feat_detached, clean_action)
-                    critic_loss = F.mse_loss(q1_pred, td_target) + F.mse_loss(q2_pred, td_target)
+                    with self._autocast_context():
+                        q1_pred, q2_pred = self.critic(obs_feat_detached, clean_action)
+                        critic_loss = F.mse_loss(q1_pred.float(), td_target.float()) + F.mse_loss(
+                            q2_pred.float(),
+                            td_target.float(),
+                        )
                     self.critic_optimizer.zero_grad(set_to_none=True)
                     critic_loss.backward()
                     self.critic_optimizer.step()
 
                     with torch.no_grad():
-                        q_min_detached = self.critic.min_q(obs_feat_detached, clean_action)
-                    v_pred = self.value_network(obs_feat_detached)
-                    diff = q_min_detached - v_pred
-                    expectile_weight = torch.where(
-                        diff > 0.0,
-                        torch.full_like(diff, self.expectile),
-                        torch.full_like(diff, 1.0 - self.expectile),
-                    )
-                    value_loss = (expectile_weight * diff.pow(2)).mean()
+                        with self._autocast_context():
+                            q_min_detached = self.critic.min_q(obs_feat_detached, clean_action)
+                    with self._autocast_context():
+                        v_pred = self.value_network(obs_feat_detached)
+                        diff = q_min_detached - v_pred
+                        expectile_weight = torch.where(
+                            diff > 0.0,
+                            torch.full_like(diff, self.expectile),
+                            torch.full_like(diff, 1.0 - self.expectile),
+                        )
+                        value_loss = (expectile_weight * diff.pow(2)).mean()
                     self.value_optimizer.zero_grad(set_to_none=True)
                     value_loss.backward()
                     self.value_optimizer.step()
                     self._soft_update_target_value()
 
-                steps = self._sample_training_timesteps(batch_n)
-                alpha = steps.to(dtype=torch.float32).unsqueeze(-1) / float(self.diffusion_steps)
-                noise = torch.randn_like(clean_action)
-                noisy_action = torch.sqrt(1.0 - alpha) * clean_action + torch.sqrt(alpha) * noise
-                pred_action = self.policy_network(batch_obs, noisy_action, steps)
+                with self._autocast_context():
+                    steps = self._sample_training_timesteps(batch_n)
+                    alpha = steps.to(dtype=torch.float32).unsqueeze(-1) / float(self.diffusion_steps)
+                    noise = torch.randn_like(clean_action)
+                    noisy_action = torch.sqrt(1.0 - alpha) * clean_action + torch.sqrt(alpha) * noise
+                    pred_action = self.policy_network(batch_obs, noisy_action, steps)
 
-                obs_feat_for_actor = self.policy_network.encode_obs(batch_obs)
+                    obs_feat_for_actor = self.policy_network.encode_obs(batch_obs)
                 with torch.no_grad():
-                    q_adv = self.critic.min_q(obs_feat_for_actor.detach(), clean_action)
-                    v_adv = self.value_network(obs_feat_for_actor.detach())
-                    adv = q_adv - v_adv
-                    awr_weight = self._compute_advantage_weights(adv)
-                    reward_factor = 1.0 + self.reward_weight * torch.relu(reward_local)
-                    sample_weight = awr_weight * reward_factor
+                    with self._autocast_context():
+                        q_adv = self.critic.min_q(obs_feat_for_actor.detach(), clean_action)
+                        v_adv = self.value_network(obs_feat_for_actor.detach())
+                        adv = q_adv - v_adv
+                        awr_weight = self._compute_advantage_weights(adv)
+                        reward_factor = 1.0 + self.reward_weight * torch.relu(reward_local)
+                        sample_weight = awr_weight * reward_factor
 
-                bc_error = ((pred_action - clean_action) ** 2).mean(dim=-1, keepdim=True)
-                actor_loss = (sample_weight * bc_error).mean()
+                with self._autocast_context():
+                    bc_error = ((pred_action - clean_action) ** 2).mean(dim=-1, keepdim=True)
+                    actor_loss = (sample_weight * bc_error).mean()
                 self.policy_optimizer.zero_grad(set_to_none=True)
                 actor_loss.backward()
                 self.policy_optimizer.step()
@@ -330,10 +367,21 @@ class IDQLAgent(OfflineRLAgent):
         self.critic.eval()
         self.value_network.eval()
 
+        recon_sq_error = 0.0
+        recon_elems = 0
         with torch.no_grad():
-            zero_steps = torch.zeros(num_samples, dtype=torch.long, device=self.device)
-            recon = self.policy_network(obs_tensor, action_tensor, zero_steps)
-            recon_loss = float(F.mse_loss(recon, action_tensor).item())
+            for start in range(0, num_samples, local_batch_size):
+                idx = torch.arange(start, min(start + local_batch_size, num_samples), device="cpu")
+                batch_obs = self._index_obs_batch(obs_tensor, idx)
+                batch_action = action_tensor.index_select(0, idx).to(self.device, non_blocking=True)
+                zero_steps = torch.zeros(int(batch_action.shape[0]), dtype=torch.long, device=self.device)
+                with self._autocast_context():
+                    recon = self.policy_network(batch_obs, batch_action, zero_steps)
+                recon_sq_error += float(F.mse_loss(recon.float(), batch_action.float(), reduction="sum").item())
+                recon_elems += int(batch_action.numel())
+        recon_loss = recon_sq_error / max(1, recon_elems)
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
         if not np.isfinite(recon_loss):
             raise RuntimeError("IDQL produced non-finite reconstruction loss.")
         return recon_loss

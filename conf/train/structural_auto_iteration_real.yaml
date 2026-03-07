@@ -27,6 +27,14 @@ auto_iteration:
     min_total_return: 0.0
     max_drawdown: 0.45
     max_turnover: 0.50
+  phase3_stage1_diffusion_guard:
+    enabled: true
+    max_batch_size: 4
+    max_hidden_dim: 64
+    max_diffusion_steps: 4
+    max_epochs: 32
+    max_dry_run_epochs: 4
+    max_utd_ratio: 1
 
 env:
   topk: 15

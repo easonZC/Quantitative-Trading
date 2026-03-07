@@ -143,3 +143,23 @@
 - IDQL 拆分：
   - `idql`：official-faithful（`idql_official_v1`）
   - `idql_mid`：project-adapted smoke-only
+
+## 9) 2026-03-07 追加（default_scale 规则改版：跨 baseline 稳健优先）
+- 变更目标：
+  - `default_scale` 不再走“baseline winner 二段选择”。
+  - 改为“同一 scale 直接跨 baseline 聚合”，优先保证最差 baseline 不掉队。
+- 新规则（maximin）：
+  - baseline 内：每个 `(baseline, scale)` 先取 `baseline_metric = median(fold val_sharpe)`。
+  - 跨 baseline：每个 scale 计算
+    - `cross_baseline_metric_min = min(baseline_metric_list)`
+    - `cross_baseline_metric_mean = mean(baseline_metric_list)`
+  - 排序：`cross_baseline_metric_min desc -> cross_baseline_metric_mean desc`。
+  - 第一名作为 `default_scale`。
+- 落地位置：
+  - `src/train_impl.py::_build_phase3_scale_probe_summary`
+  - 输出新增字段：
+    - `default_scale_selection_rule`
+    - `scale_probe_cross_baseline_summary`
+    - `scale_probe_winner_by_baseline`（保留并补充 `baseline_metric`）
+- 运行约束：
+  - 本次仅用已完成 probe 结果重算，不重新训练、不重跑 probe。
