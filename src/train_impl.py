@@ -166,6 +166,21 @@ def _resolve_project_path(path_like: str | Path) -> Path:
     path = Path(path_like)
     if not path.is_absolute():
         path = PROJECT_ROOT / path
+    return _relocate_project_path(path)
+
+
+def _relocate_project_path(path: Path) -> Path:
+    if not path.is_absolute() or path.exists():
+        return path
+
+    project_name = PROJECT_ROOT.name
+    parts = path.parts
+    for idx, part in enumerate(parts):
+        if part != project_name:
+            continue
+        candidate = PROJECT_ROOT.joinpath(*parts[idx + 1 :])
+        if candidate.exists():
+            return candidate
     return path
 
 
@@ -5219,9 +5234,7 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
         val_sharpe = float(item.get("val_sharpe", float("-inf")))
         total_return = float(item.get("total_return", float("-inf")))
 
-        checkpoint_path = Path(str(item["checkpoint_path"]))
-        if not checkpoint_path.is_absolute():
-            checkpoint_path = PROJECT_ROOT / checkpoint_path
+        checkpoint_path = _normalize_checkpoint_path(item["checkpoint_path"])
         if not checkpoint_path.exists():
             raise FileNotFoundError(f"Checkpoint missing for {signature}: {checkpoint_path}")
 
@@ -8154,10 +8167,7 @@ def _to_optional_int(value: Any) -> int | None:
 
 
 def _normalize_checkpoint_path(path_like: Any) -> Path:
-    checkpoint_path = Path(str(path_like))
-    if not checkpoint_path.is_absolute():
-        checkpoint_path = PROJECT_ROOT / checkpoint_path
-    return checkpoint_path
+    return _resolve_project_path(Path(str(path_like)))
 
 
 def select_final_optuna_finalists(

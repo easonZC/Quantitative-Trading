@@ -54,7 +54,7 @@ class StockEnv(_EnvBase):
     """Core Scheme-A trading environment with EOD/INTRADAY execution modes."""
 
     metadata = {"render_modes": []}
-    _DISK_CACHE_SCHEMA_VERSION = 1
+    _DISK_CACHE_SCHEMA_VERSION = 2
     _PREPARED_DATA_CACHE: dict[
         tuple[Any, ...],
         tuple[pd.DatetimeIndex, list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray],
@@ -481,6 +481,8 @@ class StockEnv(_EnvBase):
             str(type(self._normalizer).__name__),
             normalizer_window,
             normalizer_min_periods,
+            float(getattr(self._normalizer, "eps", 1e-8)),
+            getattr(self._normalizer, "clip_value", None),
         )
 
     def _build_disk_cache_hash(self, cache_key: tuple[Any, ...]) -> str:
