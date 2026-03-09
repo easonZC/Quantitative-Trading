@@ -1,0 +1,7 @@
+includes:
+  - conf/train/structural_auto_iteration_real.yaml
+
+run:
+  run_mode: REAL
+  output_dir: runs/auto_iteration
+  resume_run_id: 20260308-120421
