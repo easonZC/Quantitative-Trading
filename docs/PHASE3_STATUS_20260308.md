@@ -1,0 +1,138 @@
+# Phase 3 Status — 2026-03-08
+
+## What changed today
+
+- Formal Phase 3 defaults are now aligned with the validated benchmark winners:
+  - SB3: `vec_env=dummy`, `n_envs=24`, `trial_parallel=2`
+  - diffusion: `batch_size=128`, `hidden_dim=64`, `diffusion_steps=4`, `epochs=32`, `utd_ratio=1`, `trial_parallel=1`
+- `dtql` remains implemented in code, but has been removed from the formal Phase 3 roster / scheduling path.
+- Phase 3-1 structural specs are now persisted once and reused from:
+  - `runs/auto_iteration/<run_id>/structural_specs_manifest.json`
+- Phase 3-1 trials now persist stable per-trial state:
+  - `trial_spec.json`
+  - `trial_state.json`
+  - `trial_summary.json`
+  - `folds/<fold_id>_summary.json`
+- Final Optuna trials now also write stable aggregate trial roots under:
+  - `runs/final_optuna/<run_id>/finalists/<finalist_id>/trials/trial_<id>/`
+- Both Phase 3-1 and final tuning now maintain a top-level:
+  - `trial_registry.json`
+- Phase 3-1 now also writes explicit leaderboard artifacts under:
+  - `runs/auto_iteration/<run_id>/leaderboards/`
+  - including `all_trials_leaderboard.{json,csv}`, `non_diffusion_leaderboard.{json,csv}`, `diffusion_leaderboard.{json,csv}`
+
+## Resume behavior
+
+- If `structural_specs_manifest.json` already exists, Phase 3-1 loads it and does **not** reshuffle.
+- If a trial already has a valid `trial_summary.json` + checkpoint, that trial is reused and skipped.
+- If a trial only partially finished folds, restart reuses completed fold summaries and only fills the missing folds.
+- Final Optuna aggregate trial directories reuse existing `trial_summary.json`; seed subruns keep fold-level summaries in their own subdirectories.
+
+## SB3-first launch
+
+- Temporary SB3-first roster:
+  - `conf/exec/rl_candidates_phase3_sb3_first.yaml`
+- Temporary Phase 3-1 launch config:
+  - `conf/train/structural_auto_iteration_real_sb3_first.yaml`
+
+### Active run
+
+- Started at: `2026-03-08 12:04:21 UTC`
+- PID: `195357`
+- Config: `conf/train/structural_auto_iteration_real_sb3_first.yaml`
+- Log: `runs/launcher_logs/phase3_1_sb3_first_20260308-120421.log`
+- Run dir: `runs/auto_iteration/20260308-120421`
+- Launch env fix:
+  - `OMP_NUM_THREADS=1`
+  - `MKL_NUM_THREADS=1`
+  - `OPENBLAS_NUM_THREADS=1`
+  - `NUMEXPR_NUM_THREADS=1`
+- Note:
+  - 第一版后台进程因宿主环境里 `OMP_NUM_THREADS=0` 触发 `libgomp` 警告，已主动重启为当前这版线程环境修正后的进程。
+
+### Current observed stage at launch check
+
+- Runner reached:
+  - `AUTO_SCALE_PROBE_CONFIG`
+  - `PHASE3_PARALLEL_STAGE stage=Phase3 structural_auto_iteration.scale_probe[sb3] workers=2 tasks=27`
+- First SB3 scale-probe trials started:
+  - `Mamba-DeepSets-EntmaxHard / sac / structural_id=-10001`
+  - `Mamba-DeepSets-EntmaxHard / sac / structural_id=-10002`
+
+## Tomorrow check list
+
+- Tail the live log:
+  - `tail -n 100 runs/launcher_logs/phase3_1_sb3_first_20260308-120421.log`
+- Check process:
+  - `ps -p 195357 -o pid,etime,pcpu,pmem,cmd`
+- Inspect persisted manifests:
+  - `runs/auto_iteration/20260308-120421/structural_specs_manifest.json`
+  - `runs/auto_iteration/20260308-120421/trial_registry.json`
+  - `runs/auto_iteration/20260308-120421/leaderboards/manifest.json`
+
+## Latest progress snapshot
+
+- Snapshot time:
+  - `2026-03-09 ~02:16 UTC`
+- Current SB3-first Phase 3-1 trial status:
+  - `31 done`
+  - `2 running`
+  - `2 pending`
+  - `1 failed`
+- Remaining active work is now concentrated in the last `TCN-DeepSets-EntmaxHard` block:
+  - `ppo`: one trial at `fold_4`, one trial at `fold_1`, one pending
+  - `sac`: one pending
+- Rough wall-clock ETA to finish SB3-first:
+  - about `25–35 minutes` from this snapshot
+  - rationale:
+    - recent `TCN-DeepSets` summaries were completing at roughly `10+ trials/hour` effective throughput under `trial_parallel=2`
+    - remaining queue is approximately `3.25–3.5` trial-equivalents
+
+## Deferred rerun item
+
+- After SB3 family finishes, and **before diffusion starts**, queue one targeted rerun for:
+  - `PatchTST-Attn-EntmaxHard / ppo / structural_id=6`
+- Current failure reason:
+  - CUDA OOM during Phase 3-1 SB3-first run
+- Intent:
+  - do **not** interrupt the current SB3-first queue
+  - revisit this failed SB3 candidate once the rest of the SB3 family has cleared
+
+## Final SB3-first status
+
+- Final SB3-first completion status:
+  - `36 done`
+  - `0 running`
+  - `0 pending`
+  - `0 failed`
+- Final per-family completion:
+  - `Mamba-DeepSets-EntmaxHard / sac`: `6 done`
+  - `Mamba-DeepSets-EntmaxHard / ppo`: `6 done`
+  - `PatchTST-Attn-EntmaxHard / sac`: `6 done`
+  - `PatchTST-Attn-EntmaxHard / ppo`: `6 done`
+  - `TCN-DeepSets-EntmaxHard / sac`: `6 done`
+  - `TCN-DeepSets-EntmaxHard / ppo`: `6 done`
+- Rerun outcome for the previously failed OOM item:
+  - resumed the same run `20260308-120421`
+  - all cached completed trials were reused
+  - only the missing `PatchTST-Attn-EntmaxHard / ppo / structural_id=6` trial was re-executed
+  - rerun succeeded and wrote:
+    - `runs/auto_iteration/20260308-120421/trials/patchtst_attn_entmaxhard/ppo/sid_6_seed_20262491_ls_1_cs_2/trial_summary.json`
+
+## OOM diagnosis note
+
+- The `PatchTST-Attn-EntmaxHard / ppo / structural_id=6` OOM appears to have been caused primarily by **concurrent GPU pressure** under SB3 trial-level parallel execution, not by a universally invalid configuration:
+  - the original OOM error explicitly reported another process already using `14.65 GiB` of GPU memory
+  - the failed trial itself had already allocated about `9.63 GiB` and then attempted another `11.50 GiB`
+  - the same exact trial spec later succeeded when resumed by itself after the rest of the SB3 queue had finished
+- Only **one** PatchTST+PPO structural spec failed:
+  - `structural_id=6`
+- The other PatchTST+PPO structural specs completed successfully in the original SB3-first run.
+
+## Diffusion status
+
+- Diffusion has **not** been started yet.
+- Current hold point:
+  - SB3-first is fully complete
+  - PatchTST+PPO OOM rerun is complete
+  - waiting for manual review / next instruction before entering diffusion

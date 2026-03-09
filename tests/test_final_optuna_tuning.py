@@ -8,6 +8,8 @@ from src.train import (
     FinalistCandidate,
     MatrixVariant,
     PromotionHardFilters,
+    _phase3_optuna_categorical,
+    _phase3_validate_patchtst_trial_config,
     _assert_finalists_use_phase3_roster,
     build_final_optuna_trial_specs,
     select_final_optuna_finalists,
@@ -347,7 +349,7 @@ def test_select_final_optuna_finalists_rejects_non_top2_rule(tmp_path: Path) -> 
             },
         ],
     }
-    with pytest.raises(ValueError, match="Top-2 diffusion vs Top-2 non-diffusion"):
+    with pytest.raises(ValueError, match="Top-2 diffusion .* Top-2 non-diffusion|fixed to target Top-2 diffusion"):
         select_final_optuna_finalists(
             auto_report,
             top_k_diffusion=1,
@@ -464,7 +466,7 @@ def test_select_final_optuna_finalists_applies_real_hard_filters(tmp_path: Path)
         enabled_run_modes=("REAL",),
     )
 
-    with pytest.raises(RuntimeError, match="hard_filter_rejections"):
+    with pytest.raises(RuntimeError, match="hard filtering|rejections"):
         select_final_optuna_finalists(
             auto_report,
             top_k_diffusion=2,
@@ -537,6 +539,135 @@ def test_build_final_optuna_trial_specs_keeps_base_candidate_in_dry_run() -> Non
     assert specs[0]["mapping"]["logit_scale"] == 5.0
 
 
+def test_phase3_validate_patchtst_trial_config_rejects_patch_len_above_lookback() -> None:
+    valid, reason, details = _phase3_validate_patchtst_trial_config(
+        lookback=12,
+        temporal_cfg={"patch_len": 16, "stride_ratio": 0.5},
+    )
+
+    assert valid is False
+    assert reason == "patch_len_gt_lookback"
+    assert details["patch_tokens"] == 0
+
+
+def test_phase3_validate_patchtst_trial_config_rejects_single_patch() -> None:
+    valid, reason, details = _phase3_validate_patchtst_trial_config(
+        lookback=12,
+        temporal_cfg={"patch_len": 12, "stride_ratio": 0.5},
+    )
+
+    assert valid is False
+    assert reason == "patch_tokens_lt_2"
+    assert details["patch_tokens"] == 1
+
+
+def test_phase3_validate_patchtst_trial_config_accepts_two_or_more_patches() -> None:
+    valid, reason, details = _phase3_validate_patchtst_trial_config(
+        lookback=16,
+        temporal_cfg={"patch_len": 8, "stride_ratio": 0.5},
+    )
+
+    assert valid is True
+    assert reason is None
+    assert details["patch_tokens"] >= 2
+    assert details["preferred"] is True
+
+
+def test_phase3_validate_patchtst_trial_config_marks_two_patches_as_borderline() -> None:
+    valid, reason, details = _phase3_validate_patchtst_trial_config(
+        lookback=12,
+        temporal_cfg={"patch_len": 8, "stride_ratio": 0.5},
+    )
+
+    assert valid is True
+    assert reason is None
+    assert details["patch_tokens"] == 2
+    assert details["preferred"] is False
+
+
+def test_phase3_optuna_categorical_can_keep_defaults_inside_refinement_space() -> None:
+    class FakeTrial:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, list[int]]] = []
+
+        def suggest_categorical(self, param_name: str, choices: list[int]) -> int:
+            self.calls.append((param_name, list(choices)))
+            return int(choices[0])
+
+    trial = FakeTrial()
+    value = _phase3_optuna_categorical(
+        trial,
+        param_name="lookback",
+        choices=[12, 16, 24, 32],
+        default=8,
+        allow_default_outside_choices=False,
+    )
+
+    assert value == 12
+    assert trial.calls == [("lookback", [12, 16, 24, 32])]
+
+
+def test_build_final_optuna_trial_specs_rejects_invalid_patchtst_space(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "mock.pt"
+    checkpoint.write_text("ckpt", encoding="utf-8")
+
+    finalist = FinalistCandidate(
+        group="non_diffusion",
+        rank=1,
+        variant=MatrixVariant(temporal="PatchTST", mixer="None", execution_mapping="EntmaxHard"),
+        algorithm="sac",
+        seed=123,
+        structural_id=1,
+        logit_scale=5.0,
+        cash_scale=1.0,
+        topk=15,
+        val_sharpe=1.0,
+        total_return=0.02,
+        model_overrides={
+            "temporal": {
+                "patch_len": 16,
+                "stride": 8,
+                "stride_ratio": 0.5,
+                "d_model": 64,
+                "n_heads": 8,
+                "num_layers": 2,
+                "attn_dropout": 0.15,
+                "fc_dropout": 0.15,
+            },
+        },
+        checkpoint_path=checkpoint,
+    )
+
+    with pytest.raises(RuntimeError, match="No valid final_optuna trial specs remain"):
+        build_final_optuna_trial_specs(
+            finalist,
+            model_cfg={},
+            env_cfg={"band_weight": 0.0, "band_notional": 0.0, "min_trade_notional": 0.0, "min_weight": 0.0},
+            rl_cfg={"sac": {"learning_rate": 3e-4, "batch_size": 8, "gamma": 0.99, "tau": 0.005}},
+            search_cfg={
+                "dry_run_max_trials_per_model": 2,
+                "env": {"lookback": [12]},
+                "frontend": {
+                    "patchtst": {
+                        "patch_len": [16],
+                        "stride_ratio": [0.5],
+                        "d_model": [64],
+                        "n_heads_by_d_model": {"64": [8]},
+                        "n_layers": [2],
+                        "attn_dropout": [0.15],
+                        "fc_dropout": [0.15],
+                    },
+                    "logit_scales": [5.0],
+                    "cash_scales": [1.0],
+                    "topk": [15],
+                    "dry_run_max_structural_trials_per_arch": 1,
+                },
+            },
+            dry_run=True,
+            seed=7,
+        )
+
+
 def test_final_optuna_roster_guard_rejects_algorithm_outside_candidates(tmp_path: Path) -> None:
     checkpoint = tmp_path / "mock.pt"
     checkpoint.write_text("ckpt", encoding="utf-8")
@@ -604,7 +735,7 @@ def test_final_optuna_roster_guard_rejects_algorithm_outside_candidates(tmp_path
         ),
     ]
     rl_candidates = {
-        "enabled_diffusion": ["diffusion_ql", "dtql"],
+        "enabled_diffusion": ["diffusion_ql", "idql"],
         "enabled_non_diffusion": ["sac", "ppo"],
     }
 

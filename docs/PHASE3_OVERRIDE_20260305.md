@@ -163,3 +163,380 @@
     - `scale_probe_winner_by_baseline`（保留并补充 `baseline_metric`）
 - 运行约束：
   - 本次仅用已完成 probe 结果重算，不重新训练、不重跑 probe。
+
+## 10) 2026-03-08 追加（Phase3-1 计算效率基准：SB3）
+- 目标：
+  - 为正式 Phase3-1 选择更快、更稳的 SB3 运行配置，再单独评估 diffusion。
+  - 基准均走真实 Phase3-1 trial 核心路径，但先裁到 `fold_1` / `fold_1~2` 做效率测试。
+- 基准脚本：
+  - 单 trial：`scripts/benchmark_phase3_sb3_efficiency.py`
+  - trial 并发：`scripts/benchmark_phase3_sb3_parallel.py`
+
+### 10.1 单 trial：`dummy` / `subproc` 与 `n_envs`
+- 测试对象：
+  - `Mamba-DeepSets-EntmaxHard` + `SAC`
+  - 固定 `logit_scale=2.0`, `cash_scale=1.0`
+  - 先跑 `fold_1`，再用 `fold_1~2` 验证。
+- 结果摘要：
+  - `dummy16`：约 `179.7s`
+  - `subproc16`：约 `192.1s`（慢于 `dummy16`）
+  - `dummy24`：约 `132.8s`
+  - `subproc24`：约 `129.5s`
+  - `subproc32`：约 `105.2s`，但单 fold 指标明显劣化，不适合作为正式默认。
+- 资源观察：
+  - GPU 利用率大致在 `64%~70%`。
+  - VRAM 峰值约 `1.1GB`，不是当前瓶颈。
+  - 真正的差异来自 RAM：
+    - `dummy24` 进程树 RSS 峰值约 `3GB`
+    - `subproc24` 进程树 RSS 峰值约 `41GB`
+- 2-fold 验证：
+  - `dummy24`：约 `198.3s`，`val_sharpe_mean≈0.9571`
+  - `subproc24`：约 `193.2s`，`val_sharpe_mean≈0.9349`
+  - 速度差仅约 `2.6%`，但 `subproc24` RAM 成本高很多。
+- 结论：
+  - 正式 Phase3-1 的 SB3 单 trial 默认推荐改为：
+    - `vec_env=dummy`
+    - `n_envs=24`
+  - `subproc24` 仅作为备选，不作为默认。
+
+### 10.2 SB3 trial 并发：`dummy24` 基线上测 `1-way / 2-way / 3-way`
+- 固定单 trial 配置：
+  - `vec_env=dummy`
+  - `n_envs=24`
+  - `fold_1`
+- 并发基准结果：
+  - `1-way`
+    - `trials/hour ≈ 26.70`
+    - `GPU avg/max ≈ 67.5% / 80.0%`
+    - 单 trial 平均耗时约 `133.0s`
+  - `2-way`
+    - `trials/hour ≈ 30.73`
+    - `GPU avg/max ≈ 84.0% / 98.0%`
+    - 单 trial slowdown 约 `1.41x`
+  - `3-way`
+    - `trials/hour ≈ 33.94`
+    - `GPU avg/max ≈ 96.2% / 99.0%`
+    - 单 trial slowdown 约 `2.38x`
+- 结论：
+  - 正式默认推荐：
+    - `dummy24 + SB3 2-way trial parallel`
+  - 冲刺模式：
+    - `dummy24 + SB3 3-way trial parallel`
+  - 原因：
+    - `2-way` 已经明显提升吞吐，且仍保留一定 GPU 缓冲。
+    - `3-way` 虽然吞吐更高，但 GPU 基本打满，更适合手动冲刺而不是默认。
+
+### 10.3 Diffusion-QL：单 trial 优先吃满 GPU，不建议再做 trial 并发
+- 基准脚本：
+  - 单 trial：`scripts/benchmark_phase3_diffusion_efficiency.py`
+  - trial 并发：`scripts/benchmark_phase3_diffusion_parallel.py`
+  - 资源监控：`scripts/monitor_resources.py`
+- 测试对象：
+  - `Mamba-DeepSets-EntmaxHard` + `diffusion_ql`
+  - `fold_1`
+  - 固定 `hidden_dim=64`, `diffusion_steps=4`, `epochs=32`, `utd_ratio=1`
+  - 当前机器：`RTX 5090 32GB`
+- 关键观察：
+  - diffusion 没有类似 SB3 的 `n_envs / vec_env` 并行入口。
+  - 当前真正可调的 trial 内吞吐杠杆，主要是 `batch_size`。
+  - 预热探针中，守卫版 `batch_size=4` 在本机上明显过于保守：`1h` 内未跑完，VRAM 仍不到 `1GB`，不适合作为本机正式配置。
+- 单 trial 对比：
+  - `batch_size=32`
+    - 耗时约 `1640.7s`
+    - `GPU avg/max ≈ 97.7% / 100%`
+    - `VRAM max ≈ 2.8GB`
+    - `CPU` 进程树平均约 `100%`（约等于只吃 `1` 个逻辑核，约占整机 `208` 线程的 `0.48%`）
+    - 本次 `fold_1` 指标退化为近乎全现金：`val_sharpe=0.0`
+  - `batch_size=128`
+    - 耗时约 `1641.1s`
+    - `GPU avg/max ≈ 98.5% / 100%`
+    - `VRAM max ≈ 9.2GB`
+    - `CPU` 进程树平均仍约 `100%`（同样只吃约 `1` 个逻辑核）
+    - 本次 `fold_1` 指标恢复正常：`val_sharpe≈1.0619`, `total_return≈0.2903`
+- 单 trial 结论：
+  - 在这台 `5090 32GB` 机器上，diffusion 的正式瓶颈不是 CPU，也不是 VRAM，而是单 trial 已经基本吃满 GPU 算力。
+  - `batch_size=128` 相比 `32` 并没有明显增加 wall time，但显著抬高了 VRAM 利用率，并避免了本次 `batch_size=32` 的退化表现。
+  - 因此本机若要跑正式 Phase3-1 diffusion，推荐优先把 trial 内配置改成：
+    - `batch_size=128`
+    - `hidden_dim=64`
+    - `diffusion_steps=4`
+    - `epochs=32`
+    - `utd_ratio=1`
+  - 这意味着若要把该建议落到本机正式运行，需要单独放宽 `phase3_stage1_diffusion_guard.max_batch_size`（当前 guard 还是 `4`）。
+
+### 10.4 Diffusion-QL trial 并发：`1-way` 优于 `2-way`
+- 固定单 trial 配置：
+  - `batch_size=128`
+  - `hidden_dim=64`
+  - `diffusion_steps=4`
+  - `epochs=32`
+  - `fold_1`
+- 并发基准结果（`2` 个 trial）：
+  - `1-way`
+    - `wall_sec ≈ 3285.6`
+    - `trials/hour ≈ 2.19`
+    - 单 trial 平均耗时约 `1641.1s`
+    - `GPU avg/max ≈ 98.5% / 100%`
+    - `VRAM max ≈ 9.2GB`
+  - `2-way`
+    - `wall_sec ≈ 3565.0`
+    - `trials/hour ≈ 2.02`
+    - 单 trial 平均耗时约 `3562.8s`
+    - 相比 `1-way` 的单 trial slowdown 约 `2.17x`
+    - `GPU avg/max ≈ 99.4% / 100%`
+    - `VRAM max ≈ 18.3GB`
+- 结论：
+  - diffusion 不像 SB3 那样适合靠 trial 并发榨吞吐。
+  - 在本机上，`2-way` 不仅没有提升 `trials/hour`，反而更慢，并把 VRAM 近乎线性翻倍。
+  - 因此 diffusion 当前默认建议是：
+    - `1-way` 串行 trial
+    - 不启用默认 trial 并发
+  - 若后续要再冲刺 diffusion，优先继续做单 trial 内部优化，而不是复制更多并发 trial。
+
+## 11) 2026-03-08 正式化落地（进入 Phase 3-1 / 后续阶段前）
+
+本节在与前文冲突时优先，作为当前正式执行口径。
+
+### 11.1 SB3 正式默认值
+- 正式 Phase 3-1 及后续阶段的 SB3 默认配置已经切到：
+  - `vec_env: dummy`
+  - `n_envs: 24`
+  - `trial_parallel.sb3: 2`
+- 已同步落地到正式 runner 读取的真实配置：
+  - `conf/train/structural_auto_iteration_real.yaml`
+  - `conf/train/final_optuna_tuning_real.yaml`
+- 原因：
+  - `dummy24` 在本机上兼顾 wall-clock、RAM 成本与稳定性。
+  - `2-way` SB3 trial-level parallel 已验证能提高吞吐，同时保留比 `3-way` 更安全的 GPU 裕量。
+
+### 11.2 Diffusion 正式默认值
+- 正式 Phase 3-1 的 diffusion 家族默认配置已经切到：
+  - `batch_size: 128`
+  - `hidden_dim: 64`
+  - `diffusion_steps: 4`
+  - `epochs: 32`
+  - `utd_ratio: 1`
+  - `trial_parallel.diffusion: 1`
+- Stage 3-1 diffusion guard 已同步放宽到允许这套正式参数通过：
+  - `max_batch_size: 128`
+  - `max_hidden_dim: 64`
+  - `max_diffusion_steps: 4`
+  - `max_epochs: 32`
+  - `max_utd_ratio: 1`
+- 原因：
+  - 本机 diffusion 单 trial 已基本吃满 GPU。
+  - `2-way` diffusion 并发未提升吞吐，反而增加 wall-clock 与 VRAM。
+
+### 11.3 `dtql` 退出后续 Phase 3 roster
+- `dtql` 代码实现保留，不删除：
+  - `src/rl_agents/dtql.py`
+  - 相关 alias / registry /测试继续保留
+- 但从后续正式 Phase 3 roster / 调度 / 搜索中移除：
+  - `conf/exec/rl_candidates.yaml`
+  - `conf/train/final_optuna_tuning_real.yaml`
+- 现在后续正式 diffusion roster 只包含：
+  - `diffusion_q1`（运行时归一化为 `diffusion_ql`）
+  - `idql`
+- 结果：
+  - Phase 3-1 / 3-2 正式调度不会再自动把 `dtql` 塞回去。
+
+### 11.4 Structural specs 固定、落盘、恢复
+- Phase 3-1 一旦完成 structural shuffle / sampling，就会把最终选中的完整结构写入：
+  - `runs/auto_iteration/<run_id>/structural_specs_manifest.json`
+- 文件内容不再只是 `structural_id=1..6`，而是完整记录每个选中结构的：
+  - `baseline_index`
+  - `baseline_variant`
+  - `baseline_temporal_family`
+  - `baseline_mixer_family`
+  - `baseline_execution_mapping`
+  - `variant`
+  - `structural_id`
+  - `temporal`
+  - `mixer`
+  - `mapping`
+  - `env.lookback`
+- 恢复逻辑：
+  - 若 `structural_specs_manifest.json` 已存在，则直接加载并复用。
+  - 不再重新 shuffle / 不再重新采样。
+  - 因此同一个 `run_id` 的结构集合在中断重启后保持稳定，不发生 structure drift。
+
+### 11.5 Trial / model 状态记录与续跑
+- Phase 3-1 顶层试验清单：
+  - `runs/auto_iteration/<run_id>/trial_registry.json`
+- Phase 3-1 每个 trial 的 source of truth：
+  - `runs/auto_iteration/<run_id>/trials/.../trial_spec.json`
+  - `runs/auto_iteration/<run_id>/trials/.../trial_state.json`
+  - `runs/auto_iteration/<run_id>/trials/.../trial_summary.json`
+  - `runs/auto_iteration/<run_id>/trials/.../folds/<fold_id>_summary.json`
+- `trial_state.json` / registry 记录：
+  - `baseline / variant`
+  - `algorithm`
+  - `seed`
+  - `structural_id`
+  - `status` (`pending/running/done/failed/pruned`)
+  - `checkpoint_path`
+  - `trial_summary_path`
+  - `fold` 级状态与 summary 路径
+- 续跑规则：
+  - 若某 trial 的 `trial_summary.json` 已存在且 checkpoint 仍在，则直接复用，不重复训练。
+  - 若 trial 中部分 fold 已完成，则复用已存在的 `folds/<fold_id>_summary.json`，只补跑剩余 fold。
+
+### 11.5.1 Leaderboard 归档
+- Phase 3-1 现在额外把排行榜显式归档到：
+  - `runs/auto_iteration/<run_id>/leaderboards/manifest.json`
+  - `runs/auto_iteration/<run_id>/leaderboards/all_trials_leaderboard.json`
+  - `runs/auto_iteration/<run_id>/leaderboards/all_trials_leaderboard.csv`
+  - `runs/auto_iteration/<run_id>/leaderboards/non_diffusion_leaderboard.json`
+  - `runs/auto_iteration/<run_id>/leaderboards/non_diffusion_leaderboard.csv`
+  - `runs/auto_iteration/<run_id>/leaderboards/diffusion_leaderboard.json`
+  - `runs/auto_iteration/<run_id>/leaderboards/diffusion_leaderboard.csv`
+- 归档内容包括：
+  - `overall_rank / group_rank`
+  - `group`（`diffusion` 或 `non_diffusion`）
+  - `variant / algorithm / seed / structural_id`
+  - `val_score / val_sharpe / total_return / max_drawdown_mean / turnover_mean / n_folds`
+  - `logit_scale / cash_scale / topk`
+  - `passes_stage1_hard_filters / passes_real_hard_filters`
+  - `checkpoint_path`
+- 这样 SB3-first 当前榜单与后续 diffusion Phase 3-1 榜单都会按同一 schema 固化，后续查 leaderboard 不必重新从大 report 手工抽取。
+
+### 11.6 Final Optuna / 后续阶段续跑口径
+- Final Optuna 也改成了稳定 trial-root 目录：
+  - `runs/final_optuna/<run_id>/finalists/<finalist_id>/trials/trial_<id>/`
+- 每个 final trial 会写：
+  - `trial_spec.json`
+  - `trial_state.json`
+  - `trial_summary.json`
+  - `seed_*` 子目录（每个 seed 子运行继续使用与 Phase 3-1 相同的 per-fold resume 文件）
+- 顶层清单：
+  - `runs/final_optuna/<run_id>/trial_registry.json`
+- 恢复逻辑：
+  - 若 aggregate `trial_summary.json` 已存在，则该 final trial 直接视为完成并复用。
+  - 若 aggregate summary 未完成，但 seed 子目录里已有完成 fold / 完成 seed 的状态文件，则在重跑到相同 `trial_id` 时继续复用，不重复训练已完成部分。
+
+### 11.7 中断后如何恢复
+- Phase 3-1 / Final Optuna 都支持通过固定 `run_id` 或 `resume_run_id` 恢复到同一 run 目录。
+- 恢复时 runner 会：
+  - 复用既有 `run_manifest.json`
+  - 复用 `structural_specs_manifest.json`（Phase 3-1）
+  - 复用 `trial_registry.json`
+  - 跳过已有 `trial_summary.json` 的已完成 trial
+  - 复用已有 `fold` summary，不重新训练已完成 fold
+
+### 11.8 SB3-first 启动配置
+- 为了先跑 non-diffusion / SB3 family，新增临时正式启动口径：
+  - `conf/exec/rl_candidates_phase3_sb3_first.yaml`
+  - `conf/train/structural_auto_iteration_real_sb3_first.yaml`
+- 该配置只启用：
+  - `sac`
+  - `ppo`
+- diffusion candidate 保留在文件中但标记为 `parked`，不会进入本轮 SB3-first 调度。
+
+## 12. 2026-03-09：Phase 3-2 finalists refinement 修正
+
+### 12.1 范围与原则
+- 本次修改只作用于 Phase 3-2：
+  - `conf/train/final_optuna_tuning_real.yaml`
+  - `src/train_impl.py` 中 `build_final_optuna_trial_specs` / `run_final_optuna_tuning`
+- 不影响已经在跑的 Phase 3-1：
+  - 不改 `conf/train/structural_auto_iteration_real.yaml`
+  - 不改当前 `runs/auto_iteration/...` 已经生成的 structural specs / trial 进度
+- 本次仍是 finalists refinement，不是重新开始 Phase 3-1：
+  - 只做 lookback / PatchTST / Mamba / DeepSets 的合理补救
+  - 不把 lookback 扩到 `64+`
+  - RL 搜索空间不做大改
+
+### 12.2 Lookback 小幅补救
+- `search.env.lookback` 从：
+  - `[8, 12, 16]`
+- 改为：
+  - `[12, 16, 24, 32, 64]`
+- 原因：
+  - 旧区间对 finalists 偏短，对 `PatchTST` / `Mamba` 都不太公平
+  - `12/16/24/32/64` 是小范围补救；`64` 作为上界保留，但 3-2 仍不是重新做大规模结构搜索
+- 同时修复了 Final Optuna 的一个隐藏回流问题：
+  - finalist/base 的旧默认 `lookback=8` 不会再被自动插回 3-2 搜索空间
+  - 结构维度采样现在严格受配置 `choices` 约束
+
+### 12.3 PatchTST 搜索空间收敛
+- `search.patchtst.patch_len` 从：
+  - `[8, 16, 32]`
+- 改为：
+  - `[4, 8, 12, 16]`
+- `search.patchtst.stride_ratio` 从：
+  - `[0.25, 0.5, 1.0]`
+- 改为：
+  - `[0.25, 0.5]`
+- `search.patchtst.d_model` 从：
+  - `[64, 128, 256]`
+- 改为：
+  - `[64, 128]`
+- `search.patchtst.n_heads_by_d_model` 改为：
+  - `"64": [4, 8]`
+  - `"128": [8]`
+- 原因：
+  - 旧配置在短 lookback 下经常出现 `patch_len > lookback` 或只有 `1 patch`
+  - `stride_ratio=1.0` 在当前序列长度下很容易导致 patching collapse
+  - finalists refinement 阶段没有必要再把 `d_model=256` 拉进来消耗 trial
+- 额外修正：
+  - Final Optuna 现在会实际采样 `enc_n_heads`
+  - 不再只是沿用 finalist/base 的 head 数
+
+### 12.4 Mamba / DeepSets 轻量化
+- `search.mamba.d_model` 从：
+  - `[64, 128, 256]`
+- 改为：
+  - `[64, 128]`
+- `search.mamba.n_layers` 从：
+  - `[2, 4, 6, 8]`
+- 改为：
+  - `[2, 4, 6]`
+- 保留：
+  - `d_conv: [2, 4]`
+  - `dropout: [0.05, 0.15, 0.25]`
+- `search.mixer_deepsets.hidden_dim` 从：
+  - `[64, 128, 256]`
+- 改为：
+  - `[64, 128]`
+- 原因：
+  - 在当前 finalists refinement 区间里，`Mamba d_model=256 / n_layers=8` 仍然偏重、性价比低
+  - `DeepSets hidden_dim=256` 在 finalists refinement 阶段也偏重，容易浪费 trial 预算
+
+### 12.5 PatchTST legality guard
+- Phase 3-2 新增 PatchTST 合法性检查，至少保证：
+  - `patch_len <= lookback`
+  - 有效 patch token 数量 `>= 2`
+  - `1 patch + CLS` 不视为合法结构
+- 同时增加软优选口径：
+  - `patch_tokens >= 3` 记为“正常优选”
+  - `patch_tokens == 2` 仍然允许进入 3-2，但会被标记为 `borderline`
+- 加入位置：
+  - `build_final_optuna_trial_specs`
+    - 非-Optuna fallback / dry-run 构造阶段
+    - 非法 spec 会被直接 `skip`
+  - `run_final_optuna_tuning`
+    - Optuna objective 在训练前检查
+    - 非法 trial 会直接 `prune`
+    - 不进入训练
+- 记录方式：
+  - 控制台打印：
+    - `FINAL_OPTUNA_INVALID_PATCH_CONFIG ...`
+    - `FINAL_OPTUNA_BORDERLINE_PATCH_CONFIG ...`
+  - `trial_state.json` 记录：
+    - `status: pruned`
+    - `last_error: invalid_patch_config:...`
+  - `trial_spec.json` 会额外写入：
+    - `patchtst_validation.patch_tokens`
+    - `patchtst_validation.preferred`
+  - `trial_registry.json` 会同步反映该 trial 已被 prune
+- `enqueue_base_trial` 也增加检查：
+  - 如果 finalist/base PatchTST 自身非法，则不会 enqueue 进入 study
+
+### 12.6 为什么这不会把 3-2 变成新的 3-1
+- 搜索空间整体是收敛而不是扩张：
+  - lookback 只到 `32`
+  - PatchTST 容量收敛到 `d_model <= 128`
+  - Mamba 收敛到 `d_model <= 128` 且 `n_layers <= 6`
+  - DeepSets 收敛到 `hidden_dim <= 128`
+- RL 搜索空间没有做结构性放大
+- 修改重点是修正 finalists refinement 中已经暴露出的明显偏置，而不是重新全面洗牌 structural search
