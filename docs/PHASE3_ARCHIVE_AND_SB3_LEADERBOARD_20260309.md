@@ -66,3 +66,13 @@
 - SB3 archive is in good shape for resume and post-hoc review.
 - Current SB3-first leaders are still SAC-dominated.
 - Diffusion Phase 3-1 will use the same manifest / registry / leaderboard archive schema once launched, so later comparison stays consistent.
+
+## 5. Locked non-diffusion finalists
+
+- Based on the grouped / de-duplicated SB3 review by `(variant + algorithm)`, the official non-diffusion finalists candidates are locked to:
+  - `PatchTST-Attn-EntmaxHard + SAC`
+  - `Mamba-DeepSets-EntmaxHard + SAC`
+- This is a manual Phase 3 governance decision:
+  - it does **not** rewrite any existing run artifacts
+  - it does **not** add any extra SB3 finalists
+  - diffusion will later compete only for the `2 diffusion finalist slots`

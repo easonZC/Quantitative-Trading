@@ -314,6 +314,70 @@ def _resolve_phase3_trial_parallel(
     return {"sb3": sb3, "diffusion": diffusion}
 
 
+def _resolve_phase3_diffusion_gpu_dispatch(
+    *,
+    auto_cfg: dict[str, Any],
+    trial_parallel: dict[str, int],
+    stage_name: str,
+) -> dict[str, Any]:
+    cfg = dict(auto_cfg.get("diffusion_gpu_dispatch", {}))
+    enabled = _resolve_bool_flag(
+        cfg.get("enabled", False),
+        stage_name=stage_name,
+        field_name="auto_iteration.diffusion_gpu_dispatch.enabled",
+        default=False,
+    )
+    isolate_process_per_trial = _resolve_bool_flag(
+        cfg.get("isolate_process_per_trial", True),
+        stage_name=stage_name,
+        field_name="auto_iteration.diffusion_gpu_dispatch.isolate_process_per_trial",
+        default=True,
+    )
+    raw_gpu_ids = cfg.get("gpu_ids", [])
+    if raw_gpu_ids in (None, ""):
+        gpu_tokens: list[Any] = []
+    elif isinstance(raw_gpu_ids, str):
+        gpu_tokens = [token.strip() for token in raw_gpu_ids.split(",") if token.strip()]
+    elif isinstance(raw_gpu_ids, (list, tuple)):
+        gpu_tokens = list(raw_gpu_ids)
+    else:
+        raise ValueError(
+            "auto_iteration.diffusion_gpu_dispatch.gpu_ids must be a list, tuple, comma-separated string, "
+            f"or null, got {raw_gpu_ids!r}.",
+        )
+
+    gpu_ids: list[int] = []
+    seen_gpu_ids: set[int] = set()
+    for raw_gpu_id in gpu_tokens:
+        try:
+            gpu_id = int(raw_gpu_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "auto_iteration.diffusion_gpu_dispatch.gpu_ids entries must be integers, "
+                f"got {raw_gpu_id!r}.",
+            ) from exc
+        if gpu_id < 0:
+            raise ValueError(
+                "auto_iteration.diffusion_gpu_dispatch.gpu_ids entries must be >= 0, "
+                f"got {gpu_id}.",
+            )
+        if gpu_id in seen_gpu_ids:
+            continue
+        seen_gpu_ids.add(gpu_id)
+        gpu_ids.append(gpu_id)
+
+    effective_parallel_workers = 1
+    if enabled and gpu_ids:
+        effective_parallel_workers = max(1, min(int(trial_parallel["diffusion"]), len(gpu_ids)))
+
+    return {
+        "enabled": bool(enabled),
+        "gpu_ids": list(gpu_ids),
+        "isolate_process_per_trial": bool(isolate_process_per_trial),
+        "effective_parallel_workers": int(effective_parallel_workers),
+    }
+
+
 def _build_phase3_trial_key(
     *,
     variant: MatrixVariant,
@@ -2338,6 +2402,232 @@ def _run_phase3_trial_call(
     return _run_single_structural_sb3_trial(**call_kwargs)
 
 
+def _with_phase3_call_device_override(
+    call: dict[str, Any],
+    *,
+    resolved_device: str,
+) -> dict[str, Any]:
+    patched_call = dict(call)
+    patched_call_kwargs = dict(call["call_kwargs"])
+    rl_cfg = copy.deepcopy(dict(patched_call_kwargs.get("rl_cfg", {})))
+    rl_cfg["device"] = str(resolved_device)
+    rl_cfg["torch_device"] = str(resolved_device)
+    patched_call_kwargs["rl_cfg"] = rl_cfg
+    patched_call["call_kwargs"] = patched_call_kwargs
+    patched_call["assigned_device"] = str(resolved_device)
+    return patched_call
+
+
+def _assign_phase3_diffusion_calls_to_gpu_queues(
+    *,
+    calls: list[dict[str, Any]],
+    gpu_ids: list[int],
+) -> dict[int, list[dict[str, Any]]]:
+    if not gpu_ids:
+        return {}
+    gpu_queue_map: dict[int, list[dict[str, Any]]] = {int(gpu_id): [] for gpu_id in gpu_ids}
+    for index, call in enumerate(list(calls)):
+        gpu_id = int(gpu_ids[index % len(gpu_ids)])
+        gpu_queue_map[gpu_id].append(
+            _with_phase3_call_device_override(
+                call,
+                resolved_device=f"cuda:{gpu_id}",
+            ),
+        )
+    return gpu_queue_map
+
+
+def _execute_phase3_trial_calls_process_pool(
+    *,
+    calls: list[dict[str, Any]],
+    max_workers: int,
+    stage_name: str,
+    max_tasks_per_child: int | None = None,
+) -> list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]]:
+    ordered_calls = list(calls)
+    if not ordered_calls:
+        return []
+
+    ctx = mp.get_context("spawn")
+    log_suffix = ""
+    if max_tasks_per_child is not None:
+        log_suffix = f" max_tasks_per_child={int(max_tasks_per_child)}"
+    print(
+        "PHASE3_PARALLEL_STAGE "
+        f"stage={stage_name} "
+        f"workers={int(max_workers)} "
+        f"tasks={len(ordered_calls)} "
+        f"start_method=spawn{log_suffix}",
+        flush=True,
+    )
+
+    outputs: list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]] = []
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=int(max_workers),
+        mp_context=ctx,
+        max_tasks_per_child=max_tasks_per_child,
+    ) as executor:
+        future_meta: dict[
+            concurrent.futures.Future[tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]],
+            dict[str, Any],
+        ] = {}
+        for call in ordered_calls:
+            future = executor.submit(
+                _run_phase3_trial_call,
+                algorithm=str(call["algorithm"]),
+                call_kwargs=dict(call["call_kwargs"]),
+            )
+            future_meta[future] = call
+
+        for future in concurrent.futures.as_completed(future_meta):
+            call = future_meta[future]
+            result = future.result()
+            outputs.append((call, result))
+    return outputs
+
+
+def _execute_phase3_diffusion_gpu_queue(
+    *,
+    calls: list[dict[str, Any]],
+    gpu_id: int,
+    stage_name: str,
+) -> list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]]:
+    if not calls:
+        return []
+    print(
+        "AUTO_DIFFUSION_GPU_QUEUE "
+        f"stage={stage_name} "
+        f"gpu_id={int(gpu_id)} "
+        f"device=cuda:{int(gpu_id)} "
+        f"tasks={len(calls)}",
+        flush=True,
+    )
+    return _execute_phase3_trial_calls_process_pool(
+        calls=calls,
+        max_workers=1,
+        stage_name=f"{stage_name}.gpu{int(gpu_id)}",
+        max_tasks_per_child=1,
+    )
+
+
+def _execute_phase3_diffusion_trial_calls(
+    *,
+    calls: list[dict[str, Any]],
+    parallel_workers: int,
+    stage_name: str,
+    gpu_dispatch_cfg: dict[str, Any],
+) -> list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]]:
+    ordered_calls = list(calls)
+    if not ordered_calls:
+        return []
+
+    configured_gpu_ids = [
+        int(gpu_id)
+        for gpu_id in _as_list(gpu_dispatch_cfg.get("gpu_ids", []))
+        if _to_optional_int(gpu_id) is not None
+    ]
+    active_gpu_ids = configured_gpu_ids[: max(1, min(len(configured_gpu_ids), int(parallel_workers), len(ordered_calls)))] \
+        if bool(gpu_dispatch_cfg.get("enabled")) and configured_gpu_ids else []
+
+    if active_gpu_ids:
+        print(
+            "AUTO_DIFFUSION_GPU_DISPATCH "
+            f"stage={stage_name} "
+            f"gpu_ids={','.join(str(gpu_id) for gpu_id in active_gpu_ids)} "
+            f"requested_workers={int(parallel_workers)} "
+            f"effective_workers={len(active_gpu_ids)} "
+            f"tasks={len(ordered_calls)} "
+            f"isolate_process_per_trial={int(bool(gpu_dispatch_cfg.get('isolate_process_per_trial', True)))}",
+            flush=True,
+        )
+        gpu_queue_map = _assign_phase3_diffusion_calls_to_gpu_queues(
+            calls=ordered_calls,
+            gpu_ids=active_gpu_ids,
+        )
+        if len(gpu_queue_map) == 1:
+            gpu_id, queue_calls = next(iter(gpu_queue_map.items()))
+            return _execute_phase3_diffusion_gpu_queue(
+                calls=queue_calls,
+                gpu_id=gpu_id,
+                stage_name=stage_name,
+            )
+
+        outputs: list[
+            tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]
+        ] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(gpu_queue_map)) as executor:
+            future_meta: dict[
+                concurrent.futures.Future[
+                    list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]]
+                ],
+                int,
+            ] = {}
+            for gpu_id, queue_calls in gpu_queue_map.items():
+                future = executor.submit(
+                    _execute_phase3_diffusion_gpu_queue,
+                    calls=queue_calls,
+                    gpu_id=gpu_id,
+                    stage_name=stage_name,
+                )
+                future_meta[future] = int(gpu_id)
+            for future in concurrent.futures.as_completed(future_meta):
+                outputs.extend(future.result())
+        return outputs
+
+    if int(parallel_workers) > 1:
+        print(
+            "AUTO_DIFFUSION_PARALLEL_GUARD "
+            f"stage={stage_name} "
+            f"requested_workers={int(parallel_workers)} "
+            "effective_workers=1 "
+            "reason=no_gpu_dispatch",
+            flush=True,
+        )
+
+    if bool(gpu_dispatch_cfg.get("isolate_process_per_trial", True)):
+        print(
+            "AUTO_DIFFUSION_PROCESS_ISOLATION "
+            f"stage={stage_name} "
+            f"tasks={len(ordered_calls)} "
+            "workers=1",
+            flush=True,
+        )
+        return _execute_phase3_trial_calls_process_pool(
+            calls=ordered_calls,
+            max_workers=1,
+            stage_name=stage_name,
+            max_tasks_per_child=1,
+        )
+
+    return _execute_phase3_trial_calls(
+        calls=ordered_calls,
+        parallel_workers=1,
+        stage_name=stage_name,
+    )
+
+
+def _execute_phase3_algorithm_group_calls(
+    *,
+    algorithm_group: str,
+    calls: list[dict[str, Any]],
+    parallel_workers: int,
+    stage_name: str,
+    diffusion_gpu_dispatch_cfg: dict[str, Any] | None = None,
+) -> list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]]:
+    if str(algorithm_group) == "diffusion":
+        return _execute_phase3_diffusion_trial_calls(
+            calls=calls,
+            parallel_workers=parallel_workers,
+            stage_name=stage_name,
+            gpu_dispatch_cfg=dict(diffusion_gpu_dispatch_cfg or {}),
+        )
+    return _execute_phase3_trial_calls(
+        calls=calls,
+        parallel_workers=parallel_workers,
+        stage_name=stage_name,
+    )
+
+
 def _execute_phase3_trial_calls(
     *,
     calls: list[dict[str, Any]],
@@ -2359,38 +2649,11 @@ def _execute_phase3_trial_calls(
         return outputs
 
     max_workers = max(1, min(int(parallel_workers), len(ordered_calls)))
-    ctx = mp.get_context("spawn")
-    print(
-        "PHASE3_PARALLEL_STAGE "
-        f"stage={stage_name} "
-        f"workers={max_workers} "
-        f"tasks={len(ordered_calls)} "
-        "start_method=spawn",
-        flush=True,
-    )
-
-    outputs: list[tuple[dict[str, Any], tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]]] = []
-    with concurrent.futures.ProcessPoolExecutor(
+    return _execute_phase3_trial_calls_process_pool(
+        calls=ordered_calls,
         max_workers=max_workers,
-        mp_context=ctx,
-    ) as executor:
-        future_meta: dict[
-            concurrent.futures.Future[tuple[float, float, Path, list[dict[str, Any]], dict[str, Any], float]],
-            dict[str, Any],
-        ] = {}
-        for call in ordered_calls:
-            future = executor.submit(
-                _run_phase3_trial_call,
-                algorithm=str(call["algorithm"]),
-                call_kwargs=dict(call["call_kwargs"]),
-            )
-            future_meta[future] = call
-
-        for future in concurrent.futures.as_completed(future_meta):
-            call = future_meta[future]
-            result = future.result()
-            outputs.append((call, result))
-    return outputs
+        stage_name=stage_name,
+    )
 
 
 def _summarize_logit_pilot_results(
@@ -6304,6 +6567,405 @@ def _write_phase3_trial_registry(
     return path
 
 
+def _resolve_phase3_diffusion_progressive_spec_schedule(
+    auto_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    cfg = dict(auto_cfg.get("diffusion_progressive_spec_schedule", {}))
+    stage_name = "Phase3 structural_auto_iteration"
+    enabled = _resolve_bool_flag(
+        cfg.get("enabled", True),
+        stage_name=stage_name,
+        field_name="auto_iteration.diffusion_progressive_spec_schedule.enabled",
+        default=True,
+    )
+    stage2_top_fraction = float(cfg.get("stage2_top_fraction", 0.5))
+    if not (0.0 < stage2_top_fraction <= 1.0):
+        raise ValueError(
+            "auto_iteration.diffusion_progressive_spec_schedule.stage2_top_fraction "
+            f"must be in (0, 1], got {stage2_top_fraction}.",
+        )
+    stage3_top_k = int(cfg.get("stage3_top_k", 4))
+    if stage3_top_k <= 0:
+        raise ValueError(
+            "auto_iteration.diffusion_progressive_spec_schedule.stage3_top_k "
+            f"must be positive, got {stage3_top_k}.",
+        )
+    max_structural_specs = int(cfg.get("max_structural_specs", 3))
+    if max_structural_specs <= 0:
+        raise ValueError(
+            "auto_iteration.diffusion_progressive_spec_schedule.max_structural_specs "
+            f"must be positive, got {max_structural_specs}.",
+        )
+    return {
+        "enabled": bool(enabled),
+        "stage2_top_fraction": float(stage2_top_fraction),
+        "stage3_top_k": int(stage3_top_k),
+        "max_structural_specs": int(max_structural_specs),
+    }
+
+
+def _phase3_variant_algorithm_group_key(
+    *,
+    variant: str,
+    algorithm: str,
+) -> str:
+    return f"{str(variant)}::{_normalize_algorithm_name(str(algorithm))}"
+
+
+def _phase3_result_group_key(result: AutoIterationTrialResult) -> str:
+    return _phase3_variant_algorithm_group_key(
+        variant=result.variant.signature,
+        algorithm=result.algorithm,
+    )
+
+
+def _phase3_planned_item_group_key(planned_item: dict[str, Any]) -> str:
+    return _phase3_variant_algorithm_group_key(
+        variant=str(planned_item["variant"]),
+        algorithm=str(planned_item["algorithm"]),
+    )
+
+
+def _rank_phase3_diffusion_variant_algorithm_groups(
+    *,
+    completed_results: list[AutoIterationTrialResult],
+    runtime_mode: str,
+    stage1_hard_filters: PromotionHardFilters,
+    real_hard_filters: PromotionHardFilters,
+    score_weights: dict[str, float],
+) -> list[dict[str, Any]]:
+    if not completed_results:
+        return []
+
+    scored_results = copy.deepcopy(list(completed_results))
+    _apply_soft_scores_to_auto_iteration_trials(
+        scored_results,
+        score_weights=score_weights,
+    )
+
+    grouped: dict[str, list[AutoIterationTrialResult]] = {}
+    for item in scored_results:
+        grouped.setdefault(_phase3_result_group_key(item), []).append(item)
+
+    rows: list[dict[str, Any]] = []
+    active_real_filters = real_hard_filters if real_hard_filters is not None else stage1_hard_filters
+    for group_key, items in grouped.items():
+        ranked_items = sorted(
+            items,
+            key=lambda x: _phase3_trial_sort_key(
+                val_score=x.val_score,
+                val_sharpe=x.val_sharpe,
+                total_return=x.total_return,
+                seed=x.seed,
+                structural_id=x.structural_id,
+            ),
+        )
+        stage1_pass_items: list[AutoIterationTrialResult] = []
+        real_pass_items: list[AutoIterationTrialResult] = []
+        for item in ranked_items:
+            passed_stage1, _ = _passes_promotion_hard_filters(
+                identifier=f"{item.variant.signature}/{item.algorithm}/seed{item.seed}/sid{item.structural_id}",
+                runtime_mode=runtime_mode,
+                hard_filters=stage1_hard_filters,
+                total_return=item.total_return,
+                metrics_agg=item.metrics_agg,
+            )
+            if passed_stage1:
+                stage1_pass_items.append(item)
+            passed_real, _ = _passes_promotion_hard_filters(
+                identifier=f"{item.variant.signature}/{item.algorithm}/seed{item.seed}/sid{item.structural_id}",
+                runtime_mode="REAL",
+                hard_filters=active_real_filters,
+                total_return=item.total_return,
+                metrics_agg=item.metrics_agg,
+            )
+            if passed_real:
+                real_pass_items.append(item)
+
+        candidate_pool = real_pass_items or stage1_pass_items or ranked_items
+        representative = min(
+            candidate_pool,
+            key=lambda x: _phase3_trial_sort_key(
+                val_score=x.val_score,
+                val_sharpe=x.val_sharpe,
+                total_return=x.total_return,
+                seed=x.seed,
+                structural_id=x.structural_id,
+            ),
+        )
+        pass_bucket = "real_pass" if real_pass_items else "stage1_pass" if stage1_pass_items else "fallback"
+        bucket_rank = 0 if real_pass_items else 1 if stage1_pass_items else 2
+        rows.append(
+            {
+                "group_key": group_key,
+                "variant": representative.variant.signature,
+                "algorithm": str(representative.algorithm),
+                "representative": representative,
+                "selected_structural_id": int(representative.structural_id),
+                "completed_structural_ids": sorted({int(item.structural_id) for item in ranked_items}),
+                "n_completed_specs": len(ranked_items),
+                "passes_stage1_hard_filters": bool(stage1_pass_items),
+                "passes_real_hard_filters": bool(real_pass_items),
+                "pass_bucket": pass_bucket,
+                "bucket_rank": int(bucket_rank),
+            },
+        )
+
+    rows.sort(
+        key=lambda row: (
+            int(row["bucket_rank"]),
+            *_phase3_trial_sort_key(
+                val_score=row["representative"].val_score,
+                val_sharpe=row["representative"].val_sharpe,
+                total_return=row["representative"].total_return,
+                seed=row["representative"].seed,
+                structural_id=row["representative"].structural_id,
+            ),
+        ),
+    )
+    for rank, row in enumerate(rows, start=1):
+        row["group_rank"] = int(rank)
+    return rows
+
+
+def _build_phase3_diffusion_progressive_schedule_state(
+    *,
+    planned_trials: list[dict[str, Any]],
+    completed_results: list[AutoIterationTrialResult],
+    runtime_mode: str,
+    stage1_hard_filters: PromotionHardFilters,
+    real_hard_filters: PromotionHardFilters,
+    score_weights: dict[str, float],
+    schedule_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    max_structural_specs = int(schedule_cfg["max_structural_specs"])
+    diffusion_planned = [
+        item
+        for item in planned_trials
+        if str(item.get("algorithm_group", "")) == "diffusion"
+    ]
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in diffusion_planned:
+        group_key = _phase3_planned_item_group_key(item)
+        groups.setdefault(group_key, []).append(item)
+    for items in groups.values():
+        items.sort(key=lambda item: (int(item["structural_id"]), int(item["seed"])))
+
+    group_keys = sorted(groups)
+    group_count = len(group_keys)
+    materialized_trial_slots_total = int(sum(len(items) for items in groups.values()))
+
+    per_group_progressive_capacity = [
+        min(
+            int(max_structural_specs),
+            len([item for item in items if int(item["structural_id"]) <= int(max_structural_specs)]),
+        )
+        for items in groups.values()
+    ]
+    fixed_trial_total = int(sum(per_group_progressive_capacity))
+
+    completed_by_group_and_sid: dict[tuple[str, int], AutoIterationTrialResult] = {}
+    for result in completed_results:
+        if not _is_diffusion_algorithm(result.algorithm):
+            continue
+        structural_id = int(result.structural_id)
+        if structural_id > max_structural_specs:
+            continue
+        group_key = _phase3_result_group_key(result)
+        existing = completed_by_group_and_sid.get((group_key, structural_id))
+        if existing is None:
+            completed_by_group_and_sid[(group_key, structural_id)] = result
+            continue
+        replacement = min(
+            [existing, result],
+            key=lambda x: _phase3_trial_sort_key(
+                val_score=x.val_score,
+                val_sharpe=x.val_sharpe,
+                total_return=x.total_return,
+                seed=x.seed,
+                structural_id=x.structural_id,
+            ),
+        )
+        completed_by_group_and_sid[(group_key, structural_id)] = replacement
+    relevant_results = list(completed_by_group_and_sid.values())
+
+    completed_group_sid_map: dict[str, set[int]] = {}
+    for (group_key, structural_id), _ in completed_by_group_and_sid.items():
+        completed_group_sid_map.setdefault(group_key, set()).add(int(structural_id))
+
+    stage1_group_keys = [key for key in group_keys if any(int(item["structural_id"]) == 1 for item in groups[key])]
+    stage1_completed_group_keys = [
+        key for key in stage1_group_keys if 1 in completed_group_sid_map.get(key, set())
+    ]
+
+    stage2_keep_count = 0
+    stage2_group_keys: list[str] = []
+    stage2_ranking_rows: list[dict[str, Any]] = []
+    if len(stage1_completed_group_keys) == len(stage1_group_keys) and stage1_group_keys:
+        stage1_results = [
+            result
+            for result in relevant_results
+            if int(result.structural_id) == 1
+        ]
+        stage1_ranking_rows = _rank_phase3_diffusion_variant_algorithm_groups(
+            completed_results=stage1_results,
+            runtime_mode=runtime_mode,
+            stage1_hard_filters=stage1_hard_filters,
+            real_hard_filters=real_hard_filters,
+            score_weights=score_weights,
+        )
+        stage2_keep_count = max(1, int(math.ceil(len(stage1_ranking_rows) * float(schedule_cfg["stage2_top_fraction"]))))
+        stage2_keep_count = min(stage2_keep_count, len(stage1_ranking_rows))
+        stage2_group_keys = [str(row["group_key"]) for row in stage1_ranking_rows[:stage2_keep_count]]
+        stage2_results = [
+            result
+            for result in relevant_results
+            if _phase3_result_group_key(result) in set(stage2_group_keys)
+            and int(result.structural_id) <= 2
+        ]
+        if stage2_results:
+            stage2_ranking_rows = _rank_phase3_diffusion_variant_algorithm_groups(
+                completed_results=stage2_results,
+                runtime_mode=runtime_mode,
+                stage1_hard_filters=stage1_hard_filters,
+                real_hard_filters=real_hard_filters,
+                score_weights=score_weights,
+            )
+
+    stage3_keep_count = 0
+    stage3_group_keys: list[str] = []
+    if stage2_group_keys:
+        stage2_completed_group_keys = [
+            key
+            for key in stage2_group_keys
+            if 2 in completed_group_sid_map.get(key, set())
+            or not any(int(item["structural_id"]) == 2 for item in groups.get(key, []))
+        ]
+        if len(stage2_completed_group_keys) == len(stage2_group_keys):
+            ranked_stage2_keys = [str(row["group_key"]) for row in stage2_ranking_rows]
+            stage3_keep_count = min(len(ranked_stage2_keys), int(schedule_cfg["stage3_top_k"]))
+            stage3_group_keys = ranked_stage2_keys[:stage3_keep_count]
+
+    stage1_trial_total = len(stage1_group_keys)
+    stage2_estimated_keep_count = min(
+        len(group_keys),
+        max(1, int(math.ceil(len(group_keys) * float(schedule_cfg["stage2_top_fraction"])))),
+    ) if group_keys else 0
+    stage2_estimated_trial_total = sum(
+        1
+        for key in group_keys[:stage2_estimated_keep_count]
+        if any(int(item["structural_id"]) == 2 for item in groups.get(key, []))
+    )
+    stage3_estimated_keep_count = min(stage2_estimated_keep_count, int(schedule_cfg["stage3_top_k"]))
+    stage3_estimated_trial_total = sum(
+        1
+        for key in group_keys[:stage3_estimated_keep_count]
+        if any(int(item["structural_id"]) == 3 for item in groups.get(key, []))
+    )
+    stage2_trial_total = sum(
+        1
+        for key in stage2_group_keys
+        if any(int(item["structural_id"]) == 2 for item in groups.get(key, []))
+    )
+    stage3_trial_total = sum(
+        1
+        for key in stage3_group_keys
+        if any(int(item["structural_id"]) == 3 for item in groups.get(key, []))
+    )
+    estimated_progressive_trial_total = int(
+        stage1_trial_total + stage2_estimated_trial_total + stage3_estimated_trial_total
+    )
+
+    current_stage_name = "complete"
+    current_stage_structural_id: int | None = None
+    current_stage_group_keys: list[str] = []
+    if len(stage1_completed_group_keys) < len(stage1_group_keys):
+        current_stage_name = "stage1"
+        current_stage_structural_id = 1
+        current_stage_group_keys = list(stage1_group_keys)
+    elif stage2_group_keys:
+        pending_stage2_group_keys = [
+            key
+            for key in stage2_group_keys
+            if 2 not in completed_group_sid_map.get(key, set())
+            and any(int(item["structural_id"]) == 2 for item in groups.get(key, []))
+        ]
+        if pending_stage2_group_keys:
+            current_stage_name = "stage2"
+            current_stage_structural_id = 2
+            current_stage_group_keys = pending_stage2_group_keys
+        elif stage3_group_keys:
+            pending_stage3_group_keys = [
+                key
+                for key in stage3_group_keys
+                if 3 not in completed_group_sid_map.get(key, set())
+                and any(int(item["structural_id"]) == 3 for item in groups.get(key, []))
+            ]
+            if pending_stage3_group_keys:
+                current_stage_name = "stage3"
+                current_stage_structural_id = 3
+                current_stage_group_keys = pending_stage3_group_keys
+
+    current_stage_trial_keys: list[str] = []
+    if current_stage_structural_id is not None:
+        for group_key in current_stage_group_keys:
+            for item in groups.get(group_key, []):
+                if int(item["structural_id"]) != int(current_stage_structural_id):
+                    continue
+                current_stage_trial_keys.append(str(item["trial_key"]))
+                break
+
+    return {
+        "enabled": bool(schedule_cfg["enabled"]),
+        "max_structural_specs": int(max_structural_specs),
+        "group_count": int(group_count),
+        "group_keys": group_keys,
+        "materialized_trial_slots_total": int(materialized_trial_slots_total),
+        "fixed_trial_total": int(fixed_trial_total),
+        "estimated_progressive_trial_total": int(estimated_progressive_trial_total),
+        "stage2_top_fraction": float(schedule_cfg["stage2_top_fraction"]),
+        "stage3_top_k": int(schedule_cfg["stage3_top_k"]),
+        "current_stage_name": str(current_stage_name),
+        "current_stage_structural_id": (
+            None if current_stage_structural_id is None else int(current_stage_structural_id)
+        ),
+        "current_stage_group_keys": list(current_stage_group_keys),
+        "current_stage_trial_keys": list(current_stage_trial_keys),
+        "stage1": {
+            "trial_total": int(stage1_trial_total),
+            "completed_group_count": int(len(stage1_completed_group_keys)),
+            "group_keys": list(stage1_group_keys),
+        },
+        "stage2": {
+            "trial_total": int(stage2_trial_total),
+            "keep_count": int(stage2_keep_count),
+            "estimated_keep_count": int(stage2_estimated_keep_count),
+            "estimated_trial_total": int(stage2_estimated_trial_total),
+            "group_keys": list(stage2_group_keys),
+            "ranking": [
+                {
+                    "group_rank": int(row["group_rank"]),
+                    "group_key": str(row["group_key"]),
+                    "variant": str(row["variant"]),
+                    "algorithm": str(row["algorithm"]),
+                    "selected_structural_id": int(row["selected_structural_id"]),
+                    "pass_bucket": str(row["pass_bucket"]),
+                }
+                for row in stage2_ranking_rows[:stage2_keep_count]
+            ],
+        },
+        "stage3": {
+            "trial_total": int(stage3_trial_total),
+            "keep_count": int(stage3_keep_count),
+            "estimated_keep_count": int(stage3_estimated_keep_count),
+            "estimated_trial_total": int(stage3_estimated_trial_total),
+            "group_keys": list(stage3_group_keys),
+        },
+        "completed_trial_count": int(len(completed_by_group_and_sid)),
+        "completed_group_count": int(len({group_key for group_key, _ in completed_by_group_and_sid})),
+    }
+
+
 PHASE3_LEADERBOARD_COLUMNS: tuple[str, ...] = (
     "overall_rank",
     "group_rank",
@@ -8572,10 +9234,32 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         stage_cfg=auto_cfg,
         stage_name="Phase3 structural_auto_iteration",
     )
+    diffusion_schedule_cfg = _resolve_phase3_diffusion_progressive_spec_schedule(auto_cfg)
+    diffusion_gpu_dispatch_cfg = _resolve_phase3_diffusion_gpu_dispatch(
+        auto_cfg=auto_cfg,
+        trial_parallel=trial_parallel,
+        stage_name="Phase3 structural_auto_iteration",
+    )
     print(
         "AUTO_TRIAL_PARALLEL "
         f"sb3={int(trial_parallel['sb3'])} "
         f"diffusion={int(trial_parallel['diffusion'])}",
+        flush=True,
+    )
+    print(
+        "AUTO_DIFFUSION_SPEC_SCHEDULE "
+        f"enabled={int(bool(diffusion_schedule_cfg['enabled']))} "
+        f"max_structural_specs={int(diffusion_schedule_cfg['max_structural_specs'])} "
+        f"stage2_top_fraction={float(diffusion_schedule_cfg['stage2_top_fraction']):.4f} "
+        f"stage3_top_k={int(diffusion_schedule_cfg['stage3_top_k'])}",
+        flush=True,
+    )
+    print(
+        "AUTO_DIFFUSION_GPU_DISPATCH_CONFIG "
+        f"enabled={int(bool(diffusion_gpu_dispatch_cfg['enabled']))} "
+        f"gpu_ids={','.join(str(gpu_id) for gpu_id in diffusion_gpu_dispatch_cfg['gpu_ids']) or 'none'} "
+        f"isolate_process_per_trial={int(bool(diffusion_gpu_dispatch_cfg['isolate_process_per_trial']))} "
+        f"effective_parallel_workers={int(diffusion_gpu_dispatch_cfg['effective_parallel_workers'])}",
         flush=True,
     )
     run_id, run_dir, resumed_run = _resolve_phase3_run_dir(
@@ -8604,6 +9288,8 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         run_mode=run_mode,
     )
     manifest["resumed"] = bool(resumed_run)
+    manifest["diffusion_progressive_spec_schedule_config"] = copy.deepcopy(diffusion_schedule_cfg)
+    manifest["diffusion_gpu_dispatch_config"] = copy.deepcopy(diffusion_gpu_dispatch_cfg)
 
     tiny_paths, dataset_holder = _resolve_dataset_paths(
         env_cfg,
@@ -8613,6 +9299,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     results: list[AutoIterationTrialResult] = []
     scale_probe_results: list[AutoIterationTrialResult] = []
     scale_probe_summary: dict[str, Any] | None = None
+    diffusion_schedule_state: dict[str, Any] | None = None
     scale_probe_cfg = _resolve_phase3_scale_probe_config(
         auto_cfg=auto_cfg,
         search_cfg=search_cfg,
@@ -8874,10 +9561,12 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                 pending_calls = scale_probe_calls_by_group[algorithm_group]
                 if not pending_calls:
                     continue
-                batch_outputs = _execute_phase3_trial_calls(
+                batch_outputs = _execute_phase3_algorithm_group_calls(
+                    algorithm_group=algorithm_group,
                     calls=pending_calls,
                     parallel_workers=int(trial_parallel[algorithm_group]),
                     stage_name=f"Phase3 structural_auto_iteration.scale_probe[{algorithm_group}]",
+                    diffusion_gpu_dispatch_cfg=diffusion_gpu_dispatch_cfg,
                 )
                 for call, summary in batch_outputs:
                     planned_item = dict(call["planned_item"])
@@ -9166,43 +9855,154 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             flush=True,
         )
 
+        if diffusion_schedule_cfg["enabled"]:
+            diffusion_schedule_state = _build_phase3_diffusion_progressive_schedule_state(
+                planned_trials=planned_trials,
+                completed_results=results,
+                runtime_mode=runtime_mode,
+                stage1_hard_filters=hard_filters_stage1,
+                real_hard_filters=hard_filters_real,
+                score_weights=score_weights,
+                schedule_cfg=diffusion_schedule_cfg,
+            )
+            manifest["diffusion_progressive_spec_schedule"] = copy.deepcopy(diffusion_schedule_state)
+            print(
+                "AUTO_DIFFUSION_SPEC_SCHEDULE_SUMMARY "
+                f"groups={int(diffusion_schedule_state['group_count'])} "
+                f"materialized_trial_slots_total={int(diffusion_schedule_state['materialized_trial_slots_total'])} "
+                f"fixed_trial_total={int(diffusion_schedule_state['fixed_trial_total'])} "
+                f"estimated_progressive_trial_total={int(diffusion_schedule_state['estimated_progressive_trial_total'])} "
+                f"current_stage={diffusion_schedule_state['current_stage_name']}",
+                flush=True,
+            )
+
         for algorithm_group in ("sb3", "diffusion"):
             pending_calls = pending_trials_by_group[algorithm_group]
             if not pending_calls:
                 continue
-            batch_outputs = _execute_phase3_trial_calls(
-                calls=pending_calls,
-                parallel_workers=int(trial_parallel[algorithm_group]),
-                stage_name=f"Phase3 structural_auto_iteration[{algorithm_group}]",
-            )
-            for call, summary in batch_outputs:
-                planned_item = dict(call["planned_item"])
-                result = _auto_result_from_summary(
-                    planned_item=planned_item,
-                    summary=summary,
+            if algorithm_group == "diffusion" and diffusion_schedule_cfg["enabled"]:
+                pending_by_trial_key = {
+                    str(call["planned_item"]["trial_key"]): call
+                    for call in pending_calls
+                }
+                while True:
+                    diffusion_schedule_state = _build_phase3_diffusion_progressive_schedule_state(
+                        planned_trials=planned_trials,
+                        completed_results=results,
+                        runtime_mode=runtime_mode,
+                        stage1_hard_filters=hard_filters_stage1,
+                        real_hard_filters=hard_filters_real,
+                        score_weights=score_weights,
+                        schedule_cfg=diffusion_schedule_cfg,
+                    )
+                    manifest["diffusion_progressive_spec_schedule"] = copy.deepcopy(diffusion_schedule_state)
+                    stage_trial_keys = [
+                        str(key)
+                        for key in _as_list(diffusion_schedule_state.get("current_stage_trial_keys", []))
+                        if str(key).strip()
+                    ]
+                    if not stage_trial_keys:
+                        break
+                    stage_calls = [
+                        pending_by_trial_key[key]
+                        for key in stage_trial_keys
+                        if key in pending_by_trial_key
+                    ]
+                    if not stage_calls:
+                        break
+                    print(
+                        "AUTO_DIFFUSION_PROGRESSIVE_STAGE "
+                        f"stage={diffusion_schedule_state['current_stage_name']} "
+                        f"structural_id={diffusion_schedule_state['current_stage_structural_id']} "
+                        f"selected_groups={len(_as_list(diffusion_schedule_state.get('current_stage_group_keys', [])))} "
+                        f"pending_calls={len(stage_calls)}",
+                        flush=True,
+                    )
+                    batch_outputs = _execute_phase3_algorithm_group_calls(
+                        algorithm_group="diffusion",
+                        calls=stage_calls,
+                        parallel_workers=int(trial_parallel[algorithm_group]),
+                        stage_name=(
+                            "Phase3 structural_auto_iteration[diffusion]."
+                            f"{diffusion_schedule_state['current_stage_name']}"
+                        ),
+                        diffusion_gpu_dispatch_cfg=diffusion_gpu_dispatch_cfg,
+                    )
+                    for call, summary in batch_outputs:
+                        planned_item = dict(call["planned_item"])
+                        result = _auto_result_from_summary(
+                            planned_item=planned_item,
+                            summary=summary,
+                        )
+                        results.append(result)
+                        pending_by_trial_key.pop(str(planned_item["trial_key"]), None)
+                        print(
+                            "AUTO_TRIAL "
+                            f"baseline={planned_item['variant']} "
+                            f"structural_id={int(planned_item['structural_id'])} "
+                            f"algorithm={planned_item['algorithm']} "
+                            f"logit_scale={float(planned_item['logit_scale']):.2f} "
+                            f"cash_scale={float(planned_item['cash_scale']):.2f} "
+                            f"topk={planned_item['topk']} "
+                            f"lookback={int(dict(planned_item['env']).get('lookback', env_cfg.get('lookback', 8)))} "
+                            f"val_sharpe={float(result.val_sharpe):.6f} "
+                            f"total_return={float(result.total_return):.6f}",
+                            flush=True,
+                        )
+                    trial_registry_path = _write_phase3_trial_registry(
+                        run_dir=run_dir,
+                        run_id=run_id,
+                        stage_name="Phase3 structural_auto_iteration",
+                        trial_parallel=trial_parallel,
+                        planned_trials=planned_trials,
+                    )
+                    manifest["trial_registry_path"] = str(trial_registry_path)
+                diffusion_schedule_state = _build_phase3_diffusion_progressive_schedule_state(
+                    planned_trials=planned_trials,
+                    completed_results=results,
+                    runtime_mode=runtime_mode,
+                    stage1_hard_filters=hard_filters_stage1,
+                    real_hard_filters=hard_filters_real,
+                    score_weights=score_weights,
+                    schedule_cfg=diffusion_schedule_cfg,
                 )
-                results.append(result)
-                print(
-                    "AUTO_TRIAL "
-                    f"baseline={planned_item['variant']} "
-                    f"structural_id={int(planned_item['structural_id'])} "
-                    f"algorithm={planned_item['algorithm']} "
-                    f"logit_scale={float(planned_item['logit_scale']):.2f} "
-                    f"cash_scale={float(planned_item['cash_scale']):.2f} "
-                    f"topk={planned_item['topk']} "
-                    f"lookback={int(dict(planned_item['env']).get('lookback', env_cfg.get('lookback', 8)))} "
-                    f"val_sharpe={float(result.val_sharpe):.6f} "
-                    f"total_return={float(result.total_return):.6f}",
-                    flush=True,
+                manifest["diffusion_progressive_spec_schedule"] = copy.deepcopy(diffusion_schedule_state)
+            else:
+                batch_outputs = _execute_phase3_algorithm_group_calls(
+                    algorithm_group=algorithm_group,
+                    calls=pending_calls,
+                    parallel_workers=int(trial_parallel[algorithm_group]),
+                    stage_name=f"Phase3 structural_auto_iteration[{algorithm_group}]",
+                    diffusion_gpu_dispatch_cfg=diffusion_gpu_dispatch_cfg,
                 )
-            trial_registry_path = _write_phase3_trial_registry(
-                run_dir=run_dir,
-                run_id=run_id,
-                stage_name="Phase3 structural_auto_iteration",
-                trial_parallel=trial_parallel,
-                planned_trials=planned_trials,
-            )
-            manifest["trial_registry_path"] = str(trial_registry_path)
+                for call, summary in batch_outputs:
+                    planned_item = dict(call["planned_item"])
+                    result = _auto_result_from_summary(
+                        planned_item=planned_item,
+                        summary=summary,
+                    )
+                    results.append(result)
+                    print(
+                        "AUTO_TRIAL "
+                        f"baseline={planned_item['variant']} "
+                        f"structural_id={int(planned_item['structural_id'])} "
+                        f"algorithm={planned_item['algorithm']} "
+                        f"logit_scale={float(planned_item['logit_scale']):.2f} "
+                        f"cash_scale={float(planned_item['cash_scale']):.2f} "
+                        f"topk={planned_item['topk']} "
+                        f"lookback={int(dict(planned_item['env']).get('lookback', env_cfg.get('lookback', 8)))} "
+                        f"val_sharpe={float(result.val_sharpe):.6f} "
+                        f"total_return={float(result.total_return):.6f}",
+                        flush=True,
+                    )
+                trial_registry_path = _write_phase3_trial_registry(
+                    run_dir=run_dir,
+                    run_id=run_id,
+                    stage_name="Phase3 structural_auto_iteration",
+                    trial_parallel=trial_parallel,
+                    planned_trials=planned_trials,
+                )
+                manifest["trial_registry_path"] = str(trial_registry_path)
     finally:
         if dataset_holder is not None:
             dataset_holder.cleanup()
@@ -9424,6 +10224,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         "promotion_meta": promotion_meta,
         "trials": report_trials,
     }
+    if diffusion_schedule_state is not None:
+        report_payload["diffusion_progressive_spec_schedule"] = copy.deepcopy(diffusion_schedule_state)
+        champion_payload["diffusion_progressive_spec_schedule"] = copy.deepcopy(diffusion_schedule_state)
     report_payload["best_overall"] = _with_report_identity(
         dict(report_payload["best_overall"]),
         manifest=manifest,

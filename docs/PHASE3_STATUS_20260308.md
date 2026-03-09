@@ -136,3 +136,37 @@
   - SB3-first is fully complete
   - PatchTST+PPO OOM rerun is complete
   - waiting for manual review / next instruction before entering diffusion
+- Diffusion Phase 3-1 scheduling policy is now updated to a progressive spec schedule:
+  - all diffusion `(variant + algorithm)` groups run `structural_id=1`
+  - top `50%` then run `structural_id=2`
+  - top `4` then run `structural_id=3`
+- Diffusion execution path now also has a future multi-GPU dispatch switch:
+  - default today: single-GPU-safe per-trial process isolation
+  - future option: assign diffusion queues across explicit GPU ids once more GPUs are available
+- Current diffusion budget view under the active roster:
+  - groups: `6`
+  - old fixed `3 specs/group`: `18 trials`
+  - new progressive schedule estimate: `12 trials`
+
+## Non-diffusion finalists lock
+
+- Decision time:
+  - `2026-03-09`
+- Decision type:
+  - manual Phase 3 governance lock based on the aggregated SB3 leaderboard grouped by `(variant + algorithm)`
+- Official non-diffusion finalists candidates are now fixed to:
+  - `PatchTST-Attn-EntmaxHard + SAC`
+  - `Mamba-DeepSets-EntmaxHard + SAC`
+- Why:
+  - `PatchTST-Attn-EntmaxHard + SAC` has the strongest single structural spec
+  - `Mamba-DeepSets-EntmaxHard + SAC` has the strongest cross-spec stability and group-average strength
+- Scope:
+  - no existing trial results were modified
+  - no trial/champion registry files were rewritten
+  - no additional SB3 groups will be added as finalists
+- Consequence for the rest of Phase 3:
+  - non-diffusion finalist slots are considered closed
+  - diffusion experiments proceed independently to compete for the `2 diffusion finalist slots`
+  - overall Phase 3 finalist target remains:
+    - `2 non-diffusion finalists`
+    - `2 diffusion finalists`

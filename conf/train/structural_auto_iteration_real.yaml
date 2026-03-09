@@ -19,6 +19,15 @@ auto_iteration:
   trial_parallel:
     sb3: 2
     diffusion: 1
+  diffusion_progressive_spec_schedule:
+    enabled: true
+    max_structural_specs: 3
+    stage2_top_fraction: 0.5
+    stage3_top_k: 4
+  diffusion_gpu_dispatch:
+    enabled: false
+    gpu_ids: []
+    isolate_process_per_trial: true
   scale_probe:
     enabled: true
     logit_scales: [0.5, 1.0, 2.0]

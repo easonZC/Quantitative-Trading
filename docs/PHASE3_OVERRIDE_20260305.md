@@ -540,3 +540,110 @@
   - DeepSets 收敛到 `hidden_dim <= 128`
 - RL 搜索空间没有做结构性放大
 - 修改重点是修正 finalists refinement 中已经暴露出的明显偏置，而不是重新全面洗牌 structural search
+
+## 13. 2026-03-09：Non-diffusion finalists 手动锁定
+
+### 13.1 决策范围
+- 这是一条 **Phase 3 pipeline state** 决策，用于在 diffusion 组开始前先锁定 non-diffusion finalists。
+- 本决策：
+  - **不修改** 已有 trial 记录
+  - **不修改** 已有训练结果
+  - **不重跑** SB3
+  - **不改写** 当前 champion selection / finalist selection 训练逻辑
+- 本决策只是在 Phase 3 状态文档中把 non-diffusion finalists 口径显式固定下来，保证后续人工 review / pipeline handoff 可复现。
+
+### 13.2 决策依据
+- 数据来源：
+  - `runs/auto_iteration/20260308-120421/leaderboards/non_diffusion_leaderboard.csv`
+  - `docs/PHASE3_ARCHIVE_AND_SB3_LEADERBOARD_20260309.md`
+- 评估口径：
+  - 不是按 `structural_id` 单条 trial 直接占榜
+  - 而是先按 `(variant + algorithm)` 聚合 / 去重后再审阅
+- 采用的判断原则：
+  - `PatchTST-Attn-EntmaxHard + SAC`：
+    - 当前拥有最强单个 structural spec
+  - `Mamba-DeepSets-EntmaxHard + SAC`：
+    - 在同组多个 structural specs 上表现最稳
+    - 组均值 `sharpe / return` 最强
+
+### 13.3 已锁定的 non-diffusion finalists
+- 从现在开始，Phase 3 的 **official non-diffusion finalists candidates** 固定为：
+  - `PatchTST-Attn-EntmaxHard + SAC`
+  - `Mamba-DeepSets-EntmaxHard + SAC`
+
+### 13.4 后续执行口径
+- 不再新增其他 SB3 组进入 finalists 名单。
+- diffusion 实验继续独立进行，并只竞争：
+  - `2 diffusion finalist slots`
+- 因此本轮 Phase 3 最终 finalists 目标口径为：
+  - `2 non-diffusion finalists`（已锁定）
+  - `2 diffusion finalists`（待 diffusion Phase 3-1 完成后选出）
+
+### 13.5 可复现性说明
+- 此锁定是 **文档化的治理决策**，而不是重写历史结果：
+  - `runs/auto_iteration/20260308-120421/auto_iteration_report.json`
+  - `runs/auto_iteration/20260308-120421/champions_report.json`
+  - `runs/auto_iteration/20260308-120421/trial_registry.json`
+  - 以上文件保持原样不变
+- 后续若需要解释为什么 non-diffusion finalists 不是简单按 spec-level raw top slots 产生，应以本节为准。
+
+## 14. 2026-03-09：Diffusion Phase 3-1 渐进式 spec schedule
+
+### 14.1 目标
+- 不改变 structural spec 生成逻辑：
+  - 仍然完整生成 / shuffle / 分配 `structural_id`
+  - 仍然完整落盘到 `structural_specs_manifest.json`
+- 不改变 trial / registry / summary 文件结构
+- 只改变 **diffusion trial 的实际调度顺序和调度数量**
+
+### 14.2 执行策略
+- diffusion `(variant + algorithm)` 组合统一走渐进式 schedule：
+  - **Stage 1**：所有 diffusion 组合先运行 `structural_id=1`
+  - **Stage 2**：按当前 pipeline 既有排序逻辑做一次中间排名，只保留前 `50%` 组合继续运行 `structural_id=2`
+  - **Stage 3**：再次按既有排序逻辑排名，只保留前 `4` 个组合继续运行 `structural_id=3`
+- 排序逻辑不引入新指标，仍沿用：
+  - hard filters
+  - `val_score`
+  - `val_sharpe`
+  - `total_return`
+
+### 14.3 不变的部分
+- 已执行的 spec 仍然是标准 Phase 3 trial：
+  - `trial_spec.json`
+  - `trial_state.json`
+  - `trial_summary.json`
+  - `folds/<fold_id>_summary.json`
+- 未执行的 spec：
+  - 仍保留在 manifest / registry 对应列表中
+  - 但不会被调度运行
+- SB3 已完成结果保持完全不变。
+
+### 14.4 当前正式配置
+- 新增配置位于：
+  - `conf/train/structural_auto_iteration_real.yaml`
+- 默认值：
+  - `auto_iteration.diffusion_progressive_spec_schedule.enabled: true`
+  - `max_structural_specs: 3`
+  - `stage2_top_fraction: 0.5`
+  - `stage3_top_k: 4`
+
+### 14.5 当前 active roster 下的预算变化
+- 当前 diffusion `(variant + algorithm)` 组合数：
+  - `6`
+  - 来源：`3` 个 active baselines × `2` 个 active diffusion algorithms（`diffusion_ql`, `idql`）
+- 旧 diffusion 固定 `3 specs / group` 预算：
+  - `18 trials`
+- 新渐进式 schedule 预算：
+  - `6 + 3 + 3 = 12 trials`
+- 说明：
+  - 这里比较的是 diffusion 原本的 `3 specs / group` 执行预算
+  - structural manifest / registry 仍会完整 materialize 更大的 spec 列表，方便恢复与追踪
+
+### 14.6 可恢复性
+- schedule 状态会写入：
+  - `run_manifest.json`
+  - `auto_iteration_report.json`
+  - `champions_report.json`
+- 恢复时不会重新 shuffle structural specs：
+  - 仍以 `structural_specs_manifest.json` 为唯一真值
+- 恢复时 schedule 会根据已完成 diffusion trial 的标准 summary 文件自动推导当前 stage，并继续补跑剩余 stage。

@@ -9,10 +9,14 @@ from src.train import (
     AutoIterationTrialResult,
     MatrixVariant,
     PromotionHardFilters,
+    _assign_phase3_diffusion_calls_to_gpu_queues,
+    _build_phase3_diffusion_progressive_schedule_state,
     _build_phase3_leaderboard_rows,
     _load_or_create_phase3_stage1_structural_specs,
     _load_phase3_rl_candidates,
     _load_phase3_trial_summary,
+    _resolve_phase3_diffusion_gpu_dispatch,
+    _with_phase3_call_device_override,
     _write_phase3_leaderboard_artifacts,
     build_structural_trial_specs,
     select_structural_champions,
@@ -75,6 +79,58 @@ def test_phase3_rl_candidates_excludes_dtql_from_formal_roster() -> None:
 
     assert rl_candidates["enabled_diffusion"] == ["diffusion_ql", "idql"]
     assert "dtql" not in rl_candidates["enabled_algorithms"]
+
+
+def test_resolve_phase3_diffusion_gpu_dispatch_caps_workers_and_dedupes_gpu_ids() -> None:
+    resolved = _resolve_phase3_diffusion_gpu_dispatch(
+        auto_cfg={
+            "diffusion_gpu_dispatch": {
+                "enabled": True,
+                "gpu_ids": [2, 0, 2],
+                "isolate_process_per_trial": True,
+            },
+        },
+        trial_parallel={"sb3": 2, "diffusion": 4},
+        stage_name="Phase3 structural_auto_iteration",
+    )
+
+    assert resolved["enabled"] is True
+    assert resolved["gpu_ids"] == [2, 0]
+    assert resolved["isolate_process_per_trial"] is True
+    assert resolved["effective_parallel_workers"] == 2
+
+
+def test_phase3_diffusion_gpu_queue_assignment_sets_device_override_without_mutating_source() -> None:
+    source_call = {
+        "algorithm": "idql",
+        "planned_item": {"trial_key": "trial_a"},
+        "call_kwargs": {
+            "rl_cfg": {"device": "auto", "batch_size": 128},
+        },
+    }
+
+    patched = _with_phase3_call_device_override(source_call, resolved_device="cuda:3")
+
+    assert source_call["call_kwargs"]["rl_cfg"]["device"] == "auto"
+    assert patched["call_kwargs"]["rl_cfg"]["device"] == "cuda:3"
+    assert patched["call_kwargs"]["rl_cfg"]["torch_device"] == "cuda:3"
+    assert patched["assigned_device"] == "cuda:3"
+
+    queue_map = _assign_phase3_diffusion_calls_to_gpu_queues(
+        calls=[
+            {**source_call, "planned_item": {"trial_key": "trial_a"}},
+            {**source_call, "planned_item": {"trial_key": "trial_b"}},
+            {**source_call, "planned_item": {"trial_key": "trial_c"}},
+            {**source_call, "planned_item": {"trial_key": "trial_d"}},
+        ],
+        gpu_ids=[0, 2],
+    )
+
+    assert list(queue_map) == [0, 2]
+    assert [item["planned_item"]["trial_key"] for item in queue_map[0]] == ["trial_a", "trial_c"]
+    assert [item["planned_item"]["trial_key"] for item in queue_map[2]] == ["trial_b", "trial_d"]
+    assert {item["assigned_device"] for item in queue_map[0]} == {"cuda:0"}
+    assert {item["assigned_device"] for item in queue_map[2]} == {"cuda:2"}
 
 
 def test_structural_specs_manifest_reuses_existing_payload(tmp_path: Path) -> None:
@@ -263,6 +319,142 @@ def test_phase3_leaderboard_artifacts_archive_groups_and_filter_flags(tmp_path: 
     assert all_trials_payload["record_count"] == 2
     assert all_trials_payload["records"][0]["algorithm"] == "sac"
     assert Path(paths["all_trials_csv"]).exists()
+
+
+def test_diffusion_progressive_schedule_counts_and_stage_progression() -> None:
+    hard_filters = PromotionHardFilters(
+        config_path="conf/exec/promotion_rules.yaml",
+        min_total_return=0.0,
+        max_drawdown_limit=0.35,
+        max_turnover_limit=0.30,
+        min_trade_notional=0.0,
+        min_weight=0.0,
+        require_band_weight_or_band_notional=False,
+        enabled_run_modes=("REAL",),
+    )
+    schedule_cfg = {
+        "enabled": True,
+        "max_structural_specs": 3,
+        "stage2_top_fraction": 0.5,
+        "stage3_top_k": 4,
+    }
+    groups = [
+        ("PatchTST-Attn-EntmaxHard", "diffusion_ql"),
+        ("PatchTST-Attn-EntmaxHard", "idql"),
+        ("Mamba-DeepSets-EntmaxHard", "diffusion_ql"),
+        ("Mamba-DeepSets-EntmaxHard", "idql"),
+        ("TCN-DeepSets-EntmaxHard", "diffusion_ql"),
+        ("TCN-DeepSets-EntmaxHard", "idql"),
+    ]
+    planned_trials = []
+    for group_idx, (variant, algorithm) in enumerate(groups, start=1):
+        for structural_id in range(1, 7):
+            planned_trials.append(
+                {
+                    "trial_key": f"{variant}:{algorithm}:sid{structural_id}",
+                    "variant": variant,
+                    "algorithm": algorithm,
+                    "algorithm_group": "diffusion",
+                    "seed": 1000 + group_idx * 100 + structural_id,
+                    "structural_id": structural_id,
+                },
+            )
+
+    initial_state = _build_phase3_diffusion_progressive_schedule_state(
+        planned_trials=planned_trials,
+        completed_results=[],
+        runtime_mode="REAL",
+        stage1_hard_filters=hard_filters,
+        real_hard_filters=hard_filters,
+        score_weights={"sharpe": 2.0, "cagr": 1.0, "max_drawdown": 1.0, "turnover": 1.0},
+        schedule_cfg=schedule_cfg,
+    )
+
+    assert initial_state["group_count"] == 6
+    assert initial_state["materialized_trial_slots_total"] == 36
+    assert initial_state["fixed_trial_total"] == 18
+    assert initial_state["estimated_progressive_trial_total"] == 12
+    assert initial_state["current_stage_name"] == "stage1"
+    assert len(initial_state["current_stage_trial_keys"]) == 6
+
+    def _variant_obj(variant_name: str) -> MatrixVariant:
+        temporal, mixer, execution_mapping = variant_name.split("-")
+        return MatrixVariant(
+            temporal=temporal,
+            mixer=mixer,
+            execution_mapping=execution_mapping,
+        )
+
+    stage1_results = [
+        AutoIterationTrialResult(
+            variant=_variant_obj(variant),
+            algorithm=algorithm,
+            seed=1000 + group_idx * 100 + 1,
+            structural_id=1,
+            logit_scale=1.0,
+            cash_scale=1.0,
+            topk=15,
+            val_sharpe=1.2 - 0.1 * group_idx,
+            total_return=0.20 - 0.02 * group_idx,
+            model_overrides={},
+            checkpoint_path=Path(f"/tmp/{group_idx}_sid1.pt"),
+            metrics_agg={"max_drawdown_mean": 0.10 + 0.01 * group_idx, "turnover_mean": 0.02 + 0.01 * group_idx},
+            val_score=float(group_idx),
+        )
+        for group_idx, (variant, algorithm) in enumerate(groups, start=1)
+    ]
+
+    stage2_state = _build_phase3_diffusion_progressive_schedule_state(
+        planned_trials=planned_trials,
+        completed_results=stage1_results,
+        runtime_mode="REAL",
+        stage1_hard_filters=hard_filters,
+        real_hard_filters=hard_filters,
+        score_weights={"sharpe": 2.0, "cagr": 1.0, "max_drawdown": 1.0, "turnover": 1.0},
+        schedule_cfg=schedule_cfg,
+    )
+
+    assert stage2_state["current_stage_name"] == "stage2"
+    assert stage2_state["stage2"]["keep_count"] == 3
+    assert len(stage2_state["current_stage_trial_keys"]) == 3
+
+    top_stage2_group_keys = set(stage2_state["stage2"]["group_keys"])
+    stage2_results = list(stage1_results)
+    for group_idx, (variant, algorithm) in enumerate(groups, start=1):
+        group_key = f"{variant}::{algorithm}"
+        if group_key not in top_stage2_group_keys:
+            continue
+        stage2_results.append(
+            AutoIterationTrialResult(
+                variant=_variant_obj(variant),
+                algorithm=algorithm,
+                seed=1000 + group_idx * 100 + 2,
+                structural_id=2,
+                logit_scale=1.0,
+                cash_scale=1.0,
+                topk=15,
+                val_sharpe=1.25 - 0.1 * group_idx,
+                total_return=0.22 - 0.02 * group_idx,
+                model_overrides={},
+                checkpoint_path=Path(f"/tmp/{group_idx}_sid2.pt"),
+                metrics_agg={"max_drawdown_mean": 0.09 + 0.01 * group_idx, "turnover_mean": 0.02 + 0.01 * group_idx},
+                val_score=float(group_idx),
+            ),
+        )
+
+    stage3_state = _build_phase3_diffusion_progressive_schedule_state(
+        planned_trials=planned_trials,
+        completed_results=stage2_results,
+        runtime_mode="REAL",
+        stage1_hard_filters=hard_filters,
+        real_hard_filters=hard_filters,
+        score_weights={"sharpe": 2.0, "cagr": 1.0, "max_drawdown": 1.0, "turnover": 1.0},
+        schedule_cfg=schedule_cfg,
+    )
+
+    assert stage3_state["current_stage_name"] == "stage3"
+    assert stage3_state["stage3"]["keep_count"] == 3
+    assert len(stage3_state["current_stage_trial_keys"]) == 3
 
 
 def test_select_structural_champions_keeps_top_two_diffusion_and_non_diffusion() -> None:
