@@ -7,8 +7,15 @@ import pytest
 from src.train import (
     FinalistCandidate,
     MatrixVariant,
+    PHASE3_FINAL_OPTUNA_HARD_FILTER_OBJECTIVE_PENALTY,
     PromotionHardFilters,
+    _load_optuna_module,
+    _phase3_final_optuna_score_payload,
     _phase3_optuna_categorical,
+    _phase3_final_optuna_fold_prune_decision,
+    _phase3_resolve_patchtst_legal_sampling_space,
+    _phase3_sample_temporal_override,
+    _resolve_phase3_final_optuna_sampler_and_pruner,
     _phase3_validate_patchtst_trial_config,
     _assert_finalists_use_phase3_roster,
     build_final_optuna_trial_specs,
@@ -184,6 +191,192 @@ def test_select_final_optuna_finalists_reads_champions_and_trial_payload(tmp_pat
     assert finalists[0].metrics_agg["n_folds"] == 1
     assert finalists[0].val_score < finalists[1].val_score
     assert finalists[1].model_overrides["mixer"]["pool"] == "sum"
+
+
+def test_select_final_optuna_finalists_accepts_phase3_screening_only_source_without_checkpoint() -> None:
+    auto_report = {
+        "champions": {
+            "diffusion": [
+                {
+                    "variant": "PatchTST-None-EntmaxHard",
+                    "algorithm": "diffusion_ql",
+                    "seed": 11,
+                    "structural_id": 1,
+                    "val_sharpe": 1.7,
+                    "total_return": 0.03,
+                    "checkpoint_path": None,
+                },
+                {
+                    "variant": "TCN-DeepSets-EntmaxHard",
+                    "algorithm": "idql",
+                    "seed": 12,
+                    "structural_id": 2,
+                    "val_sharpe": 1.4,
+                    "total_return": 0.02,
+                    "checkpoint_path": None,
+                },
+            ],
+            "non_diffusion": [
+                {
+                    "variant": "Mamba-Attn-EntmaxHard",
+                    "algorithm": "ppo",
+                    "seed": 21,
+                    "structural_id": 1,
+                    "val_sharpe": 1.6,
+                    "total_return": 0.04,
+                    "checkpoint_path": None,
+                },
+                {
+                    "variant": "PatchTST-None-EntmaxHard",
+                    "algorithm": "sac",
+                    "seed": 22,
+                    "structural_id": 1,
+                    "val_sharpe": 1.2,
+                    "total_return": 0.01,
+                    "checkpoint_path": None,
+                },
+            ],
+        },
+        "trials": [
+            {
+                "variant": "PatchTST-None-EntmaxHard",
+                "algorithm": "diffusion_ql",
+                "seed": 11,
+                "structural_id": 1,
+                "logit_scale": 5.0,
+                "cash_scale": 1.0,
+                "topk": 15,
+                "val_sharpe": 1.7,
+                "total_return": 0.03,
+                "checkpoint_path": None,
+                "artifact_policy": {
+                    "mode": "screening_only",
+                    "deploy_after_trial": False,
+                    "checkpoint_expected": False,
+                    "checkpoint_generated": False,
+                },
+                "model_overrides": {
+                    "temporal": {
+                        "patch_len": 8,
+                        "stride": 4,
+                        "d_model": 64,
+                        "n_heads": 4,
+                        "num_layers": 2,
+                        "dropout": 0.1,
+                    },
+                    "mixer": {},
+                    "mapping": {"logit_scale": 5.0, "cash_scale": 1.0, "topk": 15},
+                },
+            },
+            {
+                "variant": "TCN-DeepSets-EntmaxHard",
+                "algorithm": "idql",
+                "seed": 12,
+                "structural_id": 2,
+                "logit_scale": 10.0,
+                "cash_scale": 1.0,
+                "topk": 15,
+                "val_sharpe": 1.4,
+                "total_return": 0.02,
+                "checkpoint_path": None,
+                "artifact_policy": {
+                    "mode": "screening_only",
+                    "deploy_after_trial": False,
+                    "checkpoint_expected": False,
+                    "checkpoint_generated": False,
+                },
+                "model_overrides": {
+                    "temporal": {
+                        "kernel_size": 3,
+                        "num_layers": 6,
+                        "channel_width": 64,
+                        "dropout": 0.15,
+                    },
+                    "mixer": {
+                        "hidden_dim": 128,
+                        "num_layers": 2,
+                        "dropout": 0.1,
+                        "pool": "sum",
+                    },
+                    "mapping": {"logit_scale": 10.0, "cash_scale": 1.0, "topk": 15},
+                },
+            },
+            {
+                "variant": "Mamba-Attn-EntmaxHard",
+                "algorithm": "ppo",
+                "seed": 21,
+                "structural_id": 1,
+                "logit_scale": 15.0,
+                "cash_scale": 1.0,
+                "topk": 15,
+                "val_sharpe": 1.6,
+                "total_return": 0.04,
+                "checkpoint_path": None,
+                "artifact_policy": {
+                    "mode": "screening_only",
+                    "deploy_after_trial": False,
+                    "checkpoint_expected": False,
+                    "checkpoint_generated": False,
+                },
+                "model_overrides": {
+                    "temporal": {
+                        "d_model": 128,
+                        "d_conv": 4,
+                        "n_layers": 4,
+                        "dropout": 0.1,
+                    },
+                    "mixer": {
+                        "n_heads": 8,
+                        "num_layers": 2,
+                        "dropout": 0.1,
+                    },
+                    "mapping": {"logit_scale": 15.0, "cash_scale": 1.0, "topk": 15},
+                },
+            },
+            {
+                "variant": "PatchTST-None-EntmaxHard",
+                "algorithm": "sac",
+                "seed": 22,
+                "structural_id": 1,
+                "logit_scale": 5.0,
+                "cash_scale": 1.0,
+                "topk": 15,
+                "val_sharpe": 1.2,
+                "total_return": 0.01,
+                "checkpoint_path": None,
+                "artifact_policy": {
+                    "mode": "screening_only",
+                    "deploy_after_trial": False,
+                    "checkpoint_expected": False,
+                    "checkpoint_generated": False,
+                },
+                "model_overrides": {
+                    "temporal": {
+                        "patch_len": 8,
+                        "stride": 4,
+                        "d_model": 64,
+                        "n_heads": 4,
+                        "num_layers": 2,
+                        "dropout": 0.1,
+                    },
+                    "mixer": {},
+                    "mapping": {"logit_scale": 5.0, "cash_scale": 1.0, "topk": 15},
+                },
+            },
+        ],
+    }
+
+    finalists = select_final_optuna_finalists(
+        auto_report,
+        top_k_diffusion=2,
+        top_k_non_diffusion=2,
+    )
+
+    assert len(finalists) == 4
+    assert finalists[0].checkpoint_path is None
+    assert finalists[1].checkpoint_path is None
+    assert finalists[2].checkpoint_path is None
+    assert finalists[3].checkpoint_path is None
 
 
 def test_select_final_optuna_finalists_prefers_soft_score_over_raw_sharpe(tmp_path: Path) -> None:
@@ -607,6 +800,85 @@ def test_phase3_optuna_categorical_can_keep_defaults_inside_refinement_space() -
     assert trial.calls == [("lookback", [12, 16, 24, 32])]
 
 
+def test_phase3_resolve_patchtst_legal_sampling_space_prefers_ge3_patch_tokens() -> None:
+    space = _phase3_resolve_patchtst_legal_sampling_space(
+        lookback=12,
+        patch_cfg={
+            "patch_len": [16, 8, 4],
+            "stride_ratio": [0.5, 0.25],
+        },
+        default_temporal={"patch_len": 16, "stride_ratio": 0.5},
+    )
+
+    assert space["sampling_tier"] == "preferred"
+    assert space["patch_len_choices"] == [4, 8]
+    assert space["stride_ratio_choices_by_patch_len"][8] == [0.25]
+    assert (16, 0.5) not in space["validation_details_by_pair"]
+
+
+def test_phase3_resolve_patchtst_legal_sampling_space_falls_back_to_legal_when_preferred_missing() -> None:
+    space = _phase3_resolve_patchtst_legal_sampling_space(
+        lookback=12,
+        patch_cfg={
+            "patch_len": [8],
+            "stride_ratio": [0.5],
+        },
+        default_temporal={"patch_len": 8, "stride_ratio": 0.5},
+    )
+
+    assert space["sampling_tier"] == "legal"
+    assert space["patch_len_choices"] == [8]
+    assert space["stride_ratio_choices_by_patch_len"][8] == [0.5]
+
+
+def test_phase3_sample_temporal_override_uses_legal_patchtst_subspace() -> None:
+    class FakeTrial:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, list[float | int]]] = []
+
+        def suggest_categorical(self, param_name: str, choices: list[float | int]) -> float | int:
+            self.calls.append((param_name, list(choices)))
+            return choices[0]
+
+    finalist = FinalistCandidate(
+        group="diffusion",
+        rank=1,
+        variant=MatrixVariant(temporal="PatchTST", mixer="None", execution_mapping="EntmaxHard"),
+        algorithm="diffusion_ql",
+        seed=1,
+        structural_id=1,
+        logit_scale=5.0,
+        cash_scale=1.0,
+        topk=15,
+        val_sharpe=1.0,
+        total_return=0.01,
+        model_overrides={},
+        checkpoint_path=Path("/tmp/mock.pt"),
+    )
+    trial = FakeTrial()
+
+    override = _phase3_sample_temporal_override(
+        trial=trial,
+        finalist=finalist,
+        base_temporal={"patch_len": 16, "stride_ratio": 0.5, "d_model": 64, "n_heads": 8, "n_layers": 2},
+        search_cfg={
+            "patchtst": {
+                "patch_len": [16, 8, 4],
+                "stride_ratio": [0.5, 0.25],
+                "d_model": [64],
+                "n_heads_by_d_model": {"64": [8]},
+                "n_layers": [2],
+            },
+        },
+        lookback=12,
+    )
+
+    assert trial.calls[0] == ("enc_patch_len", [4, 8])
+    assert trial.calls[1] == ("enc_stride_ratio", [0.25, 0.5])
+    assert override["patch_len"] == 4
+    assert override["stride"] == 1
+
+
 def test_build_final_optuna_trial_specs_rejects_invalid_patchtst_space(tmp_path: Path) -> None:
     checkpoint = tmp_path / "mock.pt"
     checkpoint.write_text("ckpt", encoding="utf-8")
@@ -666,6 +938,165 @@ def test_build_final_optuna_trial_specs_rejects_invalid_patchtst_space(tmp_path:
             dry_run=True,
             seed=7,
         )
+
+
+def test_resolve_phase3_final_optuna_sampler_and_pruner_builds_tpe_study_components() -> None:
+    optuna = _load_optuna_module()
+    sampler, pruner = _resolve_phase3_final_optuna_sampler_and_pruner(
+        optuna=optuna,
+        sampler_seed=7,
+        finalist_index=2,
+        pruner_name="hyperband",
+    )
+    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
+
+    assert study.sampler.__class__.__name__ == "TPESampler"
+    assert study.pruner.__class__.__name__ == "HyperbandPruner"
+
+
+def test_phase3_final_optuna_fold_prune_decision_reports_and_prunes_via_trial_should_prune() -> None:
+    class FakeTrial:
+        def __init__(self) -> None:
+            self.report_calls: list[tuple[float, int]] = []
+
+        def report(self, value: float, step: int) -> None:
+            self.report_calls.append((float(value), int(step)))
+
+        def should_prune(self) -> bool:
+            return True
+
+    hard_filters = PromotionHardFilters(
+        config_path="conf/exec/promotion_rules.yaml",
+        min_total_return=0.0,
+        max_drawdown_limit=0.35,
+        max_turnover_limit=0.30,
+        min_trade_notional=0.0,
+        min_weight=0.0,
+        require_band_weight_or_band_notional=False,
+        enabled_run_modes=("REAL",),
+    )
+    trial = FakeTrial()
+
+    should_prune, reason = _phase3_final_optuna_fold_prune_decision(
+        trial=trial,
+        fold_index=2,
+        fold_metrics={"val_sharpe": 0.3, "total_return": 0.01, "max_drawdown": 0.10, "turnover": 0.05},
+        metrics_by_fold=[{"val_sharpe": 0.5}, {"val_sharpe": 0.3}],
+        hard_filters=hard_filters,
+        best_median_sharpe_so_far=0.8,
+    )
+
+    assert trial.report_calls == [(-0.4, 2)]
+    assert should_prune is True
+    assert reason == "hyperband:trial.should_prune"
+
+
+def test_phase3_final_optuna_fold_prune_decision_respects_warmup_before_fold2() -> None:
+    class FakeTrial:
+        def __init__(self) -> None:
+            self.report_calls: list[tuple[float, int]] = []
+
+        def report(self, value: float, step: int) -> None:
+            self.report_calls.append((float(value), int(step)))
+
+        def should_prune(self) -> bool:
+            return True
+
+    hard_filters = PromotionHardFilters(
+        config_path="conf/exec/promotion_rules.yaml",
+        min_total_return=0.0,
+        max_drawdown_limit=0.35,
+        max_turnover_limit=0.30,
+        min_trade_notional=0.0,
+        min_weight=0.0,
+        require_band_weight_or_band_notional=False,
+        enabled_run_modes=("REAL",),
+    )
+    trial = FakeTrial()
+
+    should_prune, reason = _phase3_final_optuna_fold_prune_decision(
+        trial=trial,
+        fold_index=1,
+        fold_metrics={"val_sharpe": -0.2, "total_return": -0.03, "max_drawdown": 0.10, "turnover": 0.05},
+        metrics_by_fold=[{"val_sharpe": -0.2}],
+        hard_filters=hard_filters,
+        best_median_sharpe_so_far=0.8,
+    )
+
+    assert trial.report_calls == [(0.2, 1)]
+    assert should_prune is False
+    assert reason is None
+
+
+def test_phase3_final_optuna_fold_prune_decision_can_prune_by_gap_rule() -> None:
+    class FakeTrial:
+        def __init__(self) -> None:
+            self.report_calls: list[tuple[float, int]] = []
+
+        def report(self, value: float, step: int) -> None:
+            self.report_calls.append((float(value), int(step)))
+
+        def should_prune(self) -> bool:
+            return False
+
+    hard_filters = PromotionHardFilters(
+        config_path="conf/exec/promotion_rules.yaml",
+        min_total_return=0.0,
+        max_drawdown_limit=0.35,
+        max_turnover_limit=0.30,
+        min_trade_notional=0.0,
+        min_weight=0.0,
+        require_band_weight_or_band_notional=False,
+        enabled_run_modes=("REAL",),
+    )
+    trial = FakeTrial()
+
+    should_prune, reason = _phase3_final_optuna_fold_prune_decision(
+        trial=trial,
+        fold_index=2,
+        fold_metrics={"val_sharpe": 0.1, "total_return": 0.01, "max_drawdown": 0.10, "turnover": 0.05},
+        metrics_by_fold=[{"val_sharpe": 0.2}, {"val_sharpe": 0.1}],
+        hard_filters=hard_filters,
+        best_median_sharpe_so_far=0.6,
+    )
+
+    assert trial.report_calls == [(-0.15000000000000002, 2)]
+    assert should_prune is True
+    assert reason == "gap_rule:median_sharpe<0.400000"
+
+
+def test_phase3_final_optuna_score_payload_penalizes_hard_filter_failures() -> None:
+    hard_filters = PromotionHardFilters(
+        config_path="conf/exec/promotion_rules.yaml",
+        min_total_return=0.0,
+        max_drawdown_limit=0.35,
+        max_turnover_limit=0.30,
+        min_trade_notional=0.0,
+        min_weight=0.0,
+        require_band_weight_or_band_notional=False,
+        enabled_run_modes=("REAL",),
+    )
+
+    payload = _phase3_final_optuna_score_payload(
+        val_sharpe=1.25,
+        total_return=-0.02,
+        metrics_agg={
+            "total_return_mean": -0.02,
+            "max_drawdown_mean": 0.10,
+            "turnover_mean": 0.05,
+        },
+        aggregate_method="median",
+        aggregate_std_penalty=0.25,
+        runtime_mode="REAL",
+        hard_filters=hard_filters,
+    )
+
+    assert payload["raw_score"] == pytest.approx(-1.25)
+    assert payload["hard_filters_passed"] is False
+    assert payload["score"] == pytest.approx(
+        -1.25 + PHASE3_FINAL_OPTUNA_HARD_FILTER_OBJECTIVE_PENALTY
+    )
+    assert "median" in str(payload["formula"])
 
 
 def test_final_optuna_roster_guard_rejects_algorithm_outside_candidates(tmp_path: Path) -> None:

@@ -1,75 +1,223 @@
 # Quantitative-Trading
 
-基于 `ARCHITECTURE.md` 落地的美股（S&P 100）端到端量化交易工程。  
-主线采用 **Scheme A**：Policy 仅输出 logits，执行层统一完成 `tradeable_mask -> entmax/sparse mapping -> hard Top-K -> 账本撮合`，目标是让训练 / 回测 / 纸盘 / LEAN 对账口径一致。
+End-to-end US equities portfolio research and deployment pipeline for a dynamic S&P 100 universe.
 
----
+The repo is no longer in the old "single SAC matrix demo" state. The active pipeline is:
 
-## 1. 项目目标
+1. Phase 2 matrix screening
+2. Phase 3 baseline extraction
+3. Phase 3-1 structural auto-iteration CV screening
+4. Phase 3-2 final Optuna tuning
+5. Phase 4 LEAN sanity, friction calibration, final backtest, paper/live-style reporting
 
-- 面向动态成分股宇宙（SP100），支持 `long-only + cash` 的组合权重决策。
-- 输入主干以 OHLCV 时序为核心，严格遵循 `TS-only`（rolling + `shift(1)`）防泄漏规范。
-- 环境层负责物理约束与账本递推（手续费、碎股、拒单/失败拖累），避免 Sim-to-Real 漂移。
-- 以可复现实验链路为第一优先，所有阶段均沉淀可追踪产物到 `runs/`。
+The current implementation is driven from `src/train.py` and the `conf/train/*.yaml` runners.
 
----
+## What Is Current
 
-## 2. 架构铁律（与 ARCHITECTURE 对齐）
+- `Phase 3-1` is now a pure CV screening stage by default.
+  - It runs folds, aggregates ranking metrics, and selects finalists.
+  - It does not need to deploy or save a checkpoint for every trial.
+- `Diffusion` in Phase 3-1 now uses a progressive structural schedule.
+  - Stage 1: all groups run `sid=1`
+  - Stage 2: top 50% groups run `sid=2`
+  - Stage 3: top groups run `sid=3`
+- `Diffusion` Phase 3-1 is continue-on-failure.
+  - A single failed trial is isolated into `trial_state.json` and `trial_registry.json`
+  - The full runner does not abort on one worker exception
+- `PatchTST` legality is enforced before expensive tuning in Phase 3-2.
+- `Phase 3-2` uses real Optuna with TPE sampling and fold-based pruning.
 
-- **TS-only 标准化**：特征标准化只使用 `t-1` 及以前窗口统计量，禁止未来信息泄漏。
-- **三层掩码联立**：`mask_t = availability_mask & data_valid_mask & min_history_mask`，并在 action 端再次 `masked_fill`。
-- **Gymnasium 规范**：`env.step(action)` 固定返回 `obs, reward, terminated, truncated, info` 五元组。
-- **N+1 动作语义**：动作维度为 `N_max + 1`（含现金位），现金不参与股票 Top-K 排序截断。
-- **权重三态分离**：`w_soft -> w_target -> w_hard`，状态回传必须锚定真实持仓 `w_hard`。
+The main contract changes are documented in:
 
----
+- [docs/PHASE3_OVERRIDE_20260305.md](docs/PHASE3_OVERRIDE_20260305.md)
+- [docs/PHASE3_STATUS_20260308.md](docs/PHASE3_STATUS_20260308.md)
+- [docs/PHASE3_DIFFUSION_PROGRESSIVE_SCHEDULE_20260309.md](docs/PHASE3_DIFFUSION_PROGRESSIVE_SCHEDULE_20260309.md)
 
-## 3. 代码结构
+## Current Reference Snapshot
+
+Reference Phase 3-1 run:
+
+- run id: `20260308-120421`
+- path: `runs/auto_iteration/20260308-120421`
+- status: `48 / 48 completed`
+  - `36` non-diffusion trials
+  - `12` diffusion trials under the progressive schedule
+
+Current Phase 3-2 entrants from that run:
+
+- `PatchTST-Attn-EntmaxHard + diffusion_ql`
+- `Mamba-DeepSets-EntmaxHard + diffusion_ql`
+- `PatchTST-Attn-EntmaxHard + sac`
+- `Mamba-DeepSets-EntmaxHard + sac`
+
+The selection source of truth is:
+
+- `runs/auto_iteration/<run_id>/auto_iteration_report.json`
+- `runs/auto_iteration/<run_id>/trial_registry.json`
+- `runs/auto_iteration/<run_id>/leaderboards/`
+
+## Pipeline Overview
+
+### Phase 2: Matrix Screening
+
+Runner:
+
+- `conf/train/matrix_18_sac_real.yaml`
+
+Purpose:
+
+- evaluate the fixed `3 x 3 x 2` architecture matrix
+- rank encoder + mixer + execution mapping combinations
+- produce the baseline report used by Phase 3
+
+Key output:
+
+- `runs/matrix/<run_id>/matrix_report.json`
+
+### Phase 3: Baseline Extraction
+
+Runner:
+
+- `conf/train/extract_baseline_models.yaml`
+
+Purpose:
+
+- read the Phase 2 matrix report
+- extract one baseline per architecture family
+- write the baseline manifest consumed by Phase 3-1
+
+Key output:
+
+- `baseline_models/`
+- baseline report referenced by `auto_iteration.baseline_report_path`
+
+### Phase 3-1: Structural Auto-Iteration
+
+Runner:
+
+- `conf/train/structural_auto_iteration_real.yaml`
+
+Purpose:
+
+- search structural variants around the selected baselines
+- evaluate each trial on CV folds
+- rank trials using aggregated fold metrics
+- select 2 diffusion finalists and 2 non-diffusion finalists
+
+Current behavior:
+
+- screening-only by default
+- scale probe is still supported
+- diffusion uses progressive structural scheduling
+- diffusion supports continue-on-failure, retryable OOM fallback, and explicit registry semantics
+
+Important outputs:
+
+- `runs/auto_iteration/<run_id>/auto_iteration_report.json`
+- `runs/auto_iteration/<run_id>/trial_registry.json`
+- `runs/auto_iteration/<run_id>/leaderboards/`
+- `runs/auto_iteration/<run_id>/trials/.../trial_state.json`
+- `runs/auto_iteration/<run_id>/trials/.../trial_summary.json`
+
+### Phase 3-2: Final Optuna Tuning
+
+Runner:
+
+- `conf/train/final_optuna_tuning_real.yaml`
+
+Purpose:
+
+- tune only the finalists from Phase 3-1
+- use real Optuna studies instead of ad hoc random sampling
+- prune weak trials early at the fold level
+- output final promoted models for downstream Phase 4 use
+
+Current behavior:
+
+- TPE sampler is instantiated in code and attached to the study
+- fold-based prune has warmup protection and does not prune at fold 1 by default
+- PatchTST structural legality is enforced in the suggest/search stage
+- final promoted checkpoints come from Phase 3-2 trials, not from every Phase 3-1 trial
+
+Important outputs:
+
+- `runs/final_optuna/<run_id>/final_optuna_report.json`
+- `runs/final_optuna/<run_id>/trial_registry.json`
+- `best_models/best_models_report.json`
+
+### Phase 4: Deployment-Style Validation
+
+Runners:
+
+- `conf/train/phase4_lean_sanity_real.yaml`
+- `conf/train/phase4_friction_calibration_real.yaml`
+- `conf/train/phase4_four_track_lean_final_real.yaml`
+- `conf/train/phase_b_paper_trading.yaml`
+- `conf/train/phase4_production_report_real.yaml`
+
+Purpose:
+
+- reconcile local policy execution with LEAN
+- calibrate friction settings
+- run final multi-track evaluation
+- generate paper/live-style reports from promoted models
+
+Key outputs:
+
+- `runs/lean_sanity/`
+- `runs/friction_calibration/`
+- `runs/reports/`
+- `runs/paper_trading/`
+
+## Ranking And Selection Semantics
+
+Phase 3-1 ranking is based on aggregated fold metrics, not on deploy artifacts.
+
+The effective ordering contract is:
+
+- primary key: `val_score` ascending
+- tie-breaks: `val_sharpe` descending, `total_return` descending, then deterministic id keys
+
+Phase 3 reports also persist:
+
+- `val_sharpe_mean`
+- `total_return_mean`
+- `max_drawdown_mean`
+- `turnover_mean`
+- hard-filter pass/fail flags for stage gating and real-mode gating
+
+For diffusion progressive runs, `trial_registry.json` distinguishes:
+
+- `pending_scheduled`
+- `pending_unscheduled`
+- `dropped_by_progressive_schedule`
+- `failed_retryable`
+
+That prevents old snapshots such as `3 done / 3 failed / 30 pending` from being misread as "30 more runnable trials".
+
+## Repository Layout
 
 ```text
+conf/
+  train/                 runner configs for phases 2-4
+  exec/                  promotion rules, CV folds, active rosters
 src/
-  envs/                 # 掩码、TS 标准化、核心 Gymnasium Env
-  models/               # Temporal Encoders / Mixers / Policy Heads
-  backtest/quantconnect # LEAN 口径对账工具
-  train.py              # 统一训练与流程编排入口（多 runner）
-conf/train/             # 各阶段配置
-tests/                  # 全流程单元/集成测试
-runs/                   # 每次实验的报告、图表、清单与中间产物
-baseline_models/        # Phase 3.1 提取的大基座
-best_models/            # Phase 3.3 选拔后的四强模型
+  envs/                  environment, masks, TS-only normalization
+  models/                temporal encoders, mixers, execution mapping logic
+  rl_agents/             SAC, PPO, diffusion-family agents, IDQL
+  runners/               stage-specific runner wrappers
+  train.py               main CLI entry
+tests/                   targeted phase and contract tests
+docs/                    architecture notes, overrides, runbooks, LEAN docs
+runs/                    generated run artifacts
+baseline_models/         Phase 3 extracted baselines
+best_models/             Phase 3-2 promoted final models
+scripts/                 launch, monitor, and benchmark helpers
 ```
 
----
+## Setup
 
-## 4. 已完成里程碑（Phase 0 ~ Phase 4.6）
-
-### Phase 1：环境底座
-- 完成 PIT 成分解析与 `tradeable_mask` 生成（`src/envs/masks.py`）。
-- 完成 OHLCV + macro 的 TS-only 标准化（`src/envs/ts_normalizer.py`）。
-- 完成核心交易环境（`src/envs/stock_env.py`），含执行映射与账本递推。
-
-### Phase 2：MVP 与 18 组矩阵
-- 打通 `TCN + SAC` 端到端 sanity。
-- 完成 BC 预训练入口（`tcn_bc_pretrain`）。
-- 完成 `3 x 3 x 2`（Backbone x Mixer x Execution Mapping）矩阵实验。
-- 矩阵最优：`TCN-DeepSets-EntmaxHard`，`val_sharpe=11.862250`（run: `runs/matrix/20260303-102015`）。
-
-### Phase 3：优胜劣汰 + 调参
-- 从矩阵结果提取三路基座到 `baseline_models/`。
-- 完成结构自驱迭代（含 SAC/PPO/Diffusion_QL_Proxy 可插拔）。
-- 完成四强终极调优并固化到 `best_models/`。
-
-### Phase 4：LEAN 对账与落地
-- 本地与 LEAN 口径 sanity 对账：`passed=true`，`max_abs_tracking_error_pct=1.49e-09`（run: `runs/lean_sanity/20260303-110500`）。
-- 摩擦参数标定最优：`K_live=8, band_weight=0.005, band_notional=25`（run: `runs/friction_calibration/20260303-111751`）。
-- 四轨盲测（2024-01-02 ~ 2026-02-20）最佳：`non_diffusion_r1_Mamba-Attn-EntmaxHard_ppo`，`sharpe=0.436015`，`total_return=0.224530`（run: `runs/reports/20260303-113246`）。
-- Phase B 纸盘（raw 执行口径）已打通并产出战报（run: `runs/paper_trading/20260303-114114`）。
-- 投产报告自动提取（曲线图、分期对比、换手/摩擦统计）已打通（run: `runs/reports/20260303-115425`）。
-- **Phase 4.6 完成**：本 README 已补全全链路脉络总结。
-
----
-
-## 5. 快速开始
+Recommended:
 
 ```bash
 python -m venv .venv
@@ -78,65 +226,56 @@ pip install -r requirements.txt
 pytest -q
 ```
 
----
+The repo has also been exercised in a local Python 3.11 environment for the current Phase 3 work.
 
-## 6. 常用运行命令（按阶段）
+## Main Commands
 
 ```bash
-# Phase2: 18 组矩阵（REAL）
+# Phase 2 matrix screening
 python -m src.train --config conf/train/matrix_18_sac_real.yaml
 
-# 3.1 提取基座
+# Phase 3 baseline extraction
 python -m src.train --config conf/train/extract_baseline_models.yaml
 
-# 3.2 自驱迭代（REAL）
+# Phase 3-1 structural auto-iteration
 python -m src.train --config conf/train/structural_auto_iteration_real.yaml
 
-# 3.3 最终调优（REAL）
+# Phase 3-2 final Optuna tuning
 python -m src.train --config conf/train/final_optuna_tuning_real.yaml
 
-# 4.1 LEAN 对账（REAL）
+# Phase 4 LEAN sanity
 python -m src.train --config conf/train/phase4_lean_sanity_real.yaml
 
-# 4.2 摩擦标定（REAL）
+# Phase 4 friction calibration
 python -m src.train --config conf/train/phase4_friction_calibration_real.yaml
 
-# 4.3 四轨终极回测（REAL）
+# Phase 4 final backtest
 python -m src.train --config conf/train/phase4_four_track_lean_final_real.yaml
 
-# 4.4 Phase B 纸盘
-python -m src.train --config conf/train/phase_b_paper_trading.yaml --dry-run
+# Phase B paper trading
+python -m src.train --config conf/train/phase_b_paper_trading.yaml
 
-# 4.5 投产报告（REAL）
+# Production-style report
 python -m src.train --config conf/train/phase4_production_report_real.yaml
-
-# 一键 REAL 主流程
-bash scripts/run_real_pipeline.sh
 ```
 
----
+Useful helpers:
 
-## 7. 关键报告索引
+- `bash scripts/run_real_pipeline.sh`
+- `python scripts/monitor_resources.py`
+- `bash scripts/check_phase2_progress.sh`
+- `python scripts/validate_alignment_patchtst_diffusion.py`
 
-- 四轨盲测总榜：`runs/reports/20260303-113246/four_track_final_backtest_report.json`
-- Phase B 纸盘报告：`runs/paper_trading/20260303-114114/phase_b_paper_trading_report.json`
-- 投产主报告（JSON）：`runs/reports/20260303-115425/production_report.json`
-- 投产主报告（Markdown）：`runs/reports/20260303-115425/production_report.md`
-- 权益曲线图：`runs/reports/20260303-115425/equity_curve.svg`
-- 基准分期对比图：`runs/reports/20260303-115425/period_benchmark_comparison.svg`
+## Important Documents
 
----
+- [ARCHITECTURE.md](ARCHITECTURE.md)
+- [ALIGNMENT.md](ALIGNMENT.md)
+- [docs/MODEL_ZOO.md](docs/MODEL_ZOO.md)
+- [docs/CROSS_ASSET_MIXER.md](docs/CROSS_ASSET_MIXER.md)
+- [docs/LEAN_GUIDE.md](docs/LEAN_GUIDE.md)
+- [docs/CODEX_AUTOPILOT_RUNBOOK.md](docs/CODEX_AUTOPILOT_RUNBOOK.md)
 
-## 8. 参考文档
+## Notes
 
-- 总体架构：`ARCHITECTURE.md`
-- 模型清单与调参边界：`docs/MODEL_ZOO.md`
-- Mixer 接口与掩码协议：`docs/CROSS_ASSET_MIXER.md`
-- LEAN 集成规范：`docs/LEAN_GUIDE.md`
-- 自动化运行手册：`docs/CODEX_AUTOPILOT_RUNBOOK.md`
-
----
-
-## 9. 免责声明
-
-本仓库仅用于研究与工程验证，不构成任何投资建议。实盘前请独立完成风控、合规与经纪商能力验证。
+- This repository is research and engineering code, not investment advice.
+- If you are resuming historical work, prefer the phase-specific reports and override docs over old README-era assumptions.

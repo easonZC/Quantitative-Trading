@@ -47,6 +47,9 @@ auto_iteration:
     max_epochs: 32
     max_dry_run_epochs: 4
     max_utd_ratio: 1
+  trial_artifacts:
+    screening_only: true
+    deploy_after_trial: false
 
 env:
   topk: 15

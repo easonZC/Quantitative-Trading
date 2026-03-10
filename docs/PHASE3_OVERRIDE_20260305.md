@@ -374,12 +374,23 @@
   - `seed`
   - `structural_id`
   - `status` (`pending/running/done/failed/pruned`)
+  - `status_semantic` (`pending_scheduled/pending_unscheduled/dropped_by_progressive_schedule/failed_retryable/...`)
   - `checkpoint_path`
   - `trial_summary_path`
+  - `artifact_policy.mode / checkpoint_expected / checkpoint_generated`
+  - `deploy.status`
+  - `failure_type / failure_stage / failure_context`
+  - `retry / oom_fallback`
+  - `progressive_schedule.disposition / progressive_schedule.reason`
   - `fold` 级状态与 summary 路径
 - 续跑规则：
-  - 若某 trial 的 `trial_summary.json` 已存在且 checkpoint 仍在，则直接复用，不重复训练。
+  - 若某 trial 的 `trial_summary.json` 已存在，则按 artifact policy 判定是否可直接复用：
+    - `deploy_after_trial` trial 仍要求 checkpoint 可解析存在。
+    - `screening_only` trial 允许 `checkpoint_path=null`，不会因为缺少 checkpoint 被判成未完成。
   - 若 trial 中部分 fold 已完成，则复用已存在的 `folds/<fold_id>_summary.json`，只补跑剩余 fold。
+  - diffusion trial 若已 `failed`，只有 `retryable OOM` 且自动 retry 预算仍剩余时才会被重新放回队列。
+  - `cuda_invalid_config` 等终态失败不会在 resume 时反复重跑。
+  - 同一 `run_id` 下已成功的 diffusion trial 不会被重新执行。
 
 ### 11.5.1 Leaderboard 归档
 - Phase 3-1 现在额外把排行榜显式归档到：
@@ -422,6 +433,8 @@
   - 复用 `trial_registry.json`
   - 跳过已有 `trial_summary.json` 的已完成 trial
   - 复用已有 `fold` summary，不重新训练已完成 fold
+  - diffusion 侧会把 manifest 中未入围 progressive 的 slot 继续保留，但在 `status_semantic` 中明确标成 `pending_unscheduled` 或 `dropped_by_progressive_schedule`
+  - diffusion 侧单个 worker 异常不会再中断整个 Phase 3-1 run；失败 trial 会在 state / registry 中落盘后继续后续 trial
 
 ### 11.8 SB3-first 启动配置
 - 为了先跑 non-diffusion / SB3 family，新增临时正式启动口径：
@@ -647,3 +660,183 @@
 - 恢复时不会重新 shuffle structural specs：
   - 仍以 `structural_specs_manifest.json` 为唯一真值
 - 恢复时 schedule 会根据已完成 diffusion trial 的标准 summary 文件自动推导当前 stage，并继续补跑剩余 stage。
+
+## 15. 2026-03-10：Phase 3-2 PatchTST legality 前移与 Optuna 执行语义核查
+
+### 15.1 PatchTST legality 前移到 suggest/search
+- 适用阶段：
+  - `Phase 3-2 final_optuna_tuning`
+- 修正目标：
+  - 不再让 PatchTST 非法结构先进入完整 trial，再靠训练前 validator / prune 才发现问题
+  - 直接在 3-2 的 suggest/search 阶段按 `lookback` 采样合法子空间
+- 当前强制约束：
+  - `patch_len <= lookback`
+  - 有效 patch token 数 `>= 2`
+  - 若存在可选空间，则优先采样 `patch_tokens >= 3` 的 preferred 子空间
+- 落地方式：
+  - `run_final_optuna_tuning` 中先采样 `lookback`
+  - 再通过 `src/train_impl.py::_phase3_resolve_patchtst_legal_sampling_space(...)`
+    生成当前 `lookback` 下的合法 PatchTST 采样子空间
+  - `_phase3_sample_temporal_override(...)` 对 PatchTST 只从该合法子空间做 Optuna suggest
+- 结果：
+  - Optuna trial 不再把预算浪费在 `patch_len > lookback` 或 `patch_tokens < 2` 的 PatchTST 配置上
+  - 训练前 PatchTST validator 仍保留为 defensive check，但正常路径下不应再命中
+
+### 15.2 TPE sampler 与 fold-based pruner 的实际代码路径
+- TPE sampler 实例化位置：
+  - `src/train_impl.py::_resolve_phase3_final_optuna_sampler_and_pruner(...)`
+  - 在 `run_final_optuna_tuning(...)` 内被调用，然后传给 `optuna.create_study(...)`
+  - 当前实际 sampler：
+    - `optuna.samplers.TPESampler(multivariate=True, group=True, seed=...)`
+- pruner 实例化位置：
+  - 同一个 helper `_resolve_phase3_final_optuna_sampler_and_pruner(...)`
+  - 默认：
+    - `optuna.pruners.HyperbandPruner()`
+  - 若配置写 `successivehalving / sha`：
+    - `optuna.pruners.SuccessiveHalvingPruner()`
+- fold-based prune 触发位置：
+  - `run_final_optuna_tuning(...)` 内 `_fold_prune_hook`
+  - `_fold_prune_hook` 现在委托给
+    `src/train_impl.py::_phase3_final_optuna_fold_prune_decision(...)`
+  - 每个 fold 完成后都会先 `trial.report(...)`
+  - 但 prune warmup 现在显式要求：
+    - 默认至少完成前 `2` 个 folds 后，才允许进入 `trial.should_prune()` 与 gap-rule
+    - 因此 `fold1` 不会因为 Hyperband / gap-rule 的噪声直接被剪掉
+  - 当前最早允许 prune 的 fold：
+    - `fold2`
+  - 配置入口：
+    - `run_final_optuna_tuning(...)` 读取 `optuna.min_prune_folds`
+    - 默认值为 `2`
+- 真正停止后续 folds 的位置：
+  - `_run_single_structural_sb3_trial(...)` 与 `_run_single_diffusion_trial(...)`
+    在每个 fold 完成后调用 `fold_prune_hook`
+  - 若返回 prune，则立即 `raise _Phase3FoldPruned(...)`
+  - `run_final_optuna_tuning(...)` 捕获该异常后立刻转换成
+    `optuna.TrialPruned(...)`
+  - 因此后续 folds / seeds 不会继续执行，不是“最后才补标记”
+
+### 15.3 prune 后状态语义
+- Optuna study 内：
+  - trial 状态为 `PRUNED`
+- 本地 `trial_state.json` / `trial_registry.json`：
+  - trial 状态写为 `pruned`
+  - `last_error` 记录 prune reason
+  - `seed_runs.<seed_k>.status` 也会写成 `pruned`
+
+### 15.4 final_optuna objective 与最终排序对齐
+- 修复前：
+  - `run_final_optuna_tuning(...)::_objective(...)` 返回的是 seed 聚合 Sharpe 目标
+  - 但 runner 收尾阶段会再调用
+    `src/train_impl.py::_apply_soft_scores_to_final_optuna_trials(...)`
+    / `compute_rank_val_scores(...)`
+    重写 `val_score`
+  - 这会形成：
+    - Optuna optimize 的是 A
+    - 最终 `best_by_finalist / best_overall` 排序用的是 B
+- 修复后：
+  - 新增统一 helper：
+    - `src/train_impl.py::_phase3_final_optuna_score_payload(...)`
+    - `src/train_impl.py::_phase3_final_optuna_resolve_raw_objective_score(...)`
+  - `_objective(...)` 训练结束后直接用该 helper 生成最终 `val_score`
+  - `trial_summary.json` / `metrics_agg` 会显式记录：
+    - `final_optuna_objective_formula`
+    - `final_optuna_objective_raw`
+    - `final_optuna_objective_value`
+    - `final_optuna_objective_hard_filters_passed`
+    - `final_optuna_objective_hard_filter_reason`
+  - resume 读取已有 `trial_summary.json` 时也会通过同一 helper 回填旧 summary，避免新旧 trial 混用两套语义
+  - runner 收尾阶段不再对 final_optuna trial 重新做 rank-based soft-score 覆写
+- 当前 final_optuna 的实际主排序：
+  - 主键：
+    - `val_score` 升序
+  - 次键：
+    - `val_sharpe` 降序
+    - `total_return` 降序
+    - `seed` 升序
+    - `trial_id` 升序
+- 当前 `val_score` 的语义：
+  - `median` 聚合时：
+    - `val_score = -median(seed val_sharpe)`
+  - `mean_std` 聚合时：
+    - `val_score = -(mean(seed val_sharpe) - std_penalty * std(seed val_sharpe))`
+  - 若最终聚合指标未通过 REAL hard filters：
+    - 在上述 raw objective 上额外加固定 penalty
+    - 这样 Optuna optimize 与最终 best/champion selection 会优先选择 hard-filter-passing trial
+
+### 15.5 最小验证
+- 新增 / 更新测试：
+  - `tests/test_final_optuna_tuning.py`
+- 已验证：
+  - PatchTST legality 子空间会过滤非法 `patch_len / stride_ratio`
+  - PatchTST Optuna temporal sampling 不再暴露非法选项
+  - TPE sampler / Hyperband pruner 会被实际创建并装入 study
+  - fold prune 决策在 `fold1` 不会过早触发，在 `fold2` 之后才允许 Hyperband / gap-rule
+  - final_optuna objective 对 hard-filter failure 会加 penalty，且与最终 `best_by_finalist / best_overall` 的 `val_score` 使用同一来源
+
+## 16. 2026-03-10：Phase 3-1 screening-only artifact contract
+
+### 16.1 目标
+- Phase 3-1 现在可以按 screening-only 运行：
+  - 只做 CV folds
+  - 聚合 `val_score / val_sharpe / total_return`
+  - 输出 leaderboard / champions / finalists 所需状态
+- 不再默认让每个 Phase 3-1 trial 在 folds 结束后额外做一次 deploy / checkpoint 产物训练。
+- 该改动不改变：
+  - Phase 3-1 排名逻辑
+  - hard filters
+  - champion / finalist 选择逻辑
+  - Phase 3-2 final Optuna trial 自身产 checkpoint 的逻辑
+
+### 16.2 配置入口
+- 新增 Phase 3-1 artifact policy：
+  - `auto_iteration.trial_artifacts.screening_only`
+  - `auto_iteration.trial_artifacts.deploy_after_trial`
+- 当前 REAL Phase 3-1 默认口径：
+  - `conf/train/structural_auto_iteration_real.yaml`
+  - `screening_only: true`
+  - `deploy_after_trial: false`
+
+### 16.3 Phase 3-1 screening-only 现在会产出什么
+- 仍然产出：
+  - `trial_spec.json`
+  - `trial_state.json`
+  - `trial_summary.json`
+  - `folds/<fold_id>_summary.json`
+  - `trial_registry.json`
+  - `leaderboards/*`
+  - `auto_iteration_report.json`
+- 默认不再产出：
+  - 每个 trial 的 deploy checkpoint
+  - 每个 trial 的额外 post-fold deploy artifact
+
+### 16.4 trial_state / summary / registry 的新语义
+- `status=done` 但 `checkpoint_path=null` 现在是合法状态，只要该 trial 的 artifact policy 为 screening-only。
+- Phase 3-1 状态文件新增 / 强化：
+  - `artifact_policy.mode`
+  - `artifact_policy.deploy_after_trial`
+  - `artifact_policy.checkpoint_expected`
+  - `artifact_policy.checkpoint_generated`
+  - `deploy.status`
+- resume 语义：
+  - `deploy_after_trial` trial 仍要求 checkpoint 存在，缺失则不视为可复用完成态。
+  - `screening_only` trial 则允许 `checkpoint_path=null` 并直接复用，不会重跑已完成 folds。
+
+### 16.5 下游 checkpoint 责任重分配
+- Phase 3-2 finalist materialization：
+  - 不再强制要求每个 Phase 3-1 finalist 都有 source checkpoint
+  - `source_checkpoint_path` 可以为空
+- Phase 3-2 final Optuna trial：
+  - 仍然自己训练并产出 trial checkpoint
+  - `best_by_finalist / best_overall / best_models` 仍然基于这些 Phase 3-2 trial checkpoint
+- Phase 4 / post-selection：
+  - 继续读取 final Optuna promoted `best_model_path`
+  - 不依赖每个 Phase 3-1 source trial 都先 deploy 一遍
+
+### 16.6 最小兼容性修复
+- `_load_phase3_trial_summary(...)` 现在按 `artifact_policy.checkpoint_expected` 判定 summary 是否完整：
+  - screening-only summary 可无 checkpoint
+  - deploy-mode summary 仍要求 checkpoint 可解析存在
+- `select_final_optuna_finalists(...)` 现在允许从 screening-only Phase 3-1 报告中选 finalist：
+  - `checkpoint_path` 可为空
+  - 若 source checkpoint 为空则不会报错
+  - 若明确给了 checkpoint path 但文件不存在，仍然报错

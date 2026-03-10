@@ -24,9 +24,28 @@
 ## Resume behavior
 
 - If `structural_specs_manifest.json` already exists, Phase 3-1 loads it and does **not** reshuffle.
-- If a trial already has a valid `trial_summary.json` + checkpoint, that trial is reused and skipped.
+- If a trial already has a valid `trial_summary.json`, that trial is reused and skipped.
+  - `deploy_after_trial` mode still requires a resolvable checkpoint.
+  - `screening_only` mode treats `checkpoint_path=null` as a valid completed trial.
 - If a trial only partially finished folds, restart reuses completed fold summaries and only fills the missing folds.
 - Final Optuna aggregate trial directories reuse existing `trial_summary.json`; seed subruns keep fold-level summaries in their own subdirectories.
+
+## Screening-only contract
+
+- Phase 3-1 now supports an explicit per-trial artifact policy:
+  - `auto_iteration.trial_artifacts.screening_only`
+  - `auto_iteration.trial_artifacts.deploy_after_trial`
+- In screening-only mode, Phase 3-1 still runs full CV folds, aggregates `val_score / val_sharpe / total_return`, writes leaderboard / registry / summary, and performs the same champion-finalist selection.
+- In screening-only mode, Phase 3-1 does **not** do the extra post-fold deploy training and does **not** require `checkpoint_path` for a completed trial.
+- `trial_state.json`, `trial_summary.json`, and `trial_registry.json` now treat `status=done` + `checkpoint_path=null` as a legal screening result, with extra fields:
+  - `artifact_policy.mode`
+  - `artifact_policy.checkpoint_expected`
+  - `artifact_policy.checkpoint_generated`
+  - `deploy.status=skipped`
+- Checkpoint responsibility is now narrower:
+  - Phase 3-1 source trials may finish without checkpoints
+  - Phase 3-2 final Optuna trials still produce their own checkpoints
+  - final promoted models / post-selection paths consume those narrower Phase 3-2 artifacts rather than requiring every Phase 3-1 trial to deploy once
 
 ## SB3-first launch
 
@@ -128,6 +147,28 @@
 - Only **one** PatchTST+PPO structural spec failed:
   - `structural_id=6`
 - The other PatchTST+PPO structural specs completed successfully in the original SB3-first run.
+
+## Diffusion resume reinterpretation
+
+- For the later diffusion Phase 3-1 state under the same run `20260308-120421`, the raw snapshot:
+  - `3 done`
+  - `3 failed`
+  - `30 pending`
+- should now be read using the new progressive semantics as:
+  - `3 done`
+  - `1 failed_retryable`
+    - `Mamba-DeepSets-EntmaxHard / idql / structural_id=1`
+    - reason: `cuda_oom`
+    - resume action: rerun once with the explicit `idql` batch-size fallback
+  - `2 failed`
+    - `PatchTST-Attn-EntmaxHard / diffusion_ql / structural_id=1`
+    - `PatchTST-Attn-EntmaxHard / idql / structural_id=1`
+    - reason: `cuda_invalid_config`
+    - resume action: do not auto-retry
+  - `12 pending_unscheduled`
+    - all `sid=2/3` diffusion slots remain materialized but are waiting for stage1 to close cleanly
+  - `18 dropped_by_progressive_schedule`
+    - all `sid=4/5/6` diffusion slots are manifest-preserved audit slots and are never runnable under the current progressive cap
 
 ## Diffusion status
 

@@ -26,6 +26,75 @@
   - `folds/<fold_id>_summary.json`
 - Unexecuted specs remain in the manifest / registry but are simply not scheduled.
 
+## Runner semantics
+
+- Diffusion Phase 3-1 is now `continue-on-failure`:
+  - any single diffusion trial exception is isolated at the trial level
+  - the parent process records the failure into `trial_state.json` / `trial_registry.json`
+  - the remaining diffusion trials keep running
+- Failure metadata is now explicit:
+  - `failure_type` (`cuda_oom`, `cuda_invalid_config`, generic exception, etc.)
+  - `failure_stage` (`stage1` / `stage2` / `stage3`)
+  - `failure_context.group_key`
+  - `failure_context.algorithm`
+  - `failure_context.structural_id`
+
+## Registry / status semantics
+
+- Diffusion trial raw `status` still records the terminal/runtime state:
+  - `pending`, `running`, `done`, `failed`, `pruned`
+- `trial_state.json` and `trial_registry.json` now also carry schedule semantics:
+  - `status_semantic=pending_scheduled`
+  - `status_semantic=pending_unscheduled`
+  - `status_semantic=dropped_by_progressive_schedule`
+  - `status_semantic=failed_retryable` (for retry-eligible OOM only)
+- `progressive_schedule.disposition` clarifies why a non-terminal slot exists:
+  - `scheduled`
+  - `unscheduled`
+  - `dropped`
+- Typical interpretations:
+  - `pending_scheduled`: already in the active progressive execution set
+  - `pending_unscheduled`: materialized in the manifest but waiting for a future progressive decision
+  - `dropped_by_progressive_schedule`: materialized for auditability, but no longer runnable under the current progressive outcome
+
+## OOM fallback
+
+- The benchmark/default diffusion config is unchanged.
+- Automatic OOM fallback is intentionally narrow:
+  - only `idql`
+  - only the heavy `Mamba + IDQL` family
+  - `diffusion_ql` is not downscaled by this rule
+- Automatic retry budget:
+  - at most `1` automatic retry per trial
+- Current fallback ladder:
+  - first eligible downshift: `batch_size 128 -> 64`
+  - if a future base config already starts below that, the next predefined step is `64 -> 32`
+- Fallback tracing is explicit in state / summary:
+  - `retry`
+  - `oom_fallback`
+  - `fallback_used`
+  - `fallback_level`
+  - `original_training_config`
+  - `resolved_training_config`
+  - `fallback_history`
+
+## PatchTST invalid-config handling
+
+- `CUDA invalid configuration argument` is now classified separately as `failure_type=cuda_invalid_config`.
+- These trials are isolated and marked failed.
+- They are not blindly retried via the OOM fallback path.
+
+## Resume rule
+
+- Resume keeps the same `run_id`.
+- `done` trials with a valid summary/checkpoint are reused and never rerun.
+- Diffusion `failed` trials are resumed only when they are retry-eligible OOM cases with retry budget remaining.
+- Terminal failures such as `cuda_invalid_config` stay failed and are skipped on resume.
+- These changes do not alter:
+  - manifest generation
+  - SB3 result handling
+  - Phase 3-2 / Final Optuna logic
+
 ## Current active roster budget
 
 - Active diffusion variants:
