@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -9,12 +10,16 @@ from src.train import (
     MatrixVariant,
     PHASE3_FINAL_OPTUNA_HARD_FILTER_OBJECTIVE_PENALTY,
     PromotionHardFilters,
+    _Phase3FinalOptunaCudaOOM,
+    _phase3_build_final_optuna_failure_record,
     _load_optuna_module,
     _phase3_final_optuna_score_payload,
     _phase3_optuna_categorical,
     _phase3_final_optuna_fold_prune_decision,
+    _normalize_final_optuna_trial_summary_payload,
     _phase3_resolve_patchtst_legal_sampling_space,
     _phase3_sample_temporal_override,
+    _resolve_phase3_final_optuna_max_trials_per_model,
     _resolve_phase3_final_optuna_sampler_and_pruner,
     _phase3_validate_patchtst_trial_config,
     _assert_finalists_use_phase3_roster,
@@ -732,6 +737,64 @@ def test_build_final_optuna_trial_specs_keeps_base_candidate_in_dry_run() -> Non
     assert specs[0]["mapping"]["logit_scale"] == 5.0
 
 
+def test_resolve_phase3_final_optuna_max_trials_per_model_prefers_configured_cap() -> None:
+    assert _resolve_phase3_final_optuna_max_trials_per_model(
+        search_cfg={"max_trials_per_model": 15, "dry_run_max_trials_per_model": 1},
+        dry_run=False,
+    ) == 15
+    assert _resolve_phase3_final_optuna_max_trials_per_model(
+        search_cfg={"max_trials_per_model": 15, "dry_run_max_trials_per_model": 1},
+        dry_run=True,
+    ) == 1
+
+
+def test_normalize_final_optuna_trial_summary_payload_accepts_screening_only_without_checkpoint(
+    tmp_path: Path,
+) -> None:
+    payload = {
+        "trial_id": 1,
+        "checkpoint_path": None,
+        "val_score": -1.23,
+        "artifact_policy": {
+            "mode": "screening_only",
+            "deploy_after_trial": False,
+            "checkpoint_expected": False,
+            "checkpoint_generated": False,
+        },
+    }
+
+    normalized = _normalize_final_optuna_trial_summary_payload(
+        trial_dir=tmp_path,
+        payload=payload,
+    )
+
+    assert normalized is not None
+    assert normalized["checkpoint_path"] is None
+    assert normalized["val_score"] == pytest.approx(-1.23)
+
+
+def test_normalize_final_optuna_trial_summary_payload_rejects_missing_expected_checkpoint(
+    tmp_path: Path,
+) -> None:
+    payload = {
+        "trial_id": 1,
+        "checkpoint_path": "missing.pt",
+        "artifact_policy": {
+            "mode": "best_trial_deploy",
+            "deploy_after_trial": False,
+            "checkpoint_expected": True,
+            "checkpoint_generated": True,
+        },
+    }
+
+    normalized = _normalize_final_optuna_trial_summary_payload(
+        trial_dir=tmp_path,
+        payload=payload,
+    )
+
+    assert normalized is None
+
+
 def test_phase3_validate_patchtst_trial_config_rejects_patch_len_above_lookback() -> None:
     valid, reason, details = _phase3_validate_patchtst_trial_config(
         lookback=12,
@@ -952,6 +1015,96 @@ def test_resolve_phase3_final_optuna_sampler_and_pruner_builds_tpe_study_compone
 
     assert study.sampler.__class__.__name__ == "TPESampler"
     assert study.pruner.__class__.__name__ == "HyperbandPruner"
+
+
+def test_phase3_build_final_optuna_failure_record_captures_cuda_oom_metadata(tmp_path: Path) -> None:
+    finalist = FinalistCandidate(
+        group="diffusion",
+        rank=1,
+        variant=MatrixVariant("Mamba", "DeepSets", "EntmaxHard"),
+        algorithm="diffusion_ql",
+        seed=11,
+        structural_id=3,
+        logit_scale=5.0,
+        cash_scale=1.0,
+        topk=15,
+        val_sharpe=1.2,
+        total_return=0.03,
+        model_overrides={},
+        checkpoint_path=None,
+    )
+    trial_dir = tmp_path / "trial_1"
+    seed_dir = trial_dir / "seed_1_111"
+    seed_dir.mkdir(parents=True)
+    (seed_dir / "trial_state.json").write_text(
+        json.dumps(
+            {
+                "status": "failed",
+                "failure_stage": "stage2",
+                "failure_context": {
+                    "stage": "stage2",
+                    "algorithm": "diffusion_ql",
+                    "structural_id": 101,
+                },
+                "folds": {
+                    "fold_1": {"status": "done"},
+                    "fold_2": {"status": "running"},
+                    "fold_3": {"status": "pending"},
+                },
+            },
+        ),
+        encoding="utf-8",
+    )
+
+    failure_record = _phase3_build_final_optuna_failure_record(
+        finalist=finalist,
+        run_id="run_x",
+        trial_id=1,
+        optuna_trial_number=0,
+        trial_dir=trial_dir,
+        logit_scale=5.0,
+        cash_scale=1.0,
+        topk=15,
+        lookback=8,
+        rl_override={"learning_rate": 3e-4},
+        temporal_override={"d_model": 128},
+        mixer_override={"hidden_dim": 64},
+        trial_rl_cfg={"diffusion_ql": {"batch_size": 128, "epochs": 10}},
+        exc=RuntimeError("CUDA out of memory. Tried to allocate 512.00 MiB."),
+        seed_index=1,
+        run_seed=111,
+        run_structural_id=101,
+        seed_dir=seed_dir,
+    )
+
+    assert failure_record["failure_type"] == "cuda_oom"
+    assert failure_record["failure_stage"] == "stage2"
+    assert failure_record["resource_config"]["batch_size"] == 128
+    assert failure_record["seed_progress"]["seed"] == 111
+    assert failure_record["seed_progress"]["fold_progress"]["counts"]["done"] == 1
+    assert failure_record["seed_progress"]["fold_progress"]["current_fold_id"] == "fold_2"
+    assert failure_record["failure_context"]["seed_failure_context"]["stage"] == "stage2"
+
+
+def test_phase3_final_optuna_cuda_oom_catch_marks_fail_and_continues() -> None:
+    optuna = _load_optuna_module()
+    study = optuna.create_study(direction="minimize")
+
+    def objective(trial: object) -> float:
+        trial_number = int(getattr(trial, "number"))
+        if trial_number == 0:
+            raise _Phase3FinalOptunaCudaOOM("RuntimeError: CUDA out of memory")
+        return 0.25
+
+    study.optimize(
+        objective,
+        n_trials=2,
+        catch=(_Phase3FinalOptunaCudaOOM,),
+        show_progress_bar=False,
+    )
+
+    assert [trial.state.name for trial in study.trials[:2]] == ["FAIL", "COMPLETE"]
+    assert study.best_value == pytest.approx(0.25)
 
 
 def test_phase3_final_optuna_fold_prune_decision_reports_and_prunes_via_trial_should_prune() -> None:

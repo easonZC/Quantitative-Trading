@@ -31,7 +31,7 @@ model:
     encoder_impl: mamba_ssm
 
 search:
-  max_trials_per_model: 20
+  max_trials_per_model: 15
   dry_run_max_trials_per_model: 1
 
   logit_scales: [0.5, 1.0, 2.0]
@@ -58,10 +58,10 @@ search:
     d_model: [64, 128]
     d_conv: [2, 4]
     n_layers: [2, 4, 6]
-    dropout: [0.05, 0.15, 0.25]
+    dropout: [0.05, 0.10, 0.15]
 
   patchtst:
-    patch_len: [4, 8, 12, 16]
+    patch_len: [4, 8, 12, 16, 24]
     stride_ratio: [0.25, 0.5]
     d_model: [64, 128]
     n_heads_by_d_model:
@@ -111,7 +111,7 @@ search:
       batch_size: [128]
       hidden_dim: [64]
       diffusion_steps: [4]
-      reward_weight: [0.5, 1.0, 1.5]
+      reward_weight: [1.0, 1.5]
       weight_decay: [0.0, 0.0001]
       gamma: [0.97, 0.99]
       tau: [0.005, 0.01]
@@ -147,7 +147,7 @@ rl:
 
   sac:
     dry_run_timesteps: 48
-    total_timesteps: 30000
+    total_timesteps: 40000
     learning_rate: 0.0003
     buffer_size: 512
     learning_starts: 4

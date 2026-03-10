@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import copy
 import fcntl
+import gc
 import hashlib
 import itertools
 import json
@@ -727,6 +728,205 @@ def _classify_phase3_failure(
     }
 
 
+def _phase3_fold_sort_key(fold_id: Any) -> tuple[int, str]:
+    text = str(fold_id)
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if digits:
+        return int(digits), text
+    return sys.maxsize, text
+
+
+def _summarize_phase3_fold_progress(
+    *,
+    state_payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    folds_payload = (
+        copy.deepcopy(dict(state_payload.get("folds", {})))
+        if isinstance(state_payload, dict)
+        else {}
+    )
+    counts = {
+        "pending": 0,
+        "running": 0,
+        "done": 0,
+        "failed": 0,
+        "pruned": 0,
+        "skipped": 0,
+    }
+    current_fold_id: str | None = None
+    current_fold_status: str | None = None
+    completed_fold_ids: list[str] = []
+    last_seen_fold_id: str | None = None
+    last_seen_fold_status: str | None = None
+    for fold_id, fold_payload_raw in sorted(folds_payload.items(), key=lambda item: _phase3_fold_sort_key(item[0])):
+        fold_payload = dict(fold_payload_raw) if isinstance(fold_payload_raw, dict) else {}
+        fold_status = _normalize_phase3_trial_status(fold_payload.get("status"))
+        counts.setdefault(fold_status, 0)
+        counts[fold_status] = int(counts.get(fold_status, 0)) + 1
+        if fold_status == "done":
+            completed_fold_ids.append(str(fold_id))
+        if fold_status == "running":
+            current_fold_id = str(fold_id)
+            current_fold_status = str(fold_status)
+        elif fold_status in {"done", "failed", "pruned", "skipped"}:
+            last_seen_fold_id = str(fold_id)
+            last_seen_fold_status = str(fold_status)
+    if current_fold_id is None:
+        current_fold_id = last_seen_fold_id
+        current_fold_status = last_seen_fold_status
+    return {
+        "total_folds": int(len(folds_payload)),
+        "counts": counts,
+        "completed_fold_ids": completed_fold_ids,
+        "current_fold_id": current_fold_id,
+        "current_fold_status": current_fold_status,
+    }
+
+
+def _phase3_final_optuna_resource_config(
+    *,
+    algorithm: str,
+    trial_rl_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    normalized_algorithm = _normalize_algorithm_name(algorithm)
+    algo_cfg = dict(trial_rl_cfg.get(normalized_algorithm, {}))
+    payload: dict[str, Any] = {
+        "algorithm": str(normalized_algorithm),
+    }
+    resource_keys = (
+        "batch_size",
+        "epochs",
+        "hidden_dim",
+        "diffusion_steps",
+        "buffer_size",
+        "learning_starts",
+        "n_steps",
+        "train_freq",
+        "gradient_steps",
+        "utd_ratio",
+    )
+    for key in resource_keys:
+        value = algo_cfg.get(key)
+        if value is None:
+            continue
+        if isinstance(value, (bool, int, float, str)):
+            payload[str(key)] = value
+        else:
+            payload[str(key)] = str(value)
+    return payload
+
+
+def _phase3_build_final_optuna_failure_record(
+    *,
+    finalist: FinalistCandidate,
+    run_id: str,
+    trial_id: int,
+    optuna_trial_number: int,
+    trial_dir: Path,
+    logit_scale: float,
+    cash_scale: float,
+    topk: int | None,
+    lookback: int,
+    rl_override: dict[str, Any],
+    temporal_override: dict[str, Any],
+    mixer_override: dict[str, Any],
+    trial_rl_cfg: dict[str, Any],
+    exc: BaseException,
+    seed_index: int | None = None,
+    run_seed: int | None = None,
+    run_structural_id: int | None = None,
+    seed_dir: Path | None = None,
+) -> dict[str, Any]:
+    failure_payload = _classify_phase3_failure(exc=exc)
+    seed_state_payload = (
+        _load_json_payload(_phase3_trial_state_path(seed_dir))
+        if seed_dir is not None
+        else None
+    )
+    seed_state = dict(seed_state_payload) if isinstance(seed_state_payload, dict) else {}
+    fold_progress = _summarize_phase3_fold_progress(state_payload=seed_state)
+    resource_config = _phase3_final_optuna_resource_config(
+        algorithm=finalist.algorithm,
+        trial_rl_cfg=trial_rl_cfg,
+    )
+    failure_stage = _to_optional_str(seed_state.get("failure_stage")) or "final_optuna_objective"
+    seed_progress = {
+        "seed_index": None if seed_index is None else int(seed_index),
+        "seed": None if run_seed is None else int(run_seed),
+        "structural_id": None if run_structural_id is None else int(run_structural_id),
+        "trial_dir": None if seed_dir is None else str(seed_dir),
+        "trial_status": _normalize_phase3_trial_status(seed_state.get("status")),
+        "fold_progress": fold_progress,
+    }
+    failure_context = {
+        "stage": str(failure_stage),
+        "group": str(finalist.group),
+        "finalist_id": str(finalist.finalist_id),
+        "algorithm": str(finalist.algorithm),
+        "variant": str(finalist.variant.signature),
+        "trial_id": int(trial_id),
+        "optuna_trial_number": int(optuna_trial_number),
+        "exception_class": str(failure_payload["exception_class"]),
+        "exception_message": str(failure_payload["exception_message"]),
+        "seed_progress": seed_progress,
+        "resource_config": copy.deepcopy(resource_config),
+    }
+    nested_failure_context = copy.deepcopy(dict(seed_state.get("failure_context", {}) or {}))
+    if nested_failure_context:
+        failure_context["seed_failure_context"] = nested_failure_context
+    return {
+        "manifest_version": 1,
+        "stage_name": "Phase3 final_optuna_tuning",
+        "run_id": str(run_id),
+        "finalist_id": str(finalist.finalist_id),
+        "group": str(finalist.group),
+        "group_rank": int(finalist.rank),
+        "trial_id": int(trial_id),
+        "optuna_trial_number": int(optuna_trial_number),
+        "variant": str(finalist.variant.signature),
+        "algorithm": str(finalist.algorithm),
+        "logit_scale": float(logit_scale),
+        "cash_scale": float(cash_scale),
+        "topk": None if topk is None else int(topk),
+        "lookback": int(lookback),
+        "rl_overrides": copy.deepcopy(dict(rl_override)),
+        "temporal_override": copy.deepcopy(dict(temporal_override)),
+        "mixer_override": copy.deepcopy(dict(mixer_override)),
+        "status": "failed",
+        "failure_type": str(failure_payload["failure_type"]),
+        "failure_stage": str(failure_stage),
+        "last_error": f"{failure_payload['exception_class']}: {failure_payload['exception_message']}",
+        "failure_context": failure_context,
+        "resource_config": resource_config,
+        "seed_progress": seed_progress,
+    }
+
+
+def _maybe_release_cuda_cache(device: Any | None = None) -> None:
+    try:
+        import torch
+    except Exception:
+        return
+    if device is not None:
+        device_type = str(getattr(device, "type", device)).strip().lower()
+        if not device_type.startswith("cuda"):
+            return
+    elif not torch.cuda.is_available():
+        return
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _phase3_fail_safe_cuda_cleanup(device: Any | None = None) -> None:
+    _maybe_release_cuda_cache(device=device)
+    try:
+        gc.collect()
+    except Exception:
+        pass
+
+
 def _resolve_phase3_trial_status_semantic(
     *,
     status: Any,
@@ -1143,6 +1343,29 @@ def _load_phase3_trial_summary(
     )
 
 
+def _normalize_final_optuna_trial_summary_payload(
+    *,
+    trial_dir: Path,
+    payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    artifact_policy = dict(payload.get("artifact_policy", {}) or {})
+    checkpoint_value = payload.get("checkpoint_path")
+    checkpoint_expected = bool(
+        artifact_policy.get(
+            "checkpoint_expected",
+            checkpoint_value not in {None, ""},
+        ),
+    )
+    checkpoint_path = _resolve_optional_existing_path(checkpoint_value, base_dir=trial_dir)
+    if checkpoint_value not in {None, ""} and checkpoint_path is None and checkpoint_expected:
+        return None
+    if checkpoint_value in {None, ""} and checkpoint_expected:
+        return None
+    normalized = dict(payload)
+    normalized["checkpoint_path"] = _serialize_optional_path(checkpoint_path)
+    return normalized
+
+
 def _write_phase3_fold_summary(
     *,
     run_dir: Path,
@@ -1521,7 +1744,7 @@ class FinalOptunaTrialResult:
     mixer_override: dict[str, Any]
     val_sharpe: float
     total_return: float
-    checkpoint_path: Path
+    checkpoint_path: Path | None
     metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
     metrics_agg: dict[str, Any] = field(default_factory=dict)
     val_score: float = 0.0
@@ -1531,6 +1754,10 @@ class _Phase3FoldPruned(RuntimeError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = str(reason)
+
+
+class _Phase3FinalOptunaCudaOOM(RuntimeError):
+    """Internal Optuna catch wrapper for CUDA OOM final-tuning failures."""
 
 
 Phase3TrialSummary = tuple[
@@ -10114,6 +10341,8 @@ def _run_single_diffusion_trial(
             }
 
         _update_phase3_trial_state(run_dir, _mutator)
+        if str(failure_payload["failure_type"]) == "cuda_oom":
+            _phase3_fail_safe_cuda_cleanup(device=device)
 
     def _run_diffusion_attempt(
         *,
@@ -12719,6 +12948,15 @@ def _assert_promoted_models_policy_loadable(
         if dataset_holder is not None:
             dataset_holder.cleanup()
 
+def _resolve_phase3_final_optuna_max_trials_per_model(
+    *,
+    search_cfg: dict[str, Any],
+    dry_run: bool,
+) -> int:
+    max_key = "dry_run_max_trials_per_model" if dry_run else "max_trials_per_model"
+    max_trials = int(search_cfg.get(max_key, 1 if dry_run else 6))
+    return max(1, max_trials)
+
 
 def build_final_optuna_trial_specs(
     finalist: FinalistCandidate,
@@ -12849,10 +13087,10 @@ def build_final_optuna_trial_specs(
         if values:
             rl_choices[key] = values
 
-    max_key = "dry_run_max_trials_per_model" if dry_run else "max_trials_per_model"
-    max_trials = int(search_cfg.get(max_key, 1 if dry_run else 6))
-    if max_trials < 1:
-        max_trials = 1
+    max_trials = _resolve_phase3_final_optuna_max_trials_per_model(
+        search_cfg=search_cfg,
+        dry_run=dry_run,
+    )
 
     specs: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -13930,6 +14168,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "status": "pending",
             "checkpoint_path": None,
             "last_error": None,
+            "failure_type": None,
+            "failure_stage": None,
+            "failure_context": None,
+            "artifact_policy": {
+                "mode": "screening_only",
+                "deploy_after_trial": False,
+                "checkpoint_expected": False,
+                "checkpoint_generated": False,
+            },
             "seed_runs": {},
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
         }
@@ -13962,17 +14209,10 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         payload = _load_json_payload(_finalist_trial_summary_path(trial_dir))
         if not isinstance(payload, dict):
             return None
-        checkpoint_raw = payload.get("checkpoint_path")
-        if checkpoint_raw in {None, ""}:
-            return None
-        checkpoint_path = Path(str(checkpoint_raw))
-        if not checkpoint_path.is_absolute():
-            checkpoint_path = trial_dir / checkpoint_path
-        if not checkpoint_path.exists():
-            return None
-        normalized = dict(payload)
-        normalized["checkpoint_path"] = str(checkpoint_path)
-        return normalized
+        return _normalize_final_optuna_trial_summary_payload(
+            trial_dir=trial_dir,
+            payload=payload,
+        )
 
     def _result_from_finalist_trial_summary(
         *,
@@ -14016,6 +14256,10 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "final_optuna_objective_hard_filter_reason",
             objective_payload.get("hard_filter_reason"),
         )
+        checkpoint_value = payload.get("checkpoint_path")
+        checkpoint_path = None
+        if checkpoint_value not in {None, ""}:
+            checkpoint_path = Path(str(checkpoint_value))
         return FinalOptunaTrialResult(
             finalist=finalist,
             trial_id=int(payload.get("trial_id", 0)),
@@ -14035,7 +14279,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             mixer_override=copy.deepcopy(dict(payload.get("mixer_override", {}))),
             val_sharpe=float(payload.get("val_sharpe", 0.0)),
             total_return=float(payload.get("total_return", 0.0)),
-            checkpoint_path=Path(str(payload["checkpoint_path"])),
+            checkpoint_path=checkpoint_path,
             metrics_by_fold=copy.deepcopy(list(payload.get("metrics_by_fold", []))),
             metrics_agg=metrics_agg,
             val_score=float(objective_payload.get("score", payload.get("val_score", 0.0))),
@@ -14071,6 +14315,17 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         "trial_summary_path": str(_finalist_trial_summary_path(trial_dir)),
                         "checkpoint_path": state_dict.get("checkpoint_path"),
                         "last_error": state_dict.get("last_error"),
+                        "failure_type": state_dict.get("failure_type", summary_dict.get("failure_type")),
+                        "failure_stage": state_dict.get("failure_stage", summary_dict.get("failure_stage")),
+                        "failure_context": copy.deepcopy(
+                            dict(
+                                state_dict.get(
+                                    "failure_context",
+                                    summary_dict.get("failure_context", {}),
+                                )
+                                or {},
+                            ),
+                        ),
                         "lookback": spec_dict.get("env", {}).get("lookback")
                         if isinstance(spec_dict.get("env"), dict)
                         else None,
@@ -14089,6 +14344,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         "env": copy.deepcopy(dict(spec_dict.get("env", {}))),
                         "rl": copy.deepcopy(dict(spec_dict.get("rl", {}))),
                         "seed_runs": copy.deepcopy(dict(state_dict.get("seed_runs", {}))),
+                        "artifact_policy": copy.deepcopy(
+                            dict(
+                                state_dict.get(
+                                    "artifact_policy",
+                                    summary_dict.get("artifact_policy", {}),
+                                )
+                                or {},
+                            ),
+                        ),
                         "metrics_agg": copy.deepcopy(dict(summary_dict.get("metrics_agg", {}))),
                         "val_score": summary_dict.get("val_score"),
                         "objective": copy.deepcopy(dict(summary_dict.get("objective", {})))
@@ -14134,6 +14398,175 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 ),
             )
         return items
+
+    def _finalist_best_trial_deploy_dir(finalist: FinalistCandidate, trial_id: int) -> Path:
+        return _finalist_trial_dir(finalist, trial_id) / "best_trial_deploy"
+
+    def _materialize_final_optuna_best_trial_checkpoint(
+        result: FinalOptunaTrialResult,
+    ) -> FinalOptunaTrialResult:
+        if result.checkpoint_path is not None and result.checkpoint_path.exists():
+            return result
+
+        trial_dir = _finalist_trial_dir(result.finalist, result.trial_id)
+        deploy_run_dir = _finalist_best_trial_deploy_dir(result.finalist, result.trial_id)
+        deploy_env_cfg = copy.deepcopy(env_cfg_for_dataset)
+        deploy_env_cfg["lookback"] = max(
+            int(deploy_env_cfg.get("lookback", result.lookback)),
+            int(result.lookback),
+        )
+        if bool(deploy_env_cfg.get("use_tiny_data", True)):
+            deploy_env_cfg["tiny_days"] = max(
+                int(deploy_env_cfg.get("tiny_days", deploy_env_cfg["lookback"] + 4)),
+                int(deploy_env_cfg["lookback"]) + 4,
+            )
+        deploy_tiny_paths, deploy_dataset_holder = _resolve_dataset_paths(
+            deploy_env_cfg,
+            prefix=f"final_optuna_best_trial_{_safe_slug(result.finalist.finalist_id)}_",
+        )
+        try:
+            trial_model_cfg = _apply_structural_overrides(
+                base_model_cfg=model_cfg,
+                variant=result.finalist.variant,
+                temporal_override=copy.deepcopy(dict(result.temporal_override)),
+                mixer_override=copy.deepcopy(dict(result.mixer_override)),
+            )
+            trial_env_cfg = copy.deepcopy(env_cfg)
+            trial_env_cfg.update(
+                {
+                    "lookback": int(result.lookback),
+                    "band_weight": float(result.band_weight),
+                    "band_notional": float(result.band_notional),
+                    "min_trade_notional": float(result.min_trade_notional),
+                    "min_weight": float(result.min_weight),
+                },
+            )
+            if bool(trial_env_cfg.get("use_tiny_data", True)):
+                trial_env_cfg["tiny_days"] = int(deploy_env_cfg["tiny_days"])
+            trial_rl_cfg = copy.deepcopy(rl_cfg)
+            algo_cfg = dict(trial_rl_cfg.get(result.finalist.algorithm, {}))
+            algo_cfg.update(dict(result.rl_overrides))
+            trial_rl_cfg[result.finalist.algorithm] = algo_cfg
+            print(
+                "FINAL_OPTUNA_BEST_TRIAL_DEPLOY_START "
+                f"finalist={result.finalist.finalist_id} "
+                f"trial_id={int(result.trial_id)} "
+                f"algorithm={result.finalist.algorithm} "
+                f"deploy_run_dir={deploy_run_dir}",
+                flush=True,
+            )
+            if _is_diffusion_algorithm(result.finalist.algorithm):
+                (
+                    _deploy_val_sharpe,
+                    _deploy_total_return,
+                    checkpoint_path,
+                    _deploy_metrics_by_fold,
+                    _deploy_metrics_agg,
+                    _deploy_val_score,
+                ) = _run_single_diffusion_trial(
+                    variant=result.finalist.variant,
+                    algorithm=result.finalist.algorithm,
+                    seed=int(result.seed),
+                    structural_id=int(result.trial_id),
+                    logit_scale=float(result.logit_scale),
+                    cash_scale=float(result.cash_scale),
+                    topk=result.topk,
+                    validation_folds=[],
+                    env_cfg=trial_env_cfg,
+                    model_cfg=trial_model_cfg,
+                    rl_cfg=trial_rl_cfg,
+                    tiny_paths=deploy_tiny_paths,
+                    run_dir=deploy_run_dir,
+                    dry_run=dry_run,
+                    deploy_after_trial=True,
+                )
+            else:
+                (
+                    _deploy_val_sharpe,
+                    _deploy_total_return,
+                    checkpoint_path,
+                    _deploy_metrics_by_fold,
+                    _deploy_metrics_agg,
+                    _deploy_val_score,
+                ) = _run_single_structural_sb3_trial(
+                    variant=result.finalist.variant,
+                    algorithm=result.finalist.algorithm,
+                    seed=int(result.seed),
+                    structural_id=int(result.trial_id),
+                    logit_scale=float(result.logit_scale),
+                    cash_scale=float(result.cash_scale),
+                    topk=result.topk,
+                    validation_folds=[],
+                    env_cfg=trial_env_cfg,
+                    model_cfg=trial_model_cfg,
+                    rl_cfg=trial_rl_cfg,
+                    tiny_paths=deploy_tiny_paths,
+                    run_dir=deploy_run_dir,
+                    dry_run=dry_run,
+                    deploy_after_trial=True,
+                )
+        finally:
+            if deploy_dataset_holder is not None:
+                deploy_dataset_holder.cleanup()
+
+        if checkpoint_path is None:
+            raise RuntimeError(
+                "Best-trial deploy did not produce a checkpoint: "
+                f"finalist={result.finalist.finalist_id} trial_id={int(result.trial_id)}",
+            )
+
+        deploy_artifact = {
+            "status": "done",
+            "checkpoint_path": str(checkpoint_path),
+            "run_dir": str(deploy_run_dir),
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        summary_payload = _load_json_payload(_finalist_trial_summary_path(trial_dir))
+        summary_dict = dict(summary_payload) if isinstance(summary_payload, dict) else {}
+        summary_dict.update(
+            {
+                "checkpoint_path": str(checkpoint_path),
+                "artifact_policy": {
+                    "mode": "best_trial_deploy",
+                    "deploy_after_trial": False,
+                    "checkpoint_expected": True,
+                    "checkpoint_generated": True,
+                },
+                "deploy_artifact": copy.deepcopy(deploy_artifact),
+            },
+        )
+        _write_json_atomic(_finalist_trial_summary_path(trial_dir), summary_dict)
+        _update_finalist_trial_state(
+            trial_dir,
+            lambda state, checkpoint_path=checkpoint_path, deploy_artifact=copy.deepcopy(deploy_artifact): {
+                **state,
+                "status": "done",
+                "checkpoint_path": str(checkpoint_path),
+                "last_error": None,
+                "failure_type": None,
+                "failure_stage": None,
+                "failure_context": None,
+                "artifact_policy": {
+                    **dict(state.get("artifact_policy", {})),
+                    "mode": "best_trial_deploy",
+                    "deploy_after_trial": False,
+                    "checkpoint_expected": True,
+                    "checkpoint_generated": True,
+                },
+                "deploy_artifact": copy.deepcopy(deploy_artifact),
+            },
+        )
+        updated_result = replace(result, checkpoint_path=checkpoint_path)
+        _store_final_result(updated_result)
+        _refresh_final_optuna_trial_registry()
+        print(
+            "FINAL_OPTUNA_BEST_TRIAL_DEPLOY_DONE "
+            f"finalist={result.finalist.finalist_id} "
+            f"trial_id={int(result.trial_id)} "
+            f"checkpoint_path={checkpoint_path}",
+            flush=True,
+        )
+        return updated_result
 
     def _build_final_seed_run_payload(
         *,
@@ -14185,19 +14618,23 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         f"gap_rule=median_sharpe_so_far<best_median_sharpe-0.2 after>={int(min_prune_folds)}folds",
         flush=True,
     )
+    final_optuna_max_trials = _resolve_phase3_final_optuna_max_trials_per_model(
+        search_cfg=search_cfg,
+        dry_run=dry_run,
+    )
+    print(
+        "FINAL_OPTUNA_SEARCH_CAP "
+        f"max_trials_per_model={int(final_optuna_max_trials)} "
+        f"dry_run={int(bool(dry_run))}",
+        flush=True,
+    )
     trial_registry_path = _refresh_final_optuna_trial_registry()
     try:
         if use_real_optuna:
             optuna = _load_optuna_module()
             sampler_seed = int(optuna_cfg.get("sampler_seed", seed))
             pruner_name = str(optuna_cfg.get("pruner", "hyperband")).strip().lower()
-            max_trials = int(
-                search_cfg.get(
-                    "dry_run_max_trials_per_model" if dry_run else "max_trials_per_model",
-                    1 if dry_run else 6,
-                ),
-            )
-            max_trials = max(1, max_trials)
+            max_trials = int(final_optuna_max_trials)
 
             for finalist_idx, finalist in enumerate(finalists, start=1):
                 structural_defaults = build_structural_trial_specs(
@@ -14459,11 +14896,33 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             )
                         _update_finalist_trial_state(
                             trial_dir,
-                            lambda state, ckpt=str(cached_result.checkpoint_path): {
+                            lambda state, ckpt=_serialize_optional_path(cached_result.checkpoint_path): {
                                 **state,
                                 "status": "done",
                                 "checkpoint_path": ckpt,
                                 "last_error": None,
+                                "failure_type": None,
+                                "failure_stage": None,
+                                "failure_context": None,
+                                "artifact_policy": {
+                                    **dict(state.get("artifact_policy", {})),
+                                    "mode": str(
+                                        dict(state.get("artifact_policy", {})).get(
+                                            "mode",
+                                            "best_trial_deploy"
+                                            if cached_result.checkpoint_path is not None
+                                            else "screening_only",
+                                        ),
+                                    ),
+                                    "deploy_after_trial": bool(
+                                        dict(state.get("artifact_policy", {})).get(
+                                            "deploy_after_trial",
+                                            False,
+                                        ),
+                                    ),
+                                    "checkpoint_expected": bool(cached_result.checkpoint_path is not None),
+                                    "checkpoint_generated": bool(cached_result.checkpoint_path is not None),
+                                },
                             },
                         )
                         _refresh_final_optuna_trial_registry()
@@ -14508,6 +14967,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             **state,
                             "status": "running",
                             "last_error": None,
+                            "failure_type": None,
+                            "failure_stage": None,
+                            "failure_context": None,
                         },
                     )
 
@@ -14522,6 +14984,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             min_completed_folds_before_prune=int(min_prune_folds),
                         )
 
+                    current_seed_index: int | None = None
+                    current_run_seed: int | None = None
+                    current_run_structural_id: int | None = None
+                    current_seed_dir: Path | None = None
+                    current_seed_key: str | None = None
                     try:
                         seed_run_payloads: list[dict[str, Any]] = []
                         sharpe_values: list[float] = []
@@ -14531,6 +14998,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             run_structural_id = int((trial_id * 100) + (seed_idx + 1))
                             seed_dir = trial_dir / f"seed_{seed_idx + 1}_{run_seed}"
                             seed_key = f"seed_{seed_idx + 1}"
+                            current_seed_index = int(seed_idx + 1)
+                            current_run_seed = int(run_seed)
+                            current_run_structural_id = int(run_structural_id)
+                            current_seed_dir = seed_dir
+                            current_seed_key = str(seed_key)
                             _update_finalist_trial_state(
                                 trial_dir,
                                 lambda state,
@@ -14577,6 +15049,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                                         tiny_paths=tiny_paths,
                                         run_dir=seed_dir,
                                         dry_run=dry_run,
+                                        deploy_after_trial=False,
                                         fold_prune_hook=_fold_prune_hook,
                                     )
                                 else:
@@ -14602,6 +15075,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                                         tiny_paths=tiny_paths,
                                         run_dir=seed_dir,
                                         dry_run=dry_run,
+                                        deploy_after_trial=False,
                                         fold_prune_hook=_fold_prune_hook,
                                     )
                             except _Phase3FoldPruned as fold_pruned_exc:
@@ -14656,7 +15130,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                                     "trial_dir": str(seed_dir),
                                     "val_sharpe": float(val_sharpe),
                                     "total_return": float(total_return),
-                                    "checkpoint_path": str(checkpoint_path),
+                                    "checkpoint_path": _serialize_optional_path(checkpoint_path),
                                     "metrics_by_fold": copy.deepcopy(list(metrics_by_fold)),
                                     "metrics_agg": copy.deepcopy(dict(metrics_agg)),
                                     "val_score": float(val_score),
@@ -14756,7 +15230,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             mixer_override=copy.deepcopy(mixer_override),
                             val_sharpe=agg_val_sharpe,
                             total_return=agg_total_return,
-                            checkpoint_path=Path(str(representative["checkpoint_path"])),
+                            checkpoint_path=(
+                                None
+                                if representative.get("checkpoint_path") in {None, ""}
+                                else Path(str(representative["checkpoint_path"]))
+                            ),
                             metrics_by_fold=copy.deepcopy(list(representative["metrics_by_fold"])),
                             metrics_agg=representative_metrics_agg,
                             val_score=float(aggregate_score),
@@ -14785,12 +15263,18 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             "mixer_override": copy.deepcopy(mixer_override),
                             "val_sharpe": float(agg_val_sharpe),
                             "total_return": float(agg_total_return),
-                            "checkpoint_path": str(result.checkpoint_path),
+                            "checkpoint_path": _serialize_optional_path(result.checkpoint_path),
                             "metrics_by_fold": copy.deepcopy(list(result.metrics_by_fold)),
                             "metrics_agg": copy.deepcopy(dict(result.metrics_agg)),
                             "val_score": float(aggregate_score),
                             "seed_runs": copy.deepcopy(seed_run_payloads),
                             "objective": copy.deepcopy(objective_payload),
+                            "artifact_policy": {
+                                "mode": "screening_only",
+                                "deploy_after_trial": False,
+                                "checkpoint_expected": False,
+                                "checkpoint_generated": False,
+                            },
                         }
                         _write_json_atomic(_finalist_trial_summary_path(trial_dir), summary_payload)
                         _update_finalist_trial_state(
@@ -14798,8 +15282,18 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             lambda state, checkpoint_path=result.checkpoint_path: {
                                 **state,
                                 "status": "done",
-                                "checkpoint_path": str(checkpoint_path),
+                                "checkpoint_path": _serialize_optional_path(checkpoint_path),
                                 "last_error": None,
+                                "failure_type": None,
+                                "failure_stage": None,
+                                "failure_context": None,
+                                "artifact_policy": {
+                                    **dict(state.get("artifact_policy", {})),
+                                    "mode": "screening_only",
+                                    "deploy_after_trial": False,
+                                    "checkpoint_expected": False,
+                                    "checkpoint_generated": False,
+                                },
                             },
                         )
                         _store_final_result(result)
@@ -14823,6 +15317,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             "FINAL_OPTUNA_TRIAL "
                             f"finalist={finalist.finalist_id} "
                             f"trial_id={trial_id} "
+                            "deploy_after_trial=0 "
                             f"logit_scale={logit_scale:.4f} "
                             f"cash_scale={cash_scale:.4f} "
                             f"topk={topk} "
@@ -14840,15 +15335,105 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     except optuna.TrialPruned:
                         raise
                     except Exception as exc:
-                        _update_finalist_trial_state(
+                        failure_record = _phase3_build_final_optuna_failure_record(
+                            finalist=finalist,
+                            run_id=str(run_id),
+                            trial_id=int(trial_id),
+                            optuna_trial_number=int(trial.number),
+                            trial_dir=trial_dir,
+                            logit_scale=float(logit_scale),
+                            cash_scale=float(cash_scale),
+                            topk=topk,
+                            lookback=int(lookback),
+                            rl_override=dict(rl_override),
+                            temporal_override=copy.deepcopy(temporal_override),
+                            mixer_override=copy.deepcopy(mixer_override),
+                            trial_rl_cfg=trial_rl_cfg,
+                            exc=exc,
+                            seed_index=current_seed_index,
+                            run_seed=current_run_seed,
+                            run_structural_id=current_run_structural_id,
+                            seed_dir=current_seed_dir,
+                        )
+                        updated_state = _update_finalist_trial_state(
                             trial_dir,
-                            lambda state, exc=exc: {
+                            lambda state,
+                            failure_record=copy.deepcopy(failure_record),
+                            current_seed_key=current_seed_key,
+                            current_seed_index=current_seed_index,
+                            current_run_seed=current_run_seed,
+                            current_run_structural_id=current_run_structural_id,
+                            current_seed_dir=current_seed_dir: {
                                 **state,
                                 "status": "failed",
-                                "last_error": str(exc),
+                                "checkpoint_path": None,
+                                "last_error": str(failure_record["last_error"]),
+                                "failure_type": str(failure_record["failure_type"]),
+                                "failure_stage": str(failure_record["failure_stage"]),
+                                "failure_context": copy.deepcopy(
+                                    dict(failure_record.get("failure_context", {}) or {}),
+                                ),
+                                "seed_runs": (
+                                    {
+                                        **dict(state.get("seed_runs", {})),
+                                        current_seed_key: _build_final_seed_run_payload(
+                                            seed_index=int(current_seed_index),
+                                            run_seed=int(current_run_seed),
+                                            structural_id=int(current_run_structural_id),
+                                            seed_dir=Path(str(current_seed_dir)),
+                                            status="failed",
+                                            last_error=str(failure_record["last_error"]),
+                                        ),
+                                    }
+                                    if (
+                                        current_seed_key is not None
+                                        and current_seed_index is not None
+                                        and current_run_seed is not None
+                                        and current_run_structural_id is not None
+                                        and current_seed_dir is not None
+                                    )
+                                    else dict(state.get("seed_runs", {}))
+                                ),
                             },
                         )
+                        failure_summary_payload = copy.deepcopy(failure_record)
+                        failure_summary_payload["seed_runs"] = copy.deepcopy(
+                            dict(updated_state.get("seed_runs", {})),
+                        )
+                        _write_json_atomic(_finalist_trial_summary_path(trial_dir), failure_summary_payload)
+                        trial.set_user_attr("failure_type", str(failure_record["failure_type"]))
+                        trial.set_user_attr("failure_stage", str(failure_record["failure_stage"]))
+                        trial.set_user_attr("phase3_algorithm", str(finalist.algorithm))
+                        trial.set_user_attr("phase3_variant", str(finalist.variant.signature))
+                        trial.set_user_attr("phase3_trial_id", int(trial_id))
+                        trial.set_user_attr("phase3_optuna_trial_number", int(trial.number))
+                        trial.set_user_attr(
+                            "phase3_seed_progress",
+                            copy.deepcopy(dict(failure_record.get("seed_progress", {}) or {})),
+                        )
+                        trial.set_user_attr(
+                            "phase3_resource_config",
+                            copy.deepcopy(dict(failure_record.get("resource_config", {}) or {})),
+                        )
+                        if "batch_size" in dict(failure_record.get("resource_config", {})):
+                            trial.set_user_attr(
+                                "phase3_batch_size",
+                                int(dict(failure_record["resource_config"])["batch_size"]),
+                            )
                         _refresh_final_optuna_trial_registry()
+                        if str(failure_record["failure_type"]) == "cuda_oom":
+                            _phase3_fail_safe_cuda_cleanup()
+                            print(
+                                "FINAL_OPTUNA_TRIAL_OOM "
+                                f"finalist={finalist.finalist_id} "
+                                f"trial_id={trial_id} "
+                                f"optuna_trial_number={int(trial.number)} "
+                                f"seed={current_run_seed} "
+                                f"batch_size={dict(failure_record.get('resource_config', {})).get('batch_size')} "
+                                f"last_error={failure_record['last_error']}",
+                                flush=True,
+                            )
+                            raise _Phase3FinalOptunaCudaOOM(str(failure_record["last_error"])) from exc
                         raise
 
                 if bool(optuna_cfg.get("enqueue_base_trial", True)):
@@ -15030,6 +15615,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     _objective,
                     n_trials=max_trials,
                     n_jobs=study_n_jobs,
+                    catch=(_Phase3FinalOptunaCudaOOM,),
                     show_progress_bar=False,
                 )
                 trial_registry_path = _refresh_final_optuna_trial_registry()
@@ -15088,11 +15674,30 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     _store_final_result(cached_result)
                     _update_finalist_trial_state(
                         trial_dir,
-                        lambda state, ckpt=str(cached_result.checkpoint_path): {
+                        lambda state, ckpt=_serialize_optional_path(cached_result.checkpoint_path): {
                             **state,
                             "status": "done",
                             "checkpoint_path": ckpt,
                             "last_error": None,
+                            "artifact_policy": {
+                                **dict(state.get("artifact_policy", {})),
+                                "mode": str(
+                                    dict(state.get("artifact_policy", {})).get(
+                                        "mode",
+                                        "best_trial_deploy"
+                                        if cached_result.checkpoint_path is not None
+                                        else "screening_only",
+                                    ),
+                                ),
+                                "deploy_after_trial": bool(
+                                    dict(state.get("artifact_policy", {})).get(
+                                        "deploy_after_trial",
+                                        False,
+                                    ),
+                                ),
+                                "checkpoint_expected": bool(cached_result.checkpoint_path is not None),
+                                "checkpoint_generated": bool(cached_result.checkpoint_path is not None),
+                            },
                         },
                     )
                     trial_registry_path = _refresh_final_optuna_trial_registry()
@@ -15172,6 +15777,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         tiny_paths=tiny_paths,
                         run_dir=seed_dir,
                         dry_run=dry_run,
+                        deploy_after_trial=False,
                     )
                 else:
                     (
@@ -15196,6 +15802,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         tiny_paths=tiny_paths,
                         run_dir=seed_dir,
                         dry_run=dry_run,
+                        deploy_after_trial=False,
                     )
                 objective_payload = _phase3_final_optuna_score_payload(
                     val_sharpe=float(val_sharpe),
@@ -15269,7 +15876,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     "mixer_override": copy.deepcopy(dict(spec["mixer"])),
                     "val_sharpe": float(val_sharpe),
                     "total_return": float(total_return),
-                    "checkpoint_path": str(checkpoint_path),
+                    "checkpoint_path": _serialize_optional_path(checkpoint_path),
                     "metrics_by_fold": copy.deepcopy(list(metrics_by_fold)),
                     "metrics_agg": copy.deepcopy(dict(metrics_agg)),
                     "val_score": float(objective_payload["score"]),
@@ -15278,10 +15885,16 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             "seed": int(trial_seed),
                             "structural_id": int(trial_id),
                             "trial_dir": str(seed_dir),
-                            "checkpoint_path": str(checkpoint_path),
+                            "checkpoint_path": _serialize_optional_path(checkpoint_path),
                         },
                     ],
                     "objective": copy.deepcopy(objective_payload),
+                    "artifact_policy": {
+                        "mode": "screening_only",
+                        "deploy_after_trial": False,
+                        "checkpoint_expected": False,
+                        "checkpoint_generated": False,
+                    },
                 }
                 _write_json_atomic(_finalist_trial_summary_path(trial_dir), summary_payload)
                 _update_finalist_trial_state(
@@ -15289,8 +15902,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     lambda state, checkpoint_path=checkpoint_path, trial_seed=trial_seed, seed_dir=seed_dir, trial_id=trial_id: {
                         **state,
                         "status": "done",
-                        "checkpoint_path": str(checkpoint_path),
+                        "checkpoint_path": _serialize_optional_path(checkpoint_path),
                         "last_error": None,
+                        "artifact_policy": {
+                            **dict(state.get("artifact_policy", {})),
+                            "mode": "screening_only",
+                            "deploy_after_trial": False,
+                            "checkpoint_expected": False,
+                            "checkpoint_generated": False,
+                        },
                         "seed_runs": {
                             **dict(state.get("seed_runs", {})),
                             "seed_1": _build_final_seed_run_payload(
@@ -15310,6 +15930,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     "FINAL_OPTUNA_TRIAL "
                     f"finalist={finalist.finalist_id} "
                     f"trial_id={trial_id} "
+                    "deploy_after_trial=0 "
                     f"logit_scale={logit_scale:.2f} "
                     f"cash_scale={cash_scale:.2f} "
                     f"topk={topk} "
@@ -15351,6 +15972,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         missing = [item.finalist_id for item in finalists if item.finalist_id not in best_by_finalist]
         raise RuntimeError(f"Missing tuned result for finalists: {missing}")
 
+    formal_promotion_enabled = bool(real_mode_enabled)
+    if formal_promotion_enabled:
+        for finalist in finalists:
+            materialized = _materialize_final_optuna_best_trial_checkpoint(
+                best_by_finalist[finalist.finalist_id],
+            )
+            best_by_finalist[finalist.finalist_id] = materialized
+        results = list(results_by_key.values())
+
     best_overall = min(
         results,
         key=lambda x: _phase3_trial_sort_key(
@@ -15362,7 +15992,6 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         ),
     )
 
-    formal_promotion_enabled = bool(real_mode_enabled)
     best_models_dir = Path(final_cfg.get("best_models_dir", "best_models"))
     if not best_models_dir.is_absolute():
         best_models_dir = PROJECT_ROOT / best_models_dir
@@ -15374,6 +16003,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         name_counter: dict[str, int] = {}
         for finalist in finalists:
             best_item = best_by_finalist[finalist.finalist_id]
+            if best_item.checkpoint_path is None or not best_item.checkpoint_path.exists():
+                raise RuntimeError(
+                    "Best-trial deploy artifact missing before promotion: "
+                    f"finalist={finalist.finalist_id} trial_id={best_item.trial_id}",
+                )
             hard_passed, hard_reason = _passes_promotion_hard_filters(
                 identifier=f"{finalist.finalist_id}/trial{best_item.trial_id}",
                 runtime_mode=runtime_mode,
@@ -15515,7 +16149,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     "metrics_by_fold": item.metrics_by_fold,
                     "metrics_agg": item.metrics_agg,
                     "val_score": item.val_score,
-                "checkpoint_path": str(item.checkpoint_path),
+                    "checkpoint_path": _serialize_optional_path(item.checkpoint_path),
                 },
                 manifest=manifest,
                 algorithm=item.finalist.algorithm,
@@ -15637,7 +16271,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "metrics_by_fold": best_overall.metrics_by_fold,
             "metrics_agg": best_overall.metrics_agg,
             "val_score": best_overall.val_score,
-            "checkpoint_path": str(best_overall.checkpoint_path),
+            "checkpoint_path": _serialize_optional_path(best_overall.checkpoint_path),
         },
         "best_by_finalist": promoted_models,
         "trials": report_trials,

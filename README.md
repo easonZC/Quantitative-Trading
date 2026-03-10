@@ -134,15 +134,18 @@ Purpose:
 
 Current behavior:
 
+- REAL search cap is `search.max_trials_per_model: 15`, and the runner logs the resolved cap before study launch
 - TPE sampler is instantiated in code and attached to the study
 - fold-based prune has warmup protection and does not prune at fold 1 by default
 - PatchTST structural legality is enforced in the suggest/search stage
-- final promoted checkpoints come from Phase 3-2 trials, not from every Phase 3-1 trial
+- CUDA OOM inside the objective is recorded as `failed`, not `pruned`, and the study continues after fail-safe GPU cleanup
+- each Optuna trial is screening-only CV by default; deploy/checkpoint training runs only once on the best trial of each finalist
 
 Important outputs:
 
 - `runs/final_optuna/<run_id>/final_optuna_report.json`
 - `runs/final_optuna/<run_id>/trial_registry.json`
+- `runs/final_optuna/<run_id>/finalists/<finalist_id>/trials/trial_<id>/`
 - `best_models/best_models_report.json`
 
 ### Phase 4: Deployment-Style Validation

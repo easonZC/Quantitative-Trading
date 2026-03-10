@@ -826,8 +826,10 @@
   - 不再强制要求每个 Phase 3-1 finalist 都有 source checkpoint
   - `source_checkpoint_path` 可以为空
 - Phase 3-2 final Optuna trial：
-  - 仍然自己训练并产出 trial checkpoint
-  - `best_by_finalist / best_overall / best_models` 仍然基于这些 Phase 3-2 trial checkpoint
+  - 默认先以 screening-only 方式只跑 CV folds，不再为每个 Optuna trial 额外做 deploy
+  - `trial_summary.json` / `trial_state.json` 允许 `checkpoint_path=null`
+  - 只有每个 finalist 的 best trial 才会在 promotion 前补做一次显式 deploy，并生成 checkpoint
+  - `best_by_finalist / best_overall / best_models` 最终使用的是这些 best-trial deploy checkpoint
 - Phase 4 / post-selection：
   - 继续读取 final Optuna promoted `best_model_path`
   - 不依赖每个 Phase 3-1 source trial 都先 deploy 一遍
@@ -840,3 +842,92 @@
   - `checkpoint_path` 可为空
   - 若 source checkpoint 为空则不会报错
   - 若明确给了 checkpoint path 但文件不存在，仍然报错
+
+## 17. 2026-03-10：Phase 3-2 best-trial-only deploy / 15-trial cap / OOM fail-safe
+
+### 17.1 目标
+- 本次只修正 `Phase 3-2 final_optuna_tuning` 的执行契约，不改变：
+  - objective
+  - hard-filter penalty
+  - fold pruner / Hyperband / TPE sampler
+  - 最终 ranking / champion selection 逻辑
+- 目标是把 `Phase 3-2` 从：
+  - 每个 Optuna trial 都额外做一次 deploy 训练
+- 改成：
+  - 每个 Optuna trial 只做 CV folds
+  - 每个 finalist 只在其 best trial 上做一次 deploy
+
+### 17.2 真实 search cap 现在固定为 15
+- 配置文件：
+  - `conf/train/final_optuna_tuning_real.yaml`
+  - `search.max_trials_per_model: 15`
+- 运行时读取统一收口到：
+  - `src/train_impl.py::_resolve_phase3_final_optuna_max_trials_per_model(...)`
+- runner 启动 study 前会打印：
+  - `FINAL_OPTUNA_SEARCH_CAP max_trials_per_model=15`
+- 这样可以避免旧默认值或局部 hard-coded trial cap 覆盖配置。
+
+### 17.3 Optuna trial 现在是 screening-only
+- `run_final_optuna_tuning(...)` 中真实调用：
+  - `_run_single_diffusion_trial(..., deploy_after_trial=False)`
+  - `_run_single_structural_sb3_trial(..., deploy_after_trial=False)`
+- 这意味着每个 final Optuna trial 现在只会：
+  - 运行 folds
+  - 聚合 `metrics_by_fold / metrics_agg / val_score`
+  - 写 `trial_summary.json` / `trial_state.json` / `trial_registry.json`
+- 不再默认执行：
+  - post-fold deploy 训练
+  - per-trial checkpoint 产出
+- trial 日志会显式打印：
+  - `FINAL_OPTUNA_TRIAL ... deploy_after_trial=0`
+
+### 17.4 checkpoint / summary / registry 新语义
+- `Phase 3-2` trial 现在允许：
+  - `status=done`
+  - `checkpoint_path=null`
+  - `artifact_policy.mode=screening_only`
+- 新增 / 强化兼容逻辑：
+  - `src/train_impl.py::_normalize_final_optuna_trial_summary_payload(...)`
+- 语义是：
+  - screening-only final Optuna trial 的 summary 仍然是合法完成态，可 resume / 可进入 registry
+  - 只有当 `artifact_policy.checkpoint_expected=true` 时，缺失 checkpoint 才会被视为无效 summary
+
+### 17.5 best trial 才做 deploy
+- 新增 best-trial materialization helper：
+  - `src/train_impl.py::_materialize_final_optuna_best_trial_checkpoint(...)`
+- 触发时机：
+  - `best_by_finalist` 选出后
+  - 正式 promotion / 复制到 `best_models/` 之前
+- 行为：
+  - 若 best trial 还没有 checkpoint，则对该 best trial 再跑一次显式 deploy
+  - deploy 产物写在：
+    - `runs/final_optuna/<run_id>/finalists/<finalist_id>/trials/trial_<id>/best_trial_deploy/`
+  - 成功后将该 checkpoint 回填到该 trial 的：
+    - `trial_summary.json`
+    - `trial_state.json`
+    - `trial_registry.json`
+- 运行时日志：
+  - `FINAL_OPTUNA_BEST_TRIAL_DEPLOY_START`
+  - `FINAL_OPTUNA_BEST_TRIAL_DEPLOY_DONE`
+
+### 17.6 OOM 不再中断整个 study
+- `Phase 3-2` objective 内若出现 CUDA OOM：
+  - 会被分类为 `failure_type=cuda_oom`
+  - 写入 `trial_state / trial_summary / trial_registry / Optuna user_attrs`
+  - 该 Optuna trial 会记为 `FAIL`，不是 `PRUNED`
+  - `study.optimize(..., catch=(...cuda oom...))` 会继续后续 trial
+- OOM 后还会执行 fail-safe 清理：
+  - `torch.cuda.empty_cache()`
+  - `gc.collect()`
+- 这样可降低：
+  - trial A OOM 后残留显存导致 trial B 立即再次 OOM 的概率
+
+### 17.7 最小验证
+- 已更新 / 新增测试：
+  - `tests/test_final_optuna_tuning.py`
+- 已验证：
+  - `max_trials_per_model` 读取使用配置值
+  - screening-only final Optuna summary 允许 `checkpoint_path=null`
+  - 若 summary 声明 checkpoint 必须存在但文件缺失，则不会被错误地当成完成态
+  - `python -m py_compile src/train_impl.py tests/test_final_optuna_tuning.py`
+  - `./.phase3-py311/bin/pytest -q tests/test_final_optuna_tuning.py tests/test_structural_auto_iteration.py`
