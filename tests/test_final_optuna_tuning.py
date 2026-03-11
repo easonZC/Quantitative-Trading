@@ -18,9 +18,11 @@ from src.train import (
     _phase3_final_optuna_fold_prune_decision,
     _normalize_final_optuna_trial_summary_payload,
     _phase3_resolve_patchtst_legal_sampling_space,
+    _phase3_resolve_patchtst_static_sampling_space,
     _phase3_sample_temporal_override,
     _resolve_phase3_final_optuna_max_trials_per_model,
     _resolve_phase3_final_optuna_sampler_and_pruner,
+    _phase3_validate_patchtst_optuna_sample,
     _phase3_validate_patchtst_trial_config,
     _assert_finalists_use_phase3_roster,
     build_final_optuna_trial_specs,
@@ -894,7 +896,62 @@ def test_phase3_resolve_patchtst_legal_sampling_space_falls_back_to_legal_when_p
     assert space["stride_ratio_choices_by_patch_len"][8] == [0.5]
 
 
-def test_phase3_sample_temporal_override_uses_legal_patchtst_subspace() -> None:
+def test_phase3_resolve_patchtst_static_sampling_space_keeps_global_choices() -> None:
+    space = _phase3_resolve_patchtst_static_sampling_space(
+        patch_cfg={
+            "patch_len": [16, 8, 4],
+            "stride_ratio": [0.5, 0.25],
+            "d_model": [64, 128],
+            "n_heads_by_d_model": {"64": [4, 8], "128": [8]},
+            "n_layers": [2, 4],
+        },
+        default_temporal={"patch_len": 16, "stride_ratio": 0.5, "d_model": 128, "n_heads": 8, "n_layers": 4},
+    )
+
+    assert space["patch_len_choices"] == [4, 8, 16]
+    assert space["stride_ratio_choices"] == [0.25, 0.5]
+    assert space["d_model_choices"] == [64, 128]
+    assert space["n_layers_choices"] == [2, 4]
+    assert space["n_heads_choices"] == [4, 8]
+    assert space["n_heads_choices_by_d_model"][64] == [4, 8]
+    assert space["n_heads_choices_by_d_model"][128] == [8]
+
+
+def test_phase3_validate_patchtst_optuna_sample_rejects_incompatible_static_combo() -> None:
+    patch_cfg = {
+        "patch_len": [16, 8, 4],
+        "stride_ratio": [0.5, 0.25],
+        "d_model": [64, 128],
+        "n_heads_by_d_model": {"64": [4, 8], "128": [8]},
+        "n_layers": [2, 4],
+    }
+    default_temporal = {"patch_len": 16, "stride_ratio": 0.5, "d_model": 128, "n_heads": 8, "n_layers": 4}
+
+    valid, reason, details = _phase3_validate_patchtst_optuna_sample(
+        lookback=12,
+        temporal_cfg={"patch_len": 16, "stride_ratio": 0.5, "stride": 8, "d_model": 64, "n_heads": 8},
+        patch_cfg=patch_cfg,
+        default_temporal=default_temporal,
+    )
+
+    assert valid is False
+    assert reason == "patch_len_gt_lookback"
+    assert details["d_model"] == 64
+    assert details["n_heads"] == 8
+
+    valid, reason, details = _phase3_validate_patchtst_optuna_sample(
+        lookback=12,
+        temporal_cfg={"patch_len": 4, "stride_ratio": 0.5, "stride": 2, "d_model": 64, "n_heads": 16},
+        patch_cfg=patch_cfg,
+        default_temporal=default_temporal,
+    )
+
+    assert valid is False
+    assert reason == "n_heads_not_supported_for_d_model"
+    assert details["allowed_n_heads"] == [4, 8]
+
+
+def test_phase3_sample_temporal_override_uses_static_patchtst_space() -> None:
     class FakeTrial:
         def __init__(self) -> None:
             self.calls: list[tuple[str, list[float | int]]] = []
@@ -936,10 +993,73 @@ def test_phase3_sample_temporal_override_uses_legal_patchtst_subspace() -> None:
         lookback=12,
     )
 
-    assert trial.calls[0] == ("enc_patch_len", [4, 8])
+    assert trial.calls[0] == ("enc_patch_len", [4, 8, 16])
     assert trial.calls[1] == ("enc_stride_ratio", [0.25, 0.5])
     assert override["patch_len"] == 4
     assert override["stride"] == 1
+
+
+def test_patchtst_static_sampling_space_allows_multiple_optuna_trials_without_dynamic_value_error() -> None:
+    optuna = _load_optuna_module()
+    study = optuna.create_study(direction="minimize")
+    finalist = FinalistCandidate(
+        group="diffusion",
+        rank=1,
+        variant=MatrixVariant(temporal="PatchTST", mixer="None", execution_mapping="EntmaxHard"),
+        algorithm="diffusion_ql",
+        seed=1,
+        structural_id=1,
+        logit_scale=5.0,
+        cash_scale=1.0,
+        topk=15,
+        val_sharpe=1.0,
+        total_return=0.01,
+        model_overrides={},
+        checkpoint_path=Path("/tmp/mock.pt"),
+    )
+    base_temporal = {
+        "patch_len": 16,
+        "stride_ratio": 0.5,
+        "d_model": 128,
+        "n_heads": 8,
+        "n_layers": 4,
+    }
+    search_cfg = {
+        "patchtst": {
+            "patch_len": [16, 8, 4],
+            "stride_ratio": [0.5, 0.25],
+            "d_model": [64, 128],
+            "n_heads_by_d_model": {"64": [4, 8], "128": [8]},
+            "n_layers": [2, 4],
+        },
+    }
+
+    def objective(trial: object) -> float:
+        lookback = int(getattr(trial, "suggest_categorical")("lookback", [12, 24]))
+        temporal = _phase3_sample_temporal_override(
+            trial=trial,
+            finalist=finalist,
+            base_temporal=base_temporal,
+            search_cfg=search_cfg,
+            lookback=lookback,
+        )
+        valid, reason, _ = _phase3_validate_patchtst_optuna_sample(
+            lookback=lookback,
+            temporal_cfg=temporal,
+            patch_cfg=search_cfg["patchtst"],
+            default_temporal=base_temporal,
+        )
+        if not valid:
+            raise optuna.TrialPruned(str(reason))
+        return float(lookback)
+
+    study.enqueue_trial({"lookback": 12})
+    study.enqueue_trial({"lookback": 24})
+    study.optimize(objective, n_trials=2, show_progress_bar=False)
+
+    assert len(study.trials) == 2
+    assert {trial.state.name for trial in study.trials} <= {"PRUNED", "COMPLETE"}
+    assert all(trial.state.name != "FAIL" for trial in study.trials)
 
 
 def test_build_final_optuna_trial_specs_rejects_invalid_patchtst_space(tmp_path: Path) -> None:

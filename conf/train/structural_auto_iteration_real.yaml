@@ -16,6 +16,10 @@ auto_iteration:
   top_architectures: 3
   top_k_diffusion: 2
   top_k_non_diffusion: 2
+  use_pinned_default_scale: true
+  default_scale_logit: 2.0
+  default_scale_cash: 1.0
+  disable_phase31_scale_probe: true
   trial_parallel:
     sb3: 2
     diffusion: 1
@@ -29,12 +33,7 @@ auto_iteration:
     gpu_ids: []
     isolate_process_per_trial: true
   scale_probe:
-    enabled: true
-    logit_scales: [0.5, 1.0, 2.0]
-    cash_scales: [0.5, 1.0, 2.0]
-    winner_method: median
-    std_penalty: 0.25
-    scale_probe_algos: [sac]
+    enabled: false
   phase3_stage1_filters:
     min_total_return: 0.0
     max_drawdown: 0.45

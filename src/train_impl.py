@@ -118,6 +118,8 @@ PHASE3_TOP_K_NON_DIFFUSION = 2
 PHASE3_MIN_DIFFUSION = 1
 PHASE3_FINAL_OPTUNA_MIN_PRUNE_FOLDS = 2
 PHASE3_FINAL_OPTUNA_HARD_FILTER_OBJECTIVE_PENALTY = 1_000_000.0
+PHASE3_FINAL_OPTUNA_STUDY_NAMESPACE = "static_search_space_v2"
+PHASE3_FINAL_OPTUNA_LEGACY_STUDY_NAMESPACE = "dynamic_search_space_v1"
 PHASE4_REAL_BLIND_START_DATE = "2024-01-01"
 PHASE4_REAL_BLIND_END_DATE = "2026-02-20"
 MODEL_ALIGNMENT_CONFIG_PATH = PROJECT_ROOT / "conf/model_alignment.yaml"
@@ -831,6 +833,9 @@ def _phase3_build_final_optuna_failure_record(
     temporal_override: dict[str, Any],
     mixer_override: dict[str, Any],
     trial_rl_cfg: dict[str, Any],
+    scale_source: str | None = None,
+    default_logit_scale: float | None = None,
+    default_cash_scale: float | None = None,
     exc: BaseException,
     seed_index: int | None = None,
     run_seed: int | None = None,
@@ -874,6 +879,9 @@ def _phase3_build_final_optuna_failure_record(
     nested_failure_context = copy.deepcopy(dict(seed_state.get("failure_context", {}) or {}))
     if nested_failure_context:
         failure_context["seed_failure_context"] = nested_failure_context
+    terminal_reason = _phase3_final_optuna_terminal_reason_label(
+        failure_payload["failure_type"],
+    )
     return {
         "manifest_version": 1,
         "stage_name": "Phase3 final_optuna_tuning",
@@ -889,11 +897,24 @@ def _phase3_build_final_optuna_failure_record(
         "cash_scale": float(cash_scale),
         "topk": None if topk is None else int(topk),
         "lookback": int(lookback),
+        "sharpe": None,
+        "turnover": None,
+        "max_drawdown": None,
+        "avg_cash_weight": None,
+        "avg_net_stock_exposure": None,
+        "avg_gross_stock_exposure": None,
+        "avg_invested_ratio": None,
+        "scale_source": None if scale_source is None else str(scale_source),
+        "default_scale_center": _phase3_default_scale_center_payload(
+            logit_scale=default_logit_scale,
+            cash_scale=default_cash_scale,
+        ),
         "rl_overrides": copy.deepcopy(dict(rl_override)),
         "temporal_override": copy.deepcopy(dict(temporal_override)),
         "mixer_override": copy.deepcopy(dict(mixer_override)),
         "status": "failed",
         "failure_type": str(failure_payload["failure_type"]),
+        "terminal_reason": str(terminal_reason),
         "failure_stage": str(failure_stage),
         "last_error": f"{failure_payload['exception_class']}: {failure_payload['exception_message']}",
         "failure_context": failure_context,
@@ -1340,6 +1361,24 @@ def _load_phase3_trial_summary(
         metrics_by_fold,
         metrics_agg,
         float(payload.get("val_score", 0.0)),
+    )
+
+
+def _resolve_phase3_trial_scale_metadata(
+    *,
+    run_dir: Path,
+    fallback_scale_source: str | None = None,
+    fallback_logit_scale: float | None = None,
+    fallback_cash_scale: float | None = None,
+) -> tuple[str, float | None, float | None]:
+    trial_spec_payload = _load_json_payload(_phase3_trial_spec_path(run_dir))
+    trial_spec = dict(trial_spec_payload) if isinstance(trial_spec_payload, dict) else {}
+    default_scale_center = dict(trial_spec.get("default_scale_center", {}))
+    scale_source = _to_optional_str(trial_spec.get("scale_source"))
+    return (
+        str(scale_source or fallback_scale_source or "trial_mapping"),
+        _resolve_first_numeric(default_scale_center.get("logit_scale"), fallback_logit_scale),
+        _resolve_first_numeric(default_scale_center.get("cash_scale"), fallback_cash_scale),
     )
 
 
@@ -4682,7 +4721,34 @@ def _build_metrics_payload_from_folds(
     cash_ratio_values = [
         value
         for value in (
-            _to_optional_float(item.get("cash_ratio"))
+            _resolve_first_numeric(
+                item.get("avg_cash_weight"),
+                item.get("cash_ratio"),
+            )
+            for item in metrics_by_fold
+        )
+        if value is not None
+    ]
+    net_stock_exposure_values = [
+        value
+        for value in (
+            _to_optional_float(item.get("avg_net_stock_exposure"))
+            for item in metrics_by_fold
+        )
+        if value is not None
+    ]
+    gross_stock_exposure_values = [
+        value
+        for value in (
+            _to_optional_float(item.get("avg_gross_stock_exposure"))
+            for item in metrics_by_fold
+        )
+        if value is not None
+    ]
+    invested_ratio_values = [
+        value
+        for value in (
+            _to_optional_float(item.get("avg_invested_ratio"))
             for item in metrics_by_fold
         )
         if value is not None
@@ -4706,7 +4772,17 @@ def _build_metrics_payload_from_folds(
         "action_entropy_mean": (
             None if not action_entropy_values else float(np.mean(action_entropy_values))
         ),
+        "avg_cash_weight": None if not cash_ratio_values else float(np.mean(cash_ratio_values)),
         "cash_ratio_mean": None if not cash_ratio_values else float(np.mean(cash_ratio_values)),
+        "avg_net_stock_exposure": (
+            None if not net_stock_exposure_values else float(np.mean(net_stock_exposure_values))
+        ),
+        "avg_gross_stock_exposure": (
+            None if not gross_stock_exposure_values else float(np.mean(gross_stock_exposure_values))
+        ),
+        "avg_invested_ratio": (
+            None if not invested_ratio_values else float(np.mean(invested_ratio_values))
+        ),
         "max_weight_mean": None if not max_weight_values else float(np.mean(max_weight_values)),
     }
     val_score = float(metrics_agg["val_sharpe_mean"])
@@ -4734,6 +4810,10 @@ def _evaluate_policy_with_validation_folds(
                 "max_drawdown": float(metrics["max_drawdown"]),
                 "turnover": float(metrics["turnover"]),
                 "action_entropy": float(metrics.get("action_entropy", 0.0)),
+                "avg_cash_weight": float(metrics.get("avg_cash_weight", metrics.get("cash_ratio", 0.0))),
+                "avg_net_stock_exposure": float(metrics.get("avg_net_stock_exposure", 0.0)),
+                "avg_gross_stock_exposure": float(metrics.get("avg_gross_stock_exposure", 0.0)),
+                "avg_invested_ratio": float(metrics.get("avg_invested_ratio", 0.0)),
                 "cash_ratio": float(metrics.get("cash_ratio", 0.0)),
                 "max_weight": float(metrics.get("max_weight", 0.0)),
             },
@@ -4762,6 +4842,12 @@ def _evaluate_policy_with_validation_folds(
                 "max_drawdown": float(fold_metrics["max_drawdown"]),
                 "turnover": float(fold_metrics["turnover"]),
                 "action_entropy": float(fold_metrics.get("action_entropy", 0.0)),
+                "avg_cash_weight": float(
+                    fold_metrics.get("avg_cash_weight", fold_metrics.get("cash_ratio", 0.0)),
+                ),
+                "avg_net_stock_exposure": float(fold_metrics.get("avg_net_stock_exposure", 0.0)),
+                "avg_gross_stock_exposure": float(fold_metrics.get("avg_gross_stock_exposure", 0.0)),
+                "avg_invested_ratio": float(fold_metrics.get("avg_invested_ratio", 0.0)),
                 "cash_ratio": float(fold_metrics.get("cash_ratio", 0.0)),
                 "max_weight": float(fold_metrics.get("max_weight", 0.0)),
             },
@@ -5493,6 +5579,9 @@ def _evaluate_matrix_policy(
         turnover_ratios: list[float] = []
         action_entropy_values: list[float] = []
         cash_ratio_values: list[float] = []
+        net_stock_exposure_values: list[float] = []
+        gross_stock_exposure_values: list[float] = []
+        invested_ratio_values: list[float] = []
         max_weight_values: list[float] = []
 
         while True:
@@ -5517,7 +5606,13 @@ def _evaluate_matrix_policy(
                 action_entropy_values.append(float(-(probs * np.log(probs)).sum()))
                 cash_ratio_values.append(float(np.clip(w_target[-1], 0.0, 1.0)))
                 if w_target.shape[0] > 1:
-                    max_weight_values.append(float(np.max(np.clip(w_target[:-1], 0.0, 1.0))))
+                    stock_weights = np.asarray(w_target[:-1], dtype=np.float64)
+                    net_stock_exposure_values.append(float(np.sum(stock_weights)))
+                    gross_stock_exposure_values.append(float(np.sum(np.abs(stock_weights))))
+                    invested_ratio_values.append(
+                        float(np.clip(1.0 - np.clip(w_target[-1], 0.0, 1.0), 0.0, 1.0)),
+                    )
+                    max_weight_values.append(float(np.max(np.clip(stock_weights, 0.0, 1.0))))
             if terminated or truncated:
                 break
     finally:
@@ -5529,6 +5624,11 @@ def _evaluate_matrix_policy(
     turnover = float(np.mean(turnover_ratios)) if turnover_ratios else 0.0
     action_entropy = float(np.mean(action_entropy_values)) if action_entropy_values else 0.0
     cash_ratio = float(np.mean(cash_ratio_values)) if cash_ratio_values else 0.0
+    avg_net_stock_exposure = float(np.mean(net_stock_exposure_values)) if net_stock_exposure_values else 0.0
+    avg_gross_stock_exposure = (
+        float(np.mean(gross_stock_exposure_values)) if gross_stock_exposure_values else 0.0
+    )
+    avg_invested_ratio = float(np.mean(invested_ratio_values)) if invested_ratio_values else 0.0
     max_weight = float(np.mean(max_weight_values)) if max_weight_values else 0.0
     eval_total_sec = time.perf_counter() - eval_started_at
     return {
@@ -5537,6 +5637,10 @@ def _evaluate_matrix_policy(
         "max_drawdown": float(max_drawdown),
         "turnover": float(turnover),
         "action_entropy": float(action_entropy),
+        "avg_cash_weight": float(cash_ratio),
+        "avg_net_stock_exposure": float(avg_net_stock_exposure),
+        "avg_gross_stock_exposure": float(avg_gross_stock_exposure),
+        "avg_invested_ratio": float(avg_invested_ratio),
         "cash_ratio": float(cash_ratio),
         "max_weight": float(max_weight),
         "eval_total_sec": float(eval_total_sec),
@@ -7201,6 +7305,7 @@ def _build_phase3_stage1_structural_specs_payload(
     model_cfg: dict[str, Any],
     search_cfg: dict[str, Any],
     env_cfg: dict[str, Any],
+    scale_source: str,
     default_logit_scale: float | None,
     default_cash_scale: float | None,
     dry_run: bool,
@@ -7265,6 +7370,11 @@ def _build_phase3_stage1_structural_specs_payload(
                 "baseline_mixer_family": variant.mixer,
                 "baseline_execution_mapping": variant.execution_mapping,
                 "structural_id": int(structural_id),
+                "scale_source": str(scale_source),
+                "default_scale_center": _phase3_default_scale_center_payload(
+                    logit_scale=default_logit_scale,
+                    cash_scale=default_cash_scale,
+                ),
                 "temporal": temporal_payload,
                 "mixer": copy.deepcopy(dict(trial_spec["mixer"])),
                 "mapping": copy.deepcopy(mapping),
@@ -7280,6 +7390,7 @@ def _build_phase3_stage1_structural_specs_payload(
         "run_id": str(run_id),
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "selected_baselines": copy.deepcopy(selected_baselines),
+        "scale_source": str(scale_source),
         "default_scale": {
             "logit_scale": None if default_logit_scale is None else float(default_logit_scale),
             "cash_scale": None if default_cash_scale is None else float(default_cash_scale),
@@ -7299,6 +7410,7 @@ def _load_or_create_phase3_stage1_structural_specs(
     model_cfg: dict[str, Any],
     search_cfg: dict[str, Any],
     env_cfg: dict[str, Any],
+    scale_source: str,
     default_logit_scale: float | None,
     default_cash_scale: float | None,
     dry_run: bool,
@@ -7314,6 +7426,21 @@ def _load_or_create_phase3_stage1_structural_specs(
                 "Existing structural_specs_manifest.json selected_baselines mismatch; "
                 f"run_dir={run_dir} existing={existing_variants} current={current_variants}",
             )
+        existing_default_scale = dict(existing.get("default_scale", {}))
+        existing_scale_source = str(existing.get("scale_source", "")).strip()
+        if (
+            existing_scale_source
+            and existing_scale_source != str(scale_source)
+        ) or _resolve_first_numeric(existing_default_scale.get("logit_scale")) != _resolve_first_numeric(default_logit_scale) or _resolve_first_numeric(existing_default_scale.get("cash_scale")) != _resolve_first_numeric(default_cash_scale):
+            raise RuntimeError(
+                "Existing structural_specs_manifest.json default_scale mismatch; "
+                f"run_dir={run_dir} existing_scale_source={existing_scale_source or '<none>'} "
+                f"existing_logit_scale={existing_default_scale.get('logit_scale')} "
+                f"existing_cash_scale={existing_default_scale.get('cash_scale')} "
+                f"current_scale_source={scale_source} "
+                f"current_logit_scale={default_logit_scale} "
+                f"current_cash_scale={default_cash_scale}",
+            )
         return existing
 
     payload = _build_phase3_stage1_structural_specs_payload(
@@ -7322,6 +7449,7 @@ def _load_or_create_phase3_stage1_structural_specs(
         model_cfg=model_cfg,
         search_cfg=search_cfg,
         env_cfg=env_cfg,
+        scale_source=scale_source,
         default_logit_scale=default_logit_scale,
         default_cash_scale=default_cash_scale,
         dry_run=dry_run,
@@ -7337,6 +7465,9 @@ def _build_phase3_trial_registry_payload(
     stage_name: str,
     trial_parallel: dict[str, int],
     planned_trials: list[dict[str, Any]],
+    scale_source: str | None = None,
+    default_logit_scale: float | None = None,
+    default_cash_scale: float | None = None,
     diffusion_schedule_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     diffusion_schedule = dict(diffusion_schedule_state or {})
@@ -7396,6 +7527,16 @@ def _build_phase3_trial_registry_payload(
             "logit_scale": float(item["logit_scale"]),
             "cash_scale": float(item["cash_scale"]),
             "topk": item["topk"],
+            "scale_source": str(item.get("scale_source", scale_source or "unknown")),
+            "default_scale_center": copy.deepcopy(
+                item.get(
+                    "default_scale_center",
+                    _phase3_default_scale_center_payload(
+                        logit_scale=default_logit_scale,
+                        cash_scale=default_cash_scale,
+                    ),
+                ),
+            ),
             "temporal": copy.deepcopy(dict(item["temporal"])),
             "mixer": copy.deepcopy(dict(item["mixer"])),
             "mapping": copy.deepcopy(dict(item["mapping"])),
@@ -7451,6 +7592,11 @@ def _build_phase3_trial_registry_payload(
             "sb3": int(trial_parallel["sb3"]),
             "diffusion": int(trial_parallel["diffusion"]),
         },
+        "scale_source": None if scale_source is None else str(scale_source),
+        "default_scale_center": _phase3_default_scale_center_payload(
+            logit_scale=default_logit_scale,
+            cash_scale=default_cash_scale,
+        ),
         "status_summary": status_summary,
         "status_summary_by_algorithm_group": status_summary_by_algorithm_group,
         "records": records,
@@ -7464,6 +7610,9 @@ def _write_phase3_trial_registry(
     stage_name: str,
     trial_parallel: dict[str, int],
     planned_trials: list[dict[str, Any]],
+    scale_source: str | None = None,
+    default_logit_scale: float | None = None,
+    default_cash_scale: float | None = None,
     diffusion_schedule_state: dict[str, Any] | None = None,
 ) -> Path:
     payload = _build_phase3_trial_registry_payload(
@@ -7471,6 +7620,9 @@ def _write_phase3_trial_registry(
         stage_name=stage_name,
         trial_parallel=trial_parallel,
         planned_trials=planned_trials,
+        scale_source=scale_source,
+        default_logit_scale=default_logit_scale,
+        default_cash_scale=default_cash_scale,
         diffusion_schedule_state=diffusion_schedule_state,
     )
     path = run_dir / "trial_registry.json"
@@ -9755,6 +9907,9 @@ def _run_single_structural_sb3_trial(
                 },
                 checkpoint_path,
             )
+        scale_source, default_center_logit, default_center_cash = _resolve_phase3_trial_scale_metadata(
+            run_dir=run_dir,
+        )
         _write_phase3_trial_summary(
             run_dir=run_dir,
             payload={
@@ -9771,6 +9926,15 @@ def _run_single_structural_sb3_trial(
                 "metrics_by_fold": copy.deepcopy(metrics_by_fold),
                 "metrics_agg": copy.deepcopy(metrics_agg),
                 "val_score": float(val_score),
+                **_phase3_summary_metric_fields(
+                    metrics_agg=metrics_agg,
+                    val_sharpe=float(val_sharpe),
+                ),
+                **_phase3_summary_scale_fields(
+                    scale_source=scale_source,
+                    default_logit_scale=default_center_logit,
+                    default_cash_scale=default_center_cash,
+                ),
                 "artifact_policy": {
                     "mode": "deploy_after_trial" if deploy_after_trial else "screening_only",
                     "deploy_after_trial": bool(deploy_after_trial),
@@ -10548,11 +10712,34 @@ def _run_single_diffusion_trial(
             )
         if metrics_agg.get("cash_ratio_mean") is None:
             cash_ratio_values = [
-                float(item["cash_ratio"])
+                float(_resolve_first_numeric(item.get("avg_cash_weight"), item.get("cash_ratio")) or 0.0)
                 for item in metrics_by_fold
-                if _to_optional_float(item.get("cash_ratio")) is not None
+                if _resolve_first_numeric(item.get("avg_cash_weight"), item.get("cash_ratio")) is not None
             ]
             metrics_agg["cash_ratio_mean"] = None if not cash_ratio_values else float(np.mean(cash_ratio_values))
+        if metrics_agg.get("avg_cash_weight") is None:
+            metrics_agg["avg_cash_weight"] = metrics_agg.get("cash_ratio_mean")
+        if metrics_agg.get("avg_net_stock_exposure") is None:
+            values = [
+                float(item["avg_net_stock_exposure"])
+                for item in metrics_by_fold
+                if _to_optional_float(item.get("avg_net_stock_exposure")) is not None
+            ]
+            metrics_agg["avg_net_stock_exposure"] = None if not values else float(np.mean(values))
+        if metrics_agg.get("avg_gross_stock_exposure") is None:
+            values = [
+                float(item["avg_gross_stock_exposure"])
+                for item in metrics_by_fold
+                if _to_optional_float(item.get("avg_gross_stock_exposure")) is not None
+            ]
+            metrics_agg["avg_gross_stock_exposure"] = None if not values else float(np.mean(values))
+        if metrics_agg.get("avg_invested_ratio") is None:
+            values = [
+                float(item["avg_invested_ratio"])
+                for item in metrics_by_fold
+                if _to_optional_float(item.get("avg_invested_ratio")) is not None
+            ]
+            metrics_agg["avg_invested_ratio"] = None if not values else float(np.mean(values))
         if metrics_agg.get("max_weight_mean") is None:
             max_weight_values = [
                 float(item["max_weight"])
@@ -10656,6 +10843,9 @@ def _run_single_diffusion_trial(
                 },
                 checkpoint_path,
             )
+        scale_source, default_center_logit, default_center_cash = _resolve_phase3_trial_scale_metadata(
+            run_dir=run_dir,
+        )
         _write_phase3_trial_summary(
             run_dir=run_dir,
             payload={
@@ -10672,6 +10862,15 @@ def _run_single_diffusion_trial(
                 "metrics_by_fold": copy.deepcopy(metrics_by_fold),
                 "metrics_agg": copy.deepcopy(metrics_agg),
                 "val_score": float(val_score),
+                **_phase3_summary_metric_fields(
+                    metrics_agg=metrics_agg,
+                    val_sharpe=float(val_sharpe),
+                ),
+                **_phase3_summary_scale_fields(
+                    scale_source=scale_source,
+                    default_logit_scale=default_center_logit,
+                    default_cash_scale=default_center_cash,
+                ),
                 "artifact_policy": {
                     "mode": "deploy_after_trial" if deploy_after_trial else "screening_only",
                     "deploy_after_trial": bool(deploy_after_trial),
@@ -10886,6 +11085,165 @@ def _resolve_phase3_scale_probe_config(
     }
 
 
+def _resolve_phase3_pinned_default_scale(
+    *,
+    stage_cfg: dict[str, Any],
+    stage_name: str,
+) -> dict[str, Any]:
+    use_pinned_default_scale = _resolve_bool_flag(
+        stage_cfg.get("use_pinned_default_scale", False),
+        stage_name=stage_name,
+        field_name="use_pinned_default_scale",
+        default=False,
+    )
+    disable_phase31_scale_probe = _resolve_bool_flag(
+        stage_cfg.get("disable_phase31_scale_probe", False),
+        stage_name=stage_name,
+        field_name="disable_phase31_scale_probe",
+        default=False,
+    )
+    phase32_log_local_tuning = _resolve_bool_flag(
+        stage_cfg.get("phase32_log_local_tuning", False),
+        stage_name=stage_name,
+        field_name="phase32_log_local_tuning",
+        default=False,
+    )
+    logit_scale = _to_optional_float(stage_cfg.get("default_scale_logit"))
+    cash_scale = _to_optional_float(stage_cfg.get("default_scale_cash"))
+    if use_pinned_default_scale:
+        if logit_scale is None or logit_scale <= 0.0 or cash_scale is None or cash_scale <= 0.0:
+            raise RuntimeError(
+                f"{stage_name} requires positive pinned default_scale when use_pinned_default_scale=true "
+                "(fields: default_scale_logit/default_scale_cash).",
+            )
+    return {
+        "use_pinned_default_scale": bool(use_pinned_default_scale),
+        "disable_phase31_scale_probe": bool(disable_phase31_scale_probe),
+        "phase32_log_local_tuning": bool(phase32_log_local_tuning),
+        "logit_scale": None if logit_scale is None else float(logit_scale),
+        "cash_scale": None if cash_scale is None else float(cash_scale),
+        "scale_source": "pinned_phase30" if use_pinned_default_scale else "scale_probe",
+        "selection_rule": (
+            "phase30_pinned_default_scale"
+            if use_pinned_default_scale
+            else "cross_baseline_metric_min desc -> cross_baseline_metric_mean desc"
+        ),
+    }
+
+
+def _phase3_default_scale_center_payload(
+    *,
+    logit_scale: float | None,
+    cash_scale: float | None,
+) -> dict[str, float | None]:
+    return {
+        "logit_scale": None if logit_scale is None else float(logit_scale),
+        "cash_scale": None if cash_scale is None else float(cash_scale),
+    }
+
+
+def _phase3_summary_scale_fields(
+    *,
+    scale_source: str,
+    default_logit_scale: float | None,
+    default_cash_scale: float | None,
+) -> dict[str, Any]:
+    return {
+        "scale_source": str(scale_source),
+        "default_scale_center": _phase3_default_scale_center_payload(
+            logit_scale=default_logit_scale,
+            cash_scale=default_cash_scale,
+        ),
+    }
+
+
+def _phase3_summary_metric_fields(
+    *,
+    metrics_agg: dict[str, Any],
+    val_sharpe: float,
+) -> dict[str, Any]:
+    return {
+        "sharpe": float(
+            _resolve_first_numeric(
+                metrics_agg.get("val_sharpe_mean"),
+                metrics_agg.get("sharpe"),
+                val_sharpe,
+            )
+            or val_sharpe
+        ),
+        "turnover": _resolve_first_numeric(
+            metrics_agg.get("turnover_mean"),
+            metrics_agg.get("turnover"),
+            metrics_agg.get("avg_turnover_ratio"),
+            metrics_agg.get("mean_turnover_ratio"),
+        ),
+        "max_drawdown": _resolve_first_numeric(
+            metrics_agg.get("max_drawdown_mean"),
+            metrics_agg.get("max_drawdown"),
+            metrics_agg.get("mdd"),
+        ),
+        "avg_cash_weight": _resolve_first_numeric(
+            metrics_agg.get("avg_cash_weight"),
+            metrics_agg.get("cash_ratio_mean"),
+            metrics_agg.get("cash_ratio"),
+        ),
+        "avg_net_stock_exposure": _resolve_first_numeric(metrics_agg.get("avg_net_stock_exposure")),
+        "avg_gross_stock_exposure": _resolve_first_numeric(metrics_agg.get("avg_gross_stock_exposure")),
+        "avg_invested_ratio": _resolve_first_numeric(metrics_agg.get("avg_invested_ratio")),
+    }
+
+
+def _build_phase3_pinned_scale_summary(
+    *,
+    logit_scale: float,
+    cash_scale: float,
+    stage_name: str,
+) -> dict[str, Any]:
+    selection_rule = "phase30_pinned_default_scale"
+    winner = {
+        "logit_scale": float(logit_scale),
+        "cash_scale": float(cash_scale),
+        "selection_rule": selection_rule,
+        "scale_source": "pinned_phase30",
+        "stage_name": str(stage_name),
+    }
+    return {
+        "enabled": False,
+        "disabled": True,
+        "disabled_reason": "pinned_phase30_default_scale",
+        "stage_name": str(stage_name),
+        "scale_source": "pinned_phase30",
+        "winner_method": "pinned_phase30",
+        "std_penalty": 0.0,
+        "n_trials": 0,
+        "default_scale_selection_rule": selection_rule,
+        "winner": copy.deepcopy(winner),
+        "default_scale": copy.deepcopy(winner),
+        "scale_probe_winner_by_baseline": {},
+        "scale_probe_cross_baseline_summary": [],
+        "table": [],
+    }
+
+
+def _log_phase3_pinned_scale(
+    *,
+    stage_label: str,
+    logit_scale: float,
+    cash_scale: float,
+    scale_probe_disabled: bool = False,
+    log_local_tuning: bool = False,
+) -> None:
+    print(f"{stage_label} starting", flush=True)
+    print("Using pinned Phase3-0 default_scale", flush=True)
+    print(f"logit_scale={float(logit_scale):.1f}", flush=True)
+    print(f"cash_scale={float(cash_scale):.1f}", flush=True)
+    if scale_probe_disabled:
+        print("scale_probe disabled", flush=True)
+        print(f"scale_probe disabled in {stage_label}", flush=True)
+    if log_local_tuning:
+        print("Optuna log-local tuning enabled", flush=True)
+
+
 def _build_phase3_scale_probe_summary(
     *,
     scale_probe_results: list[AutoIterationTrialResult],
@@ -11028,6 +11386,18 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     search_cfg = dict(config.get("search", {}))
     auto_cfg = dict(config.get("auto_iteration", {}))
     run_cfg = dict(config.get("run", {}))
+    pinned_scale_cfg = _resolve_phase3_pinned_default_scale(
+        stage_cfg=auto_cfg,
+        stage_name="Phase3 structural_auto_iteration",
+    )
+    if (
+        bool(pinned_scale_cfg["disable_phase31_scale_probe"])
+        and not bool(pinned_scale_cfg["use_pinned_default_scale"])
+    ):
+        raise RuntimeError(
+            "Phase3 structural_auto_iteration requires use_pinned_default_scale=true when "
+            "disable_phase31_scale_probe=true.",
+        )
 
     baseline_report_path = _resolve_baseline_report_path(auto_cfg)
     with baseline_report_path.open("r", encoding="utf-8") as fp:
@@ -11085,6 +11455,22 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         f"real_mode_enabled={int(real_mode_enabled)}",
         flush=True,
     )
+    if bool(pinned_scale_cfg["use_pinned_default_scale"]):
+        _log_phase3_pinned_scale(
+            stage_label="Phase 3-1",
+            logit_scale=float(pinned_scale_cfg["logit_scale"]),
+            cash_scale=float(pinned_scale_cfg["cash_scale"]),
+            scale_probe_disabled=bool(pinned_scale_cfg["disable_phase31_scale_probe"]),
+        )
+        print(
+            "AUTO_PHASE3_PINNED_SCALE "
+            f"stage=Phase3-1 "
+            f"scale_source={pinned_scale_cfg['scale_source']} "
+            f"logit_scale={float(pinned_scale_cfg['logit_scale']):.4f} "
+            f"cash_scale={float(pinned_scale_cfg['cash_scale']):.4f} "
+            f"scale_probe_disabled={int(bool(pinned_scale_cfg['disable_phase31_scale_probe']))}",
+            flush=True,
+        )
     _assert_real_k_train_locked_to_15(
         stage_name="Phase3 structural_auto_iteration",
         runtime_mode=run_mode,
@@ -11274,6 +11660,15 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
     manifest["diffusion_progressive_spec_schedule_config"] = copy.deepcopy(diffusion_schedule_cfg)
     manifest["diffusion_gpu_dispatch_config"] = copy.deepcopy(diffusion_gpu_dispatch_cfg)
     manifest["trial_artifact_policy"] = copy.deepcopy(phase3_artifact_policy)
+    manifest["phase3_scale_handoff"] = {
+        "scale_source": str(pinned_scale_cfg["scale_source"]),
+        "default_scale_center": _phase3_default_scale_center_payload(
+            logit_scale=pinned_scale_cfg["logit_scale"],
+            cash_scale=pinned_scale_cfg["cash_scale"],
+        ),
+        "use_pinned_default_scale": bool(pinned_scale_cfg["use_pinned_default_scale"]),
+        "disable_phase31_scale_probe": bool(pinned_scale_cfg["disable_phase31_scale_probe"]),
+    }
 
     tiny_paths, dataset_holder = _resolve_dataset_paths(
         env_cfg,
@@ -11289,6 +11684,8 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         search_cfg=search_cfg,
         dry_run=dry_run,
     )
+    if bool(pinned_scale_cfg["disable_phase31_scale_probe"]):
+        scale_probe_cfg["enabled"] = False
     scale_probe_algorithms = [
         algo
         for algo in [str(item).strip().lower() for item in _as_list(scale_probe_cfg.get("algorithms", []))]
@@ -11300,9 +11697,16 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         "AUTO_SCALE_PROBE_CONFIG "
         f"algorithms={scale_probe_algorithms} "
         f"logit_scales={scale_probe_cfg['logit_scales']} "
-        f"cash_scales={scale_probe_cfg['cash_scales']}",
+        f"cash_scales={scale_probe_cfg['cash_scales']} "
+        f"enabled={int(bool(scale_probe_cfg['enabled']))}",
         flush=True,
     )
+    if not bool(scale_probe_cfg["enabled"]):
+        print(
+            "AUTO_SCALE_PROBE_DISABLED "
+            f"reason={'pinned_phase30_default_scale' if bool(pinned_scale_cfg['disable_phase31_scale_probe']) else 'config_disabled'}",
+            flush=True,
+        )
     if dry_run:
         print(
             "AUTO_DRY_RUN_FASTPATH "
@@ -11310,6 +11714,24 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             flush=True,
         )
     algo_offset = STRUCTURAL_ALGORITHM_OFFSETS
+    default_logit_scale = (
+        float(pinned_scale_cfg["logit_scale"])
+        if bool(pinned_scale_cfg["use_pinned_default_scale"])
+        and pinned_scale_cfg["logit_scale"] is not None
+        else None
+    )
+    default_cash_scale = (
+        float(pinned_scale_cfg["cash_scale"])
+        if bool(pinned_scale_cfg["use_pinned_default_scale"])
+        and pinned_scale_cfg["cash_scale"] is not None
+        else None
+    )
+    if bool(pinned_scale_cfg["disable_phase31_scale_probe"]) and default_logit_scale is not None and default_cash_scale is not None:
+        scale_probe_summary = _build_phase3_pinned_scale_summary(
+            logit_scale=float(default_logit_scale),
+            cash_scale=float(default_cash_scale),
+            stage_name="Phase3 structural_auto_iteration",
+        )
 
     def _write_phase3_trial_spec_if_missing(
         *,
@@ -11604,11 +12026,12 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                 scale_probe_results,
                 score_weights=score_weights,
             )
-        scale_probe_summary = _build_phase3_scale_probe_summary(
-            scale_probe_results=scale_probe_results,
-            winner_method=str(scale_probe_cfg["winner_method"]),
-            std_penalty=float(scale_probe_cfg["std_penalty"]),
-        )
+        if scale_probe_summary is None:
+            scale_probe_summary = _build_phase3_scale_probe_summary(
+                scale_probe_results=scale_probe_results,
+                winner_method=str(scale_probe_cfg["winner_method"]),
+                std_penalty=float(scale_probe_cfg["std_penalty"]),
+            )
         for cross_row in _as_list(scale_probe_summary.get("scale_probe_cross_baseline_summary", [])):
             if not isinstance(cross_row, dict):
                 continue
@@ -11628,12 +12051,16 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                 flush=True,
             )
         default_scale_payload = scale_probe_summary.get("default_scale")
-        default_logit_scale = _to_optional_float(
+        resolved_default_logit_scale = _to_optional_float(
             default_scale_payload.get("logit_scale") if isinstance(default_scale_payload, dict) else None,
         )
-        default_cash_scale = _to_optional_float(
+        resolved_default_cash_scale = _to_optional_float(
             default_scale_payload.get("cash_scale") if isinstance(default_scale_payload, dict) else None,
         )
+        if resolved_default_logit_scale is not None:
+            default_logit_scale = float(resolved_default_logit_scale)
+        if resolved_default_cash_scale is not None:
+            default_cash_scale = float(resolved_default_cash_scale)
         if default_logit_scale is not None and default_cash_scale is not None:
             print(
                 "AUTO_DEFAULT_SCALE "
@@ -11666,6 +12093,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             model_cfg=model_cfg,
             search_cfg=search_cfg,
             env_cfg=env_cfg,
+            scale_source=str(pinned_scale_cfg["scale_source"]),
             default_logit_scale=default_logit_scale,
             default_cash_scale=default_cash_scale,
             dry_run=dry_run,
@@ -11796,6 +12224,11 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                     "algorithm_group": algorithm_group,
                     "seed": int(trial_seed),
                     "structural_id": int(structural_id),
+                    "scale_source": str(pinned_scale_cfg["scale_source"]),
+                    "default_scale_center": _phase3_default_scale_center_payload(
+                        logit_scale=default_logit_scale,
+                        cash_scale=default_cash_scale,
+                    ),
                     "temporal": copy.deepcopy(effective_temporal_override),
                     "mixer": copy.deepcopy(base_mixer_override),
                     "mapping": copy.deepcopy(mapping_cfg),
@@ -11836,6 +12269,11 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                     "logit_scale": float(logit_scale),
                     "cash_scale": float(cash_scale),
                     "topk": topk_value,
+                    "scale_source": str(pinned_scale_cfg["scale_source"]),
+                    "default_scale_center": _phase3_default_scale_center_payload(
+                        logit_scale=default_logit_scale,
+                        cash_scale=default_cash_scale,
+                    ),
                     "temporal": copy.deepcopy(effective_temporal_override),
                     "mixer": copy.deepcopy(base_mixer_override),
                     "mapping": copy.deepcopy(mapping_cfg),
@@ -12004,6 +12442,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             stage_name="Phase3 structural_auto_iteration",
             trial_parallel=trial_parallel,
             planned_trials=planned_trials,
+            scale_source=str(pinned_scale_cfg["scale_source"]),
+            default_logit_scale=default_logit_scale,
+            default_cash_scale=default_cash_scale,
             diffusion_schedule_state=diffusion_schedule_state,
         )
         manifest["trial_registry_path"] = str(trial_registry_path)
@@ -12119,6 +12560,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                         stage_name="Phase3 structural_auto_iteration",
                         trial_parallel=trial_parallel,
                         planned_trials=planned_trials,
+                        scale_source=str(pinned_scale_cfg["scale_source"]),
+                        default_logit_scale=default_logit_scale,
+                        default_cash_scale=default_cash_scale,
                         diffusion_schedule_state=diffusion_schedule_state,
                     )
                     manifest["trial_registry_path"] = str(trial_registry_path)
@@ -12165,6 +12609,9 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                     stage_name="Phase3 structural_auto_iteration",
                     trial_parallel=trial_parallel,
                     planned_trials=planned_trials,
+                    scale_source=str(pinned_scale_cfg["scale_source"]),
+                    default_logit_scale=default_logit_scale,
+                    default_cash_scale=default_cash_scale,
                     diffusion_schedule_state=diffusion_schedule_state,
                 )
                 manifest["trial_registry_path"] = str(trial_registry_path)
@@ -12185,8 +12632,13 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         )
     if isinstance(scale_probe_summary.get("winner"), dict):
         winner_payload = dict(scale_probe_summary["winner"])
+        winner_log_name = (
+            "AUTO_SCALE_DEFAULT_PINNED"
+            if str(scale_probe_summary.get("scale_source", "")).strip().lower() == "pinned_phase30"
+            else "AUTO_SCALE_PROBE_WINNER"
+        )
         print(
-            "AUTO_SCALE_PROBE_WINNER "
+            f"{winner_log_name} "
             f"logit_scale={float(winner_payload['logit_scale']):.4f} "
             f"cash_scale={float(winner_payload['cash_scale']):.4f} "
             f"objective={float(winner_payload.get('winner_objective', 0.0)):.6f} "
@@ -12309,6 +12761,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         "formal_promotion_enabled": bool(formal_promotion_enabled),
         "report_runtime": _build_report_runtime_metadata(manifest=manifest),
         "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
+        "phase3_scale_handoff": copy.deepcopy(dict(manifest.get("phase3_scale_handoff", {}))),
         "champions": champions_payload,
         "promotion_meta": promotion_meta,
         "tentative_champions": {
@@ -12336,6 +12789,7 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
         "selected_baselines": selected_baselines,
         "structural_specs_manifest_path": manifest.get("structural_specs_manifest_path"),
         "trial_registry_path": manifest.get("trial_registry_path"),
+        "phase3_scale_handoff": copy.deepcopy(dict(manifest.get("phase3_scale_handoff", {}))),
         "trial_parallel": {
             "sb3": int(trial_parallel["sb3"]),
             "diffusion": int(trial_parallel["diffusion"]),
@@ -12455,6 +12909,12 @@ def _resolve_auto_iteration_report_path(final_cfg: dict[str, Any]) -> Path:
         if report_path.exists():
             return report_path
         raise FileNotFoundError(f"Auto-iteration report does not exist: {report_path}")
+
+    if bool(final_cfg.get("use_pinned_default_scale", False)):
+        raise FileNotFoundError(
+            "Phase3 final_optuna_tuning requires explicit final_optuna.auto_iteration_report_path when "
+            "use_pinned_default_scale=true; latest auto_iteration_root fallback is disabled.",
+        )
 
     auto_root = Path(final_cfg.get("auto_iteration_root", "runs/auto_iteration"))
     if not auto_root.is_absolute():
@@ -13430,7 +13890,17 @@ def _phase3_format_patchtst_validation_message(
     details: dict[str, Any],
 ) -> str:
     fields: list[str] = []
-    for key in ("lookback", "patch_len", "stride", "stride_ratio", "patch_tokens", "preferred"):
+    for key in (
+        "lookback",
+        "patch_len",
+        "stride",
+        "stride_ratio",
+        "patch_tokens",
+        "preferred",
+        "d_model",
+        "n_heads",
+        "allowed_n_heads",
+    ):
         value = details.get(key)
         if value is None:
             continue
@@ -13517,6 +13987,153 @@ def _phase3_resolve_patchtst_legal_sampling_space(
     }
 
 
+def _phase3_resolve_patchtst_static_sampling_space(
+    *,
+    patch_cfg: dict[str, Any],
+    default_temporal: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    base_temporal = dict(default_temporal or {})
+    patch_len_choices = [
+        int(v)
+        for v in _as_list(
+            patch_cfg.get(
+                "patch_len",
+                [base_temporal.get("patch_len", 16), 4, 8, 12, 16],
+            ),
+        )
+        if _to_optional_int(v) is not None and int(v) >= 1
+    ]
+    stride_ratio_choices = [
+        float(v)
+        for v in _as_list(
+            patch_cfg.get(
+                "stride_ratio",
+                [base_temporal.get("stride_ratio", 0.5), 0.25, 0.5],
+            ),
+        )
+        if _to_optional_float(v) is not None and float(v) > 0.0
+    ]
+    d_model_choices = [
+        int(v)
+        for v in _as_list(
+            patch_cfg.get(
+                "d_model",
+                [base_temporal.get("d_model", 128), 64, 128],
+            ),
+        )
+        if _to_optional_int(v) is not None and int(v) >= 1
+    ]
+    n_layers_choices = [
+        int(v)
+        for v in _as_list(
+            patch_cfg.get(
+                "n_layers",
+                [
+                    base_temporal.get(
+                        "n_layers",
+                        base_temporal.get("num_layers", 3),
+                    ),
+                    2,
+                    3,
+                    4,
+                ],
+            ),
+        )
+        if _to_optional_int(v) is not None and int(v) >= 1
+    ]
+    normalized_patch_len_choices = sorted(dict.fromkeys(patch_len_choices))
+    normalized_stride_ratio_choices = sorted(dict.fromkeys(stride_ratio_choices))
+    normalized_d_model_choices = sorted(dict.fromkeys(d_model_choices))
+    normalized_n_layers_choices = sorted(dict.fromkeys(n_layers_choices))
+
+    n_heads_map_raw = patch_cfg.get("n_heads_by_d_model", {})
+    n_heads_map = dict(n_heads_map_raw) if isinstance(n_heads_map_raw, dict) else {}
+    static_n_heads_by_d_model: dict[int, list[int]] = {}
+    for d_model in normalized_d_model_choices:
+        base_n_heads: list[int] = []
+        if _to_optional_int(base_temporal.get("d_model")) == int(d_model):
+            resolved_base_n_heads = _to_optional_int(base_temporal.get("n_heads"))
+            if resolved_base_n_heads is not None and int(resolved_base_n_heads) >= 1:
+                base_n_heads.append(int(resolved_base_n_heads))
+        configured_n_heads = [
+            int(v)
+            for v in _as_list(
+                n_heads_map.get(
+                    str(int(d_model)),
+                    base_n_heads or [max(1, int(d_model) // 16)],
+                ),
+            )
+            if _to_optional_int(v) is not None and int(v) >= 1
+        ]
+        if not configured_n_heads:
+            configured_n_heads = base_n_heads or [max(1, int(d_model) // 16)]
+        static_n_heads_by_d_model[int(d_model)] = sorted(dict.fromkeys(configured_n_heads))
+
+    n_heads_choices = sorted(
+        dict.fromkeys(
+            int(value)
+            for value in itertools.chain.from_iterable(static_n_heads_by_d_model.values())
+            if int(value) >= 1
+        ),
+    )
+    if not n_heads_choices:
+        fallback_n_heads = _to_optional_int(base_temporal.get("n_heads"))
+        if fallback_n_heads is not None and int(fallback_n_heads) >= 1:
+            n_heads_choices = [int(fallback_n_heads)]
+        else:
+            n_heads_choices = [8]
+
+    return {
+        "patch_len_choices": normalized_patch_len_choices,
+        "stride_ratio_choices": normalized_stride_ratio_choices,
+        "d_model_choices": normalized_d_model_choices,
+        "n_layers_choices": normalized_n_layers_choices,
+        "n_heads_choices": n_heads_choices,
+        "n_heads_choices_by_d_model": static_n_heads_by_d_model,
+    }
+
+
+def _phase3_validate_patchtst_optuna_sample(
+    *,
+    lookback: int,
+    temporal_cfg: dict[str, Any],
+    patch_cfg: dict[str, Any] | None = None,
+    default_temporal: dict[str, Any] | None = None,
+) -> tuple[bool, str | None, dict[str, Any]]:
+    valid, reason, details = _phase3_validate_patchtst_trial_config(
+        lookback=lookback,
+        temporal_cfg=temporal_cfg,
+    )
+    enriched_details = copy.deepcopy(details)
+    d_model = _to_optional_int(temporal_cfg.get("d_model"))
+    n_heads = _to_optional_int(temporal_cfg.get("n_heads"))
+    if d_model is not None:
+        enriched_details["d_model"] = int(d_model)
+    if n_heads is not None:
+        enriched_details["n_heads"] = int(n_heads)
+    if not valid:
+        return False, reason, enriched_details
+    if d_model is None:
+        return False, "d_model_missing", enriched_details
+    if n_heads is None:
+        return False, "n_heads_missing", enriched_details
+
+    static_space = _phase3_resolve_patchtst_static_sampling_space(
+        patch_cfg=dict(patch_cfg or {}),
+        default_temporal=default_temporal,
+    )
+    allowed_n_heads = list(
+        static_space["n_heads_choices_by_d_model"].get(
+            int(d_model),
+            [max(1, int(d_model) // 16)],
+        ),
+    )
+    enriched_details["allowed_n_heads"] = copy.deepcopy(allowed_n_heads)
+    if int(n_heads) not in {int(value) for value in allowed_n_heads}:
+        return False, "n_heads_not_supported_for_d_model", enriched_details
+    return True, None, enriched_details
+
+
 def _phase3_sample_temporal_override(
     *,
     trial: Any,
@@ -13529,20 +14146,15 @@ def _phase3_sample_temporal_override(
     temporal = finalist.variant.temporal
     if temporal == "PatchTST":
         patch_cfg = dict(search_cfg.get("patchtst", {}))
-        if lookback is not None:
-            legal_sampling_space = _phase3_resolve_patchtst_legal_sampling_space(
-                lookback=int(lookback),
-                patch_cfg=patch_cfg,
-                default_temporal=temporal_override,
-            )
-            patch_len_choices = [int(v) for v in legal_sampling_space["patch_len_choices"]]
-        else:
-            legal_sampling_space = None
-            patch_len_choices = [int(v) for v in _as_list(patch_cfg.get("patch_len", [4, 8, 12, 16]))]
-        d_model_choices = [int(v) for v in _as_list(patch_cfg.get("d_model", [64, 128]))]
-        n_layers_choices = [int(v) for v in _as_list(patch_cfg.get("n_layers", [2, 3, 4]))]
-        n_heads_map_raw = patch_cfg.get("n_heads_by_d_model", {})
-        n_heads_map = dict(n_heads_map_raw) if isinstance(n_heads_map_raw, dict) else {}
+        static_sampling_space = _phase3_resolve_patchtst_static_sampling_space(
+            patch_cfg=patch_cfg,
+            default_temporal=temporal_override,
+        )
+        patch_len_choices = [int(v) for v in static_sampling_space["patch_len_choices"]]
+        stride_ratio_choices = [float(v) for v in static_sampling_space["stride_ratio_choices"]]
+        d_model_choices = [int(v) for v in static_sampling_space["d_model_choices"]]
+        n_layers_choices = [int(v) for v in static_sampling_space["n_layers_choices"]]
+        n_heads_choices = [int(v) for v in static_sampling_space["n_heads_choices"]]
 
         patch_len = int(
             _phase3_optuna_categorical(
@@ -13553,13 +14165,6 @@ def _phase3_sample_temporal_override(
                 allow_default_outside_choices=False,
             ),
         )
-        if legal_sampling_space is not None:
-            stride_ratio_choices = [
-                float(v)
-                for v in legal_sampling_space["stride_ratio_choices_by_patch_len"][int(patch_len)]
-            ]
-        else:
-            stride_ratio_choices = [float(v) for v in _as_list(patch_cfg.get("stride_ratio", [0.25, 0.5]))]
         stride_ratio = float(
             _phase3_optuna_categorical(
                 trial,
@@ -13592,13 +14197,12 @@ def _phase3_sample_temporal_override(
                 allow_default_outside_choices=False,
             ),
         )
-        head_candidates = [int(v) for v in _as_list(n_heads_map.get(str(d_model), [max(1, d_model // 16)]))]
-        base_n_heads = int(temporal_override.get("n_heads", head_candidates[0]))
+        base_n_heads = int(temporal_override.get("n_heads", n_heads_choices[0]))
         n_heads = int(
             _phase3_optuna_categorical(
                 trial,
                 param_name="enc_n_heads",
-                choices=head_candidates,
+                choices=n_heads_choices,
                 default=base_n_heads,
                 allow_default_outside_choices=False,
             ),
@@ -13713,7 +14317,17 @@ def _phase3_final_optuna_fold_prune_decision(
     resolved_min_completed_folds = max(1, int(min_completed_folds_before_prune))
     sharpe_values = [float(item.get("val_sharpe", 0.0)) for item in metrics_by_fold]
     median_sharpe_so_far = float(np.median(np.asarray(sharpe_values, dtype=np.float64)))
-    total_return_fold = float(fold_metrics.get("total_return", 0.0))
+    completed_total_returns = [
+        float(item.get("total_return", 0.0))
+        for item in metrics_by_fold
+        if _to_optional_float(item.get("total_return")) is not None
+    ]
+    completed_folds = len(completed_total_returns)
+    median_return_so_far = (
+        float(np.median(np.asarray(completed_total_returns, dtype=np.float64)))
+        if completed_total_returns
+        else 0.0
+    )
     max_drawdown_fold = _to_optional_float(fold_metrics.get("max_drawdown"))
     turnover_fold = _to_optional_float(fold_metrics.get("turnover"))
     trial.report(float(-median_sharpe_so_far), step=resolved_fold_index)
@@ -13721,24 +14335,36 @@ def _phase3_final_optuna_fold_prune_decision(
     if len(metrics_by_fold) < resolved_min_completed_folds:
         return False, None
 
-    hard_gate_failed = (
-        total_return_fold < float(hard_filters.min_total_return)
-        or (
-            max_drawdown_fold is not None
-            and max_drawdown_fold > float(hard_filters.max_drawdown_limit)
-        )
-        or (
-            turnover_fold is not None
-            and turnover_fold > float(hard_filters.max_turnover_limit)
-        )
-    )
-    if hard_gate_failed:
+    if (
+        completed_folds >= 3
+        and median_return_so_far < float(hard_filters.min_total_return)
+    ):
         return (
             True,
-            "hard_gate:"
-            f"return<{float(hard_filters.min_total_return):.6f}"
-            f"_or_mdd>{float(hard_filters.max_drawdown_limit):.2f}"
-            f"_or_turnover>{float(hard_filters.max_turnover_limit):.2f}",
+            "hard_gate_return_median:"
+            f"completed_folds={completed_folds} "
+            f"observed_median_return={median_return_so_far:.6f} "
+            f"gate_threshold={float(hard_filters.min_total_return):.6f}",
+        )
+    if (
+        max_drawdown_fold is not None
+        and max_drawdown_fold > float(hard_filters.max_drawdown_limit)
+    ):
+        return (
+            True,
+            "hard_gate_mdd:"
+            f"observed_max_drawdown={float(max_drawdown_fold):.6f} "
+            f"gate_threshold={float(hard_filters.max_drawdown_limit):.6f}",
+        )
+    if (
+        turnover_fold is not None
+        and turnover_fold > float(hard_filters.max_turnover_limit)
+    ):
+        return (
+            True,
+            "hard_gate_turnover:"
+            f"observed_turnover={float(turnover_fold):.6f} "
+            f"gate_threshold={float(hard_filters.max_turnover_limit):.6f}",
         )
     if trial.should_prune():
         return True, "hyperband:trial.should_prune"
@@ -13903,6 +14529,12 @@ def _phase3_sample_rl_override(
 
 def _phase3_fold_prune_bucket(reason: str) -> str:
     text = str(reason).strip().lower()
+    if text.startswith("hard_gate_return_median"):
+        return "hard_gate_return_median"
+    if text.startswith("hard_gate_mdd"):
+        return "hard_gate_mdd"
+    if text.startswith("hard_gate_turnover"):
+        return "hard_gate_turnover"
     if text.startswith("hard_gate"):
         return "hard_gate"
     if text.startswith("hyperband"):
@@ -13910,6 +14542,13 @@ def _phase3_fold_prune_bucket(reason: str) -> str:
     if text.startswith("gap_rule"):
         return "gap_rule"
     return "other"
+
+
+def _phase3_final_optuna_terminal_reason_label(failure_type: Any) -> str:
+    normalized = str(failure_type).strip().lower()
+    if normalized == "cuda_oom":
+        return "oom"
+    return "runtime_error"
 
 
 def _suggest_trial_value(
@@ -13959,6 +14598,18 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     search_cfg = dict(config.get("search", {}))
     final_cfg = dict(config.get("final_optuna", {}))
     run_cfg = dict(config.get("run", {}))
+    pinned_scale_cfg = _resolve_phase3_pinned_default_scale(
+        stage_cfg=final_cfg,
+        stage_name="Phase3 final_optuna_tuning",
+    )
+    if not bool(pinned_scale_cfg["use_pinned_default_scale"]):
+        raise RuntimeError(
+            "Phase3 final_optuna_tuning requires use_pinned_default_scale=true for fixed Phase 3 scale handoff.",
+        )
+    if not bool(pinned_scale_cfg["phase32_log_local_tuning"]):
+        raise RuntimeError(
+            "Phase3 final_optuna_tuning requires phase32_log_local_tuning=true for pinned-scale local tuning.",
+        )
     run_mode, real_mode_enabled = _resolve_phase3_mode_flags(config, dry_run=dry_run)
     runtime_mode = "REAL" if real_mode_enabled else "SMOKE"
     print(
@@ -14004,6 +14655,19 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             f"validation_folds={len(validation_folds)}",
             flush=True,
         )
+    _log_phase3_pinned_scale(
+        stage_label="Phase 3-2",
+        logit_scale=float(pinned_scale_cfg["logit_scale"]),
+        cash_scale=float(pinned_scale_cfg["cash_scale"]),
+        log_local_tuning=bool(pinned_scale_cfg["phase32_log_local_tuning"]),
+    )
+    print(
+        "FINAL_OPTUNA_PINNED_SCALE "
+        f"scale_source={pinned_scale_cfg['scale_source']} "
+        f"logit_scale={float(pinned_scale_cfg['logit_scale']):.4f} "
+        f"cash_scale={float(pinned_scale_cfg['cash_scale']):.4f}",
+        flush=True,
+    )
 
     report_path = _resolve_auto_iteration_report_path(final_cfg)
     with report_path.open("r", encoding="utf-8") as fp:
@@ -14083,6 +14747,48 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         default_output_dir="runs/final_optuna",
         expected_model_signature="phase3_final_optuna_tuning",
     )
+    final_optuna_study_namespace = PHASE3_FINAL_OPTUNA_STUDY_NAMESPACE
+    abandoned_legacy_run_id: str | None = None
+    abandoned_legacy_run_dir: Path | None = None
+    existing_run_manifest_payload = _load_json_payload(run_dir / "run_manifest.json")
+    existing_run_manifest = (
+        dict(existing_run_manifest_payload)
+        if isinstance(existing_run_manifest_payload, dict)
+        else {}
+    )
+    existing_study_namespace = str(existing_run_manifest.get("optuna_study_namespace", "")).strip()
+    run_dir_has_artifacts = any(run_dir.iterdir())
+    if bool(resumed_run) and run_dir_has_artifacts and existing_study_namespace != final_optuna_study_namespace:
+        abandoned_legacy_run_id = str(run_id)
+        abandoned_legacy_run_dir = Path(run_dir)
+        replacement_run_id = (
+            datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            + "-staticfix"
+        )
+        replacement_run_dir = abandoned_legacy_run_dir.parent / replacement_run_id
+        suffix = 1
+        while replacement_run_dir.exists():
+            suffix += 1
+            replacement_run_id = (
+                datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                + f"-staticfix-{suffix}"
+            )
+            replacement_run_dir = abandoned_legacy_run_dir.parent / replacement_run_id
+        replacement_run_dir.mkdir(parents=True, exist_ok=False)
+        run_id = replacement_run_id
+        run_dir = replacement_run_dir
+        resumed_run = False
+        print(
+            "FINAL_OPTUNA_STUDY_ABANDON "
+            f"old_run_id={abandoned_legacy_run_id} "
+            f"old_run_dir={abandoned_legacy_run_dir} "
+            "reason=invalid_dynamic_search_space "
+            f"old_study_namespace={existing_study_namespace or PHASE3_FINAL_OPTUNA_LEGACY_STUDY_NAMESPACE} "
+            f"new_run_id={run_id} "
+            f"new_run_dir={run_dir} "
+            f"new_study_namespace={final_optuna_study_namespace}",
+            flush=True,
+        )
     print(
         "FINAL_OPTUNA_RUN_DIR "
         f"run_id={run_id} "
@@ -14104,6 +14810,26 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         run_mode=run_mode,
     )
     manifest["resumed"] = bool(resumed_run)
+    manifest["optuna_study_namespace"] = final_optuna_study_namespace
+    manifest["optuna_search_space_contract"] = {
+        "static_categorical_search_space": True,
+        "legacy_study_namespace": PHASE3_FINAL_OPTUNA_LEGACY_STUDY_NAMESPACE,
+    }
+    manifest["phase3_scale_handoff"] = {
+        "scale_source": str(pinned_scale_cfg["scale_source"]),
+        "default_scale_center": _phase3_default_scale_center_payload(
+            logit_scale=pinned_scale_cfg["logit_scale"],
+            cash_scale=pinned_scale_cfg["cash_scale"],
+        ),
+        "use_pinned_default_scale": bool(pinned_scale_cfg["use_pinned_default_scale"]),
+        "phase32_log_local_tuning": bool(pinned_scale_cfg["phase32_log_local_tuning"]),
+    }
+    if abandoned_legacy_run_dir is not None and abandoned_legacy_run_id is not None:
+        manifest["abandoned_legacy_run"] = {
+            "run_id": str(abandoned_legacy_run_id),
+            "run_dir": str(abandoned_legacy_run_dir),
+            "reason": "invalid_dynamic_search_space",
+        }
 
     env_cfg_for_dataset = copy.deepcopy(env_cfg)
     env_cfg_for_dataset["lookback"] = max_lookback
@@ -14338,6 +15064,16 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         "topk": spec_dict.get("mapping", {}).get("topk")
                         if isinstance(spec_dict.get("mapping"), dict)
                         else None,
+                        "scale_source": spec_dict.get("scale_source", summary_dict.get("scale_source")),
+                        "default_scale_center": copy.deepcopy(
+                            dict(
+                                spec_dict.get(
+                                    "default_scale_center",
+                                    summary_dict.get("default_scale_center", {}),
+                                )
+                                or {},
+                            ),
+                        ),
                         "temporal": copy.deepcopy(dict(spec_dict.get("temporal", {}))),
                         "mixer": copy.deepcopy(dict(spec_dict.get("mixer", {}))),
                         "mapping": copy.deepcopy(dict(spec_dict.get("mapping", {}))),
@@ -14369,6 +15105,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 "sb3": int(trial_parallel["sb3"]),
                 "diffusion": int(trial_parallel["diffusion"]),
             },
+            "scale_source": str(pinned_scale_cfg["scale_source"]),
+            "default_scale_center": _phase3_default_scale_center_payload(
+                logit_scale=pinned_scale_cfg["logit_scale"],
+                cash_scale=pinned_scale_cfg["cash_scale"],
+            ),
             "records": records,
         }
         path = run_dir / "trial_registry.json"
@@ -14381,6 +15122,80 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         path = _write_final_optuna_trial_registry()
         manifest["trial_registry_path"] = str(path)
         return path
+
+    def _load_abandoned_legacy_trial0(finalist: FinalistCandidate) -> dict[str, Any] | None:
+        if abandoned_legacy_run_dir is None:
+            return None
+        trial_dir = (
+            abandoned_legacy_run_dir
+            / "finalists"
+            / _safe_slug(finalist.finalist_id)
+            / "trials"
+            / "trial_001"
+        )
+        if not trial_dir.exists():
+            return None
+        spec_payload = _load_json_payload(_finalist_trial_spec_path(trial_dir))
+        if not isinstance(spec_payload, dict):
+            return None
+        state_payload = _load_json_payload(_finalist_trial_state_path(trial_dir))
+        summary_payload = _load_json_payload(_finalist_trial_summary_path(trial_dir))
+        spec_dict = dict(spec_payload)
+        state_dict = dict(state_payload) if isinstance(state_payload, dict) else {}
+        summary_dict = dict(summary_payload) if isinstance(summary_payload, dict) else {}
+        params = copy.deepcopy(dict(spec_dict.get("trial_params", {})))
+        temporal_payload = dict(spec_dict.get("temporal", {}))
+        mixer_payload = dict(spec_dict.get("mixer", {}))
+        mapping_payload = dict(spec_dict.get("mapping", {}))
+        env_payload = dict(spec_dict.get("env", {}))
+        rl_payload = dict(spec_dict.get("rl", {}))
+        params.setdefault("lookback", int(env_payload.get("lookback", default_lookback)))
+        params.setdefault("logit_scale", float(mapping_payload.get("logit_scale", finalist.logit_scale)))
+        params.setdefault("cash_scale", float(mapping_payload.get("cash_scale", finalist.cash_scale)))
+        if "learning_rate" not in params and "learning_rate" in rl_payload:
+            params["learning_rate"] = float(rl_payload["learning_rate"])
+        if finalist.variant.temporal == "PatchTST":
+            params.setdefault("enc_patch_len", int(temporal_payload.get("patch_len", 16)))
+            params.setdefault(
+                "enc_stride_ratio",
+                float(
+                    temporal_payload.get(
+                        "stride_ratio",
+                        float(temporal_payload.get("stride", 1)) / max(1.0, float(temporal_payload.get("patch_len", 1))),
+                    ),
+                ),
+            )
+            params.setdefault("enc_d_model", int(temporal_payload.get("d_model", 128)))
+            params.setdefault("enc_n_heads", int(temporal_payload.get("n_heads", 8)))
+            params.setdefault(
+                "enc_n_layers",
+                int(temporal_payload.get("n_layers", temporal_payload.get("num_layers", 3))),
+            )
+        elif finalist.variant.temporal == "TCN":
+            params.setdefault("enc_kernel_size", int(temporal_payload.get("kernel_size", 3)))
+            params.setdefault("enc_num_layers", int(temporal_payload.get("num_layers", 6)))
+            params.setdefault("enc_channels", int(temporal_payload.get("channel_width", 64)))
+        elif finalist.variant.temporal == "Mamba":
+            params.setdefault("enc_d_model", int(temporal_payload.get("d_model", 128)))
+            params.setdefault("enc_n_layers", int(temporal_payload.get("n_layers", 4)))
+            params.setdefault("enc_d_conv", int(temporal_payload.get("d_conv", 2)))
+        if finalist.variant.mixer == "Attn":
+            params.setdefault("mix_n_heads", int(mixer_payload.get("n_heads", 8)))
+            params.setdefault("mix_num_layers", int(mixer_payload.get("num_layers", 1)))
+        elif finalist.variant.mixer == "DeepSets":
+            params.setdefault("mix_hidden_dim", int(mixer_payload.get("hidden_dim", 128)))
+            params.setdefault("mix_num_layers", int(mixer_payload.get("num_layers", 2)))
+        objective_payload = dict(summary_dict.get("objective", {})) if isinstance(summary_dict.get("objective"), dict) else {}
+        value = _to_optional_float(objective_payload.get("score"))
+        if value is None:
+            value = _to_optional_float(summary_dict.get("val_score"))
+        return {
+            "params": params,
+            "value": value,
+            "status": str(state_dict.get("status", summary_dict.get("status", "unknown"))),
+            "last_error": state_dict.get("last_error", summary_dict.get("last_error")),
+            "trial_dir": trial_dir,
+        }
 
     def _load_existing_finalist_results(finalist: FinalistCandidate) -> list[FinalOptunaTrialResult]:
         items: list[FinalOptunaTrialResult] = []
@@ -14590,9 +15405,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "last_error": None if last_error is None else str(last_error),
         }
     algo_offset = STRUCTURAL_ALGORITHM_OFFSETS
-    phase3_1_logit_scale, phase3_1_cash_scale = _resolve_scale_probe_winner(auto_report)
+    phase3_1_logit_scale = float(pinned_scale_cfg["logit_scale"])
+    phase3_1_cash_scale = float(pinned_scale_cfg["cash_scale"])
     print(
         "FINAL_OPTUNA_DEFAULT_SCALE "
+        f"scale_source={pinned_scale_cfg['scale_source']} "
         f"logit_scale={phase3_1_logit_scale} cash_scale={phase3_1_cash_scale}",
         flush=True,
     )
@@ -14612,9 +15429,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "FINAL_OPTUNA_FOLD_PRUNE_CONFIG "
         f"scale_range_ratio={scale_range_ratio:.3f} "
         f"warmup_folds={int(min_prune_folds)} "
-        f"hard_gate=max_drawdown<={float(hard_filters.max_drawdown_limit):.2f},"
-        f"max_turnover<={float(hard_filters.max_turnover_limit):.2f},"
-        f"min_total_return>={float(hard_filters.min_total_return):.1f} "
+        f"hard_gate_return=completed_folds>=3_and_median_total_return>={float(hard_filters.min_total_return):.1f},"
+        f"max_drawdown<={float(hard_filters.max_drawdown_limit):.2f},"
+        f"max_turnover<={float(hard_filters.max_turnover_limit):.2f} "
         f"gap_rule=median_sharpe_so_far<best_median_sharpe-0.2 after>={int(min_prune_folds)}folds",
         flush=True,
     )
@@ -14663,14 +15480,14 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 }
                 base_rl = dict(rl_cfg.get(finalist.algorithm, {}))
                 scale_logit_bounds = _resolve_loguniform_bounds(
-                    center=phase3_1_logit_scale if phase3_1_logit_scale is not None else finalist.logit_scale,
+                    center=float(phase3_1_logit_scale),
                     fallback_values=[
                         float(v) for v in _as_list(search_cfg.get("logit_scales", [finalist.logit_scale]))
                     ],
                     range_ratio=scale_range_ratio,
                 )
                 scale_cash_bounds = _resolve_loguniform_bounds(
-                    center=phase3_1_cash_scale if phase3_1_cash_scale is not None else finalist.cash_scale,
+                    center=float(phase3_1_cash_scale),
                     fallback_values=[
                         float(v) for v in _as_list(search_cfg.get("cash_scales", [finalist.cash_scale]))
                     ],
@@ -14679,6 +15496,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 print(
                     "FINAL_OPTUNA_SCALE_BOUNDS "
                     f"finalist={finalist.finalist_id} "
+                    f"scale_source={pinned_scale_cfg['scale_source']} "
+                    f"default_logit_scale={float(phase3_1_logit_scale):.6f} "
+                    f"default_cash_scale={float(phase3_1_cash_scale):.6f} "
                     f"logit_scale_low={float(scale_logit_bounds[0]):.6f} "
                     f"logit_scale_high={float(scale_logit_bounds[1]):.6f} "
                     f"cash_scale_low={float(scale_cash_bounds[0]):.6f} "
@@ -14706,6 +15526,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 }
                 finalist_prune_counts = {
                     "hard_gate": 0,
+                    "hard_gate_return_median": 0,
+                    "hard_gate_mdd": 0,
+                    "hard_gate_turnover": 0,
                     "hyperband": 0,
                     "gap_rule": 0,
                     "other": 0,
@@ -14719,11 +15542,24 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     finalist_index=int(finalist_idx),
                     pruner_name=str(pruner_name),
                 )
+                study_name = (
+                    f"final_optuna_{final_optuna_study_namespace}_{run_id}_"
+                    f"{_safe_slug(finalist.finalist_id)}"
+                )
+                print(
+                    "FINAL_OPTUNA_STUDY_CREATE "
+                    f"finalist={finalist.finalist_id} "
+                    "reason=static_search_space_after_dynamic_space_fix "
+                    f"legacy_study_namespace={PHASE3_FINAL_OPTUNA_LEGACY_STUDY_NAMESPACE} "
+                    f"study_namespace={final_optuna_study_namespace} "
+                    f"study_name={study_name}",
+                    flush=True,
+                )
                 study = optuna.create_study(
                     direction="minimize",
                     sampler=sampler,
                     pruner=pruner,
-                    study_name=f"final_optuna_{finalist.finalist_id}",
+                    study_name=study_name,
                 )
 
                 def _objective(trial: Any) -> float:
@@ -14773,11 +15609,19 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         ),
                     )
                     topk = finalist.topk
+                    patch_validation_is_valid = True
+                    patch_validation_reason: str | None = None
                     patch_validation_details: dict[str, Any] | None = None
                     if finalist.variant.temporal == "PatchTST":
-                        _, _, patch_validation_details = _phase3_validate_patchtst_trial_config(
+                        (
+                            patch_validation_is_valid,
+                            patch_validation_reason,
+                            patch_validation_details,
+                        ) = _phase3_validate_patchtst_optuna_sample(
                             lookback=int(lookback),
                             temporal_cfg=temporal_override,
+                            patch_cfg=dict(search_cfg.get("patchtst", {})),
+                            default_temporal=base_temporal,
                         )
                     learning_rate = float(
                         _phase3_optuna_categorical(
@@ -14807,6 +15651,12 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         "algorithm": finalist.algorithm,
                         "trial_seed": int(trial_seed),
                         "trial_params": copy.deepcopy(dict(trial.params)),
+                        "scale_source": str(pinned_scale_cfg["scale_source"]),
+                        "default_scale_center": _phase3_default_scale_center_payload(
+                            logit_scale=phase3_1_logit_scale,
+                            cash_scale=phase3_1_cash_scale,
+                        ),
+                        "phase32_log_local_tuning": bool(pinned_scale_cfg["phase32_log_local_tuning"]),
                         "temporal": copy.deepcopy(temporal_override),
                         "mixer": copy.deepcopy(mixer_override),
                         "mapping": {
@@ -14821,7 +15671,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             "min_trade_notional": float(base_env["min_trade_notional"]),
                             "min_weight": float(base_env["min_weight"]),
                         },
-                        "patchtst_validation": copy.deepcopy(patch_validation_details),
+                        "patchtst_validation": (
+                            None
+                            if patch_validation_details is None
+                            else {
+                                **copy.deepcopy(patch_validation_details),
+                                "valid": bool(patch_validation_is_valid),
+                                "reason": patch_validation_reason,
+                            }
+                        ),
                         "rl": copy.deepcopy(dict(rl_override)),
                         "seed_aggregation": {
                             "method": aggregate_method,
@@ -14840,10 +15698,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         trial_spec_path=trial_spec_path,
                     )
                     if finalist.variant.temporal == "PatchTST":
-                        valid, reason, details = _phase3_validate_patchtst_trial_config(
-                            lookback=int(lookback),
-                            temporal_cfg=temporal_override,
-                        )
+                        valid = bool(patch_validation_is_valid)
+                        reason = patch_validation_reason
+                        details = copy.deepcopy(patch_validation_details or {})
                         trial.set_user_attr("patchtst_patch_tokens", int(details.get("patch_tokens", 0)))
                         trial.set_user_attr("patchtst_preferred", int(bool(details.get("preferred", False))))
                         if not valid and reason is not None:
@@ -15083,6 +15940,14 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                                 bucket = _phase3_fold_prune_bucket(reason)
                                 with finalist_lock:
                                     finalist_prune_counts["total"] = int(finalist_prune_counts["total"]) + 1
+                                    if bucket in {
+                                        "hard_gate_return_median",
+                                        "hard_gate_mdd",
+                                        "hard_gate_turnover",
+                                    }:
+                                        finalist_prune_counts["hard_gate"] = (
+                                            int(finalist_prune_counts["hard_gate"]) + 1
+                                        )
                                     finalist_prune_counts[bucket] = int(finalist_prune_counts.get(bucket, 0)) + 1
                                 _update_finalist_trial_state(
                                     trial_dir,
@@ -15111,6 +15976,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                                 )
                                 _refresh_final_optuna_trial_registry()
                                 trial.set_user_attr("phase3_fold_prune_reason", reason)
+                                trial.set_user_attr("phase3_fold_prune_bucket", bucket)
                                 print(
                                     "FINAL_OPTUNA_FOLD_PRUNE "
                                     f"finalist={finalist.finalist_id} "
@@ -15267,6 +16133,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             "metrics_by_fold": copy.deepcopy(list(result.metrics_by_fold)),
                             "metrics_agg": copy.deepcopy(dict(result.metrics_agg)),
                             "val_score": float(aggregate_score),
+                            **_phase3_summary_metric_fields(
+                                metrics_agg=dict(result.metrics_agg),
+                                val_sharpe=float(agg_val_sharpe),
+                            ),
+                            **_phase3_summary_scale_fields(
+                                scale_source=str(pinned_scale_cfg["scale_source"]),
+                                default_logit_scale=phase3_1_logit_scale,
+                                default_cash_scale=phase3_1_cash_scale,
+                            ),
                             "seed_runs": copy.deepcopy(seed_run_payloads),
                             "objective": copy.deepcopy(objective_payload),
                             "artifact_policy": {
@@ -15349,6 +16224,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             temporal_override=copy.deepcopy(temporal_override),
                             mixer_override=copy.deepcopy(mixer_override),
                             trial_rl_cfg=trial_rl_cfg,
+                            scale_source=str(pinned_scale_cfg["scale_source"]),
+                            default_logit_scale=phase3_1_logit_scale,
+                            default_cash_scale=phase3_1_cash_scale,
                             exc=exc,
                             seed_index=current_seed_index,
                             run_seed=current_run_seed,
@@ -15402,6 +16280,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         )
                         _write_json_atomic(_finalist_trial_summary_path(trial_dir), failure_summary_payload)
                         trial.set_user_attr("failure_type", str(failure_record["failure_type"]))
+                        trial.set_user_attr("phase3_terminal_reason", str(failure_record["terminal_reason"]))
                         trial.set_user_attr("failure_stage", str(failure_record["failure_stage"]))
                         trial.set_user_attr("phase3_algorithm", str(finalist.algorithm))
                         trial.set_user_attr("phase3_variant", str(finalist.variant.signature))
@@ -15436,10 +16315,108 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             raise _Phase3FinalOptunaCudaOOM(str(failure_record["last_error"])) from exc
                         raise
 
+                def _validate_enqueued_params(
+                    params: dict[str, Any],
+                ) -> tuple[bool, str | None, dict[str, Any] | None]:
+                    logit_scale = _to_optional_float(params.get("logit_scale"))
+                    cash_scale = _to_optional_float(params.get("cash_scale"))
+                    if (
+                        logit_scale is None
+                        or logit_scale < float(scale_logit_bounds[0])
+                        or logit_scale > float(scale_logit_bounds[1])
+                        or cash_scale is None
+                        or cash_scale < float(scale_cash_bounds[0])
+                        or cash_scale > float(scale_cash_bounds[1])
+                    ):
+                        return False, "param_outside_local_scale_bounds", None
+                    if int(params.get("lookback", base_env["lookback"])) not in lookback_choices:
+                        return False, "param_outside_refinement_space", None
+                    patch_details: dict[str, Any] | None = None
+                    if finalist.variant.temporal == "PatchTST":
+                        patch_cfg = dict(search_cfg.get("patchtst", {}))
+                        static_space = _phase3_resolve_patchtst_static_sampling_space(
+                            patch_cfg=patch_cfg,
+                            default_temporal=base_temporal,
+                        )
+                        if (
+                            int(params["enc_patch_len"]) not in static_space["patch_len_choices"]
+                            or float(params["enc_stride_ratio"]) not in static_space["stride_ratio_choices"]
+                            or int(params["enc_d_model"]) not in static_space["d_model_choices"]
+                            or int(params["enc_n_layers"]) not in static_space["n_layers_choices"]
+                            or int(params["enc_n_heads"]) not in static_space["n_heads_choices"]
+                        ):
+                            return False, "param_outside_refinement_space", None
+                        temporal_for_validation = copy.deepcopy(base_temporal)
+                        temporal_for_validation["patch_len"] = int(params["enc_patch_len"])
+                        temporal_for_validation["stride_ratio"] = float(params["enc_stride_ratio"])
+                        temporal_for_validation["stride"] = _phase3_patchtst_stride(
+                            patch_len=int(params["enc_patch_len"]),
+                            stride_ratio=float(params["enc_stride_ratio"]),
+                        )
+                        temporal_for_validation["d_model"] = int(params["enc_d_model"])
+                        temporal_for_validation["n_heads"] = int(params["enc_n_heads"])
+                        temporal_for_validation["n_layers"] = int(params["enc_n_layers"])
+                        temporal_for_validation["num_layers"] = int(params["enc_n_layers"])
+                        valid, reason, details = _phase3_validate_patchtst_optuna_sample(
+                            lookback=int(params["lookback"]),
+                            temporal_cfg=temporal_for_validation,
+                            patch_cfg=patch_cfg,
+                            default_temporal=base_temporal,
+                        )
+                        patch_details = copy.deepcopy(details)
+                        if not valid and reason is not None:
+                            message = _phase3_format_patchtst_validation_message(
+                                reason=reason,
+                                details=details,
+                            )
+                            return False, f"invalid_patch_config:{message}", patch_details
+                    elif finalist.variant.temporal == "TCN":
+                        tcn_cfg = dict(search_cfg.get("tcn", {}))
+                        if (
+                            int(params["enc_kernel_size"])
+                            not in [int(v) for v in _as_list(tcn_cfg.get("kernel_size", [2, 3, 5]))]
+                            or int(params["enc_num_layers"])
+                            not in [int(v) for v in _as_list(tcn_cfg.get("num_layers", [4, 6, 8]))]
+                            or int(params["enc_channels"])
+                            not in [int(v) for v in _as_list(tcn_cfg.get("channels", [32, 64, 128]))]
+                        ):
+                            return False, "param_outside_refinement_space", None
+                    elif finalist.variant.temporal == "Mamba":
+                        mamba_cfg = dict(search_cfg.get("mamba", {}))
+                        if (
+                            int(params["enc_d_model"])
+                            not in [int(v) for v in _as_list(mamba_cfg.get("d_model", [64, 128]))]
+                            or int(params["enc_n_layers"])
+                            not in [int(v) for v in _as_list(mamba_cfg.get("n_layers", [2, 4, 6]))]
+                            or int(params["enc_d_conv"])
+                            not in [int(v) for v in _as_list(mamba_cfg.get("d_conv", [2, 4]))]
+                        ):
+                            return False, "param_outside_refinement_space", None
+
+                    if finalist.variant.mixer == "Attn":
+                        attn_cfg = dict(search_cfg.get("mixer_attn", {}))
+                        if (
+                            int(params["mix_n_heads"])
+                            not in [int(v) for v in _as_list(attn_cfg.get("n_heads", [4, 8, 16]))]
+                            or int(params["mix_num_layers"])
+                            not in [int(v) for v in _as_list(attn_cfg.get("num_layers", [1, 2, 3]))]
+                        ):
+                            return False, "param_outside_refinement_space", patch_details
+                    elif finalist.variant.mixer == "DeepSets":
+                        deepsets_cfg = dict(search_cfg.get("mixer_deepsets", {}))
+                        if (
+                            int(params["mix_hidden_dim"])
+                            not in [int(v) for v in _as_list(deepsets_cfg.get("hidden_dim", [64, 128]))]
+                            or int(params["mix_num_layers"])
+                            not in [int(v) for v in _as_list(deepsets_cfg.get("num_layers", [1, 2, 3]))]
+                        ):
+                            return False, "param_outside_refinement_space", patch_details
+                    return True, None, patch_details
+
                 if bool(optuna_cfg.get("enqueue_base_trial", True)):
                     base_params: dict[str, Any] = {
-                        "logit_scale": float(finalist.logit_scale),
-                        "cash_scale": float(finalist.cash_scale),
+                        "logit_scale": float(phase3_1_logit_scale),
+                        "cash_scale": float(phase3_1_cash_scale),
                         "lookback": int(base_env["lookback"]),
                         "learning_rate": float(base_rl.get("learning_rate", 3e-4)),
                     }
@@ -15486,126 +16463,110 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         base_params["rl_q_weight"] = float(base_rl.get("q_weight", 1.0))
                         if normalized_algo == "dtql":
                             base_params["rl_trust_region_weight"] = float(base_rl.get("trust_region_weight", 0.5))
-                    base_enqueue_allowed = True
-                    base_enqueue_reason: str | None = None
-                    if finalist.variant.temporal == "PatchTST":
-                        patch_cfg = dict(search_cfg.get("patchtst", {}))
-                        patch_len_choices = [int(v) for v in _as_list(patch_cfg.get("patch_len", [4, 8, 12, 16]))]
-                        stride_ratio_choices = [float(v) for v in _as_list(patch_cfg.get("stride_ratio", [0.25, 0.5]))]
-                        d_model_choices = [int(v) for v in _as_list(patch_cfg.get("d_model", [64, 128]))]
-                        layer_choices = [int(v) for v in _as_list(patch_cfg.get("n_layers", [2, 3, 4]))]
-                        n_heads_map_raw = patch_cfg.get("n_heads_by_d_model", {})
-                        n_heads_map = dict(n_heads_map_raw) if isinstance(n_heads_map_raw, dict) else {}
-                        head_candidates = [
-                            int(v)
-                            for v in _as_list(
-                                n_heads_map.get(
-                                    str(int(base_params["enc_d_model"])),
-                                    [max(1, int(base_params["enc_d_model"]) // 16)],
-                                ),
-                            )
-                        ]
-                        if (
-                            int(base_params["enc_patch_len"]) not in patch_len_choices
-                            or float(base_params["enc_stride_ratio"]) not in stride_ratio_choices
-                            or int(base_params["enc_d_model"]) not in d_model_choices
-                            or int(base_params["enc_n_layers"]) not in layer_choices
-                            or int(base_params["enc_n_heads"]) not in head_candidates
-                        ):
-                            base_enqueue_allowed = False
-                            base_enqueue_reason = "base_param_outside_refinement_space"
-                    elif finalist.variant.temporal == "TCN":
-                        tcn_cfg = dict(search_cfg.get("tcn", {}))
-                        if (
-                            int(base_params["enc_kernel_size"])
-                            not in [int(v) for v in _as_list(tcn_cfg.get("kernel_size", [2, 3, 5]))]
-                            or int(base_params["enc_num_layers"])
-                            not in [int(v) for v in _as_list(tcn_cfg.get("num_layers", [4, 6, 8]))]
-                            or int(base_params["enc_channels"])
-                            not in [int(v) for v in _as_list(tcn_cfg.get("channels", [32, 64, 128]))]
-                        ):
-                            base_enqueue_allowed = False
-                            base_enqueue_reason = "base_param_outside_refinement_space"
-                    elif finalist.variant.temporal == "Mamba":
-                        mamba_cfg = dict(search_cfg.get("mamba", {}))
-                        if (
-                            int(base_params["enc_d_model"])
-                            not in [int(v) for v in _as_list(mamba_cfg.get("d_model", [64, 128]))]
-                            or int(base_params["enc_n_layers"])
-                            not in [int(v) for v in _as_list(mamba_cfg.get("n_layers", [2, 4, 6]))]
-                            or int(base_params["enc_d_conv"])
-                            not in [int(v) for v in _as_list(mamba_cfg.get("d_conv", [2, 4]))]
-                        ):
-                            base_enqueue_allowed = False
-                            base_enqueue_reason = "base_param_outside_refinement_space"
 
-                    if base_enqueue_allowed and finalist.variant.mixer == "Attn":
-                        attn_cfg = dict(search_cfg.get("mixer_attn", {}))
-                        if (
-                            int(base_params["mix_n_heads"])
-                            not in [int(v) for v in _as_list(attn_cfg.get("n_heads", [4, 8, 16]))]
-                            or int(base_params["mix_num_layers"])
-                            not in [int(v) for v in _as_list(attn_cfg.get("num_layers", [1, 2, 3]))]
-                        ):
-                            base_enqueue_allowed = False
-                            base_enqueue_reason = "base_param_outside_refinement_space"
-                    elif base_enqueue_allowed and finalist.variant.mixer == "DeepSets":
-                        deepsets_cfg = dict(search_cfg.get("mixer_deepsets", {}))
-                        if (
-                            int(base_params["mix_hidden_dim"])
-                            not in [int(v) for v in _as_list(deepsets_cfg.get("hidden_dim", [64, 128]))]
-                            or int(base_params["mix_num_layers"])
-                            not in [int(v) for v in _as_list(deepsets_cfg.get("num_layers", [1, 2, 3]))]
-                        ):
-                            base_enqueue_allowed = False
-                            base_enqueue_reason = "base_param_outside_refinement_space"
-
-                    if not base_enqueue_allowed:
+                    legacy_trial0 = _load_abandoned_legacy_trial0(finalist)
+                    if legacy_trial0 is not None:
+                        legacy_value = legacy_trial0.get("value")
+                        legacy_value_text = (
+                            "unknown"
+                            if legacy_value is None
+                            else f"{float(legacy_value):.6f}"
+                        )
                         print(
-                            "FINAL_OPTUNA_SKIP_BASE_ENQUEUE "
+                            "FINAL_OPTUNA_LEGACY_TRIAL0 "
                             f"finalist={finalist.finalist_id} "
-                            f"reason={base_enqueue_reason}",
+                            f"source_run_id={abandoned_legacy_run_id} "
+                            f"status={legacy_trial0['status']} "
+                            f"objective={legacy_value_text} "
+                            f"last_error={legacy_trial0.get('last_error')} "
+                            f"trial_dir={legacy_trial0['trial_dir']} "
+                            f"params={json.dumps(legacy_trial0['params'], sort_keys=True)}",
                             flush=True,
                         )
-                    elif finalist.variant.temporal == "PatchTST":
-                        base_temporal_for_validation = copy.deepcopy(base_temporal)
-                        base_temporal_for_validation["patch_len"] = int(base_params["enc_patch_len"])
-                        base_temporal_for_validation["stride_ratio"] = float(base_params["enc_stride_ratio"])
-                        base_temporal_for_validation["stride"] = _phase3_patchtst_stride(
-                            patch_len=int(base_params["enc_patch_len"]),
-                            stride_ratio=float(base_params["enc_stride_ratio"]),
+                        legacy_enqueue_allowed, legacy_enqueue_reason, legacy_patch_details = _validate_enqueued_params(
+                            dict(legacy_trial0["params"]),
                         )
-                        valid, reason, details = _phase3_validate_patchtst_trial_config(
-                            lookback=int(base_params["lookback"]),
-                            temporal_cfg=base_temporal_for_validation,
-                        )
-                        if not valid and reason is not None:
-                            message = _phase3_format_patchtst_validation_message(
-                                reason=reason,
-                                details=details,
+                        if not legacy_enqueue_allowed:
+                            if isinstance(legacy_enqueue_reason, str) and legacy_enqueue_reason.startswith(
+                                "invalid_patch_config:",
+                            ):
+                                print(
+                                    "FINAL_OPTUNA_INVALID_PATCH_CONFIG "
+                                    f"finalist={finalist.finalist_id} "
+                                    "trial_id=legacy_trial0_enqueue "
+                                    f"{legacy_enqueue_reason.split(':', 1)[1]}",
+                                    flush=True,
+                                )
+                            else:
+                                print(
+                                    "FINAL_OPTUNA_SKIP_LEGACY_TRIAL0_ENQUEUE "
+                                    f"finalist={finalist.finalist_id} "
+                                    f"reason={legacy_enqueue_reason}",
+                                    flush=True,
+                                )
+                        elif dict(legacy_trial0["params"]) == base_params:
+                            print(
+                                "FINAL_OPTUNA_SKIP_LEGACY_TRIAL0_ENQUEUE "
+                                f"finalist={finalist.finalist_id} "
+                                "reason=duplicate_of_base_enqueue",
+                                flush=True,
                             )
+                        else:
+                            if legacy_patch_details is not None and not bool(legacy_patch_details.get("preferred", False)):
+                                message = _phase3_format_patchtst_validation_message(
+                                    reason="patch_tokens_borderline_preferred_lt_3",
+                                    details=legacy_patch_details,
+                                )
+                                print(
+                                    "FINAL_OPTUNA_BORDERLINE_PATCH_CONFIG "
+                                    f"finalist={finalist.finalist_id} "
+                                    "trial_id=legacy_trial0_enqueue "
+                                    f"{message}",
+                                    flush=True,
+                                )
+                            study.enqueue_trial(dict(legacy_trial0["params"]))
+                            print(
+                                "FINAL_OPTUNA_LEGACY_TRIAL0_ENQUEUE "
+                                f"finalist={finalist.finalist_id} "
+                                f"source_run_id={abandoned_legacy_run_id} "
+                                f"trial_dir={legacy_trial0['trial_dir']}",
+                                flush=True,
+                            )
+
+                    base_enqueue_allowed, base_enqueue_reason, base_patch_details = _validate_enqueued_params(
+                        base_params,
+                    )
+                    if not base_enqueue_allowed:
+                        if isinstance(base_enqueue_reason, str) and base_enqueue_reason.startswith(
+                            "invalid_patch_config:",
+                        ):
                             print(
                                 "FINAL_OPTUNA_INVALID_PATCH_CONFIG "
+                                f"finalist={finalist.finalist_id} "
+                                "trial_id=base_enqueue "
+                                f"{base_enqueue_reason.split(':', 1)[1]}",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                "FINAL_OPTUNA_SKIP_BASE_ENQUEUE "
+                                f"finalist={finalist.finalist_id} "
+                                f"reason={base_enqueue_reason}",
+                                flush=True,
+                            )
+                    else:
+                        if base_patch_details is not None and not bool(base_patch_details.get("preferred", False)):
+                            message = _phase3_format_patchtst_validation_message(
+                                reason="patch_tokens_borderline_preferred_lt_3",
+                                details=base_patch_details,
+                            )
+                            print(
+                                "FINAL_OPTUNA_BORDERLINE_PATCH_CONFIG "
                                 f"finalist={finalist.finalist_id} "
                                 "trial_id=base_enqueue "
                                 f"{message}",
                                 flush=True,
                             )
-                        else:
-                            if not bool(details.get("preferred", False)):
-                                message = _phase3_format_patchtst_validation_message(
-                                    reason="patch_tokens_borderline_preferred_lt_3",
-                                    details=details,
-                                )
-                                print(
-                                    "FINAL_OPTUNA_BORDERLINE_PATCH_CONFIG "
-                                    f"finalist={finalist.finalist_id} "
-                                    "trial_id=base_enqueue "
-                                    f"{message}",
-                                    flush=True,
-                                )
-                            study.enqueue_trial(base_params)
-                    else:
                         study.enqueue_trial(base_params)
 
                 study_n_jobs = int(
@@ -15624,6 +16585,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     f"finalist={finalist.finalist_id} "
                     f"total={int(finalist_prune_counts['total'])} "
                     f"hard_gate={int(finalist_prune_counts['hard_gate'])} "
+                    f"hard_gate_return_median={int(finalist_prune_counts['hard_gate_return_median'])} "
+                    f"hard_gate_mdd={int(finalist_prune_counts['hard_gate_mdd'])} "
+                    f"hard_gate_turnover={int(finalist_prune_counts['hard_gate_turnover'])} "
                     f"hyperband={int(finalist_prune_counts['hyperband'])} "
                     f"gap_rule={int(finalist_prune_counts['gap_rule'])} "
                     f"other={int(finalist_prune_counts['other'])}",
@@ -15649,6 +16613,12 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     "variant": finalist.variant.signature,
                     "algorithm": finalist.algorithm,
                     "trial_seed": int(trial_seed),
+                    "scale_source": str(pinned_scale_cfg["scale_source"]),
+                    "default_scale_center": _phase3_default_scale_center_payload(
+                        logit_scale=phase3_1_logit_scale,
+                        cash_scale=phase3_1_cash_scale,
+                    ),
+                    "phase32_log_local_tuning": bool(pinned_scale_cfg["phase32_log_local_tuning"]),
                     "temporal": copy.deepcopy(dict(spec["temporal"])),
                     "mixer": copy.deepcopy(dict(spec["mixer"])),
                     "mapping": copy.deepcopy(dict(spec["mapping"])),
@@ -15880,6 +16850,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     "metrics_by_fold": copy.deepcopy(list(metrics_by_fold)),
                     "metrics_agg": copy.deepcopy(dict(metrics_agg)),
                     "val_score": float(objective_payload["score"]),
+                    **_phase3_summary_metric_fields(
+                        metrics_agg=dict(metrics_agg),
+                        val_sharpe=float(val_sharpe),
+                    ),
+                    **_phase3_summary_scale_fields(
+                        scale_source=str(pinned_scale_cfg["scale_source"]),
+                        default_logit_scale=phase3_1_logit_scale,
+                        default_cash_scale=phase3_1_cash_scale,
+                    ),
                     "seed_runs": [
                         {
                             "seed": int(trial_seed),
@@ -16105,6 +17084,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     total_fold_prune_counts = {
         "total": 0,
         "hard_gate": 0,
+        "hard_gate_return_median": 0,
+        "hard_gate_mdd": 0,
+        "hard_gate_turnover": 0,
         "hyperband": 0,
         "gap_rule": 0,
         "other": 0,
@@ -16136,6 +17118,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     "logit_scale": item.logit_scale,
                     "cash_scale": item.cash_scale,
                     "topk": item.topk,
+                    "scale_source": str(pinned_scale_cfg["scale_source"]),
+                    "default_scale_center": _phase3_default_scale_center_payload(
+                        logit_scale=phase3_1_logit_scale,
+                        cash_scale=phase3_1_cash_scale,
+                    ),
                     "lookback": item.lookback,
                     "band_weight": item.band_weight,
                     "band_notional": item.band_notional,
@@ -16167,6 +17154,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "alignment_registry_path": str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
         "source_auto_iteration_report": str(report_path),
         "trial_registry_path": manifest.get("trial_registry_path"),
+        "phase3_scale_handoff": copy.deepcopy(dict(manifest.get("phase3_scale_handoff", {}))),
         "trial_parallel": {
             "sb3": int(trial_parallel["sb3"]),
             "diffusion": int(trial_parallel["diffusion"]),
@@ -16191,6 +17179,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         "phase3_1_scale_probe_winner": {
             "logit_scale": phase3_1_logit_scale,
             "cash_scale": phase3_1_cash_scale,
+            "scale_source": str(pinned_scale_cfg["scale_source"]),
         },
         "optuna": {
             "enabled": bool(use_real_optuna),
@@ -16227,7 +17216,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 "warmup_folds": int(min_prune_folds),
                 "threshold_gap": 0.2,
                 "hard_gate": {
-                    "min_total_return": float(hard_filters.min_total_return),
+                    "return_rule": {
+                        "gate_type": "median_total_return",
+                        "min_completed_folds": 3,
+                        "gate_threshold": float(hard_filters.min_total_return),
+                    },
                     "max_drawdown": float(hard_filters.max_drawdown_limit),
                     "max_turnover": float(hard_filters.max_turnover_limit),
                 },
