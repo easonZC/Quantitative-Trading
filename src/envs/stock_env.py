@@ -82,6 +82,7 @@ class StockEnv(_EnvBase):
         band_weight: float = 0.01,
         band_notional: float = 50.0,
         min_trade_notional: float = 25.0,
+        force_stock_exposure: float | None = None,
         skip_data_valid_mask: bool = False,
         enable_data_cache: bool = True,
         enable_disk_cache: bool = False,
@@ -127,6 +128,13 @@ class StockEnv(_EnvBase):
         self.band_weight = float(band_weight)
         self.band_notional = float(band_notional)
         self.min_trade_notional = float(min_trade_notional)
+        if force_stock_exposure is None:
+            self.force_stock_exposure = None
+        else:
+            exposure = float(force_stock_exposure)
+            if exposure < 0.0 or exposure > 1.0:
+                raise ValueError("force_stock_exposure must be within [0, 1]")
+            self.force_stock_exposure = exposure
         self.skip_data_valid_mask = bool(skip_data_valid_mask)
         self.enable_data_cache = bool(enable_data_cache)
         self.enable_disk_cache = bool(enable_disk_cache)
@@ -241,6 +249,7 @@ class StockEnv(_EnvBase):
         self._band_keep_mask_buf = np.empty(self.num_assets, dtype=bool)
         self._band_tiny_mask_buf = np.empty(self.num_assets, dtype=bool)
         self._band_weight_out_buf = np.empty(self.num_assets + 1, dtype=np.float64)
+        self._force_weight_out_buf = np.empty(self.num_assets + 1, dtype=np.float64)
         self._safe_prices_buf = np.empty(self.num_assets, dtype=np.float64)
         self._current_values_buf = np.empty(self.num_assets, dtype=np.float64)
         self._target_values_buf = np.empty(self.num_assets, dtype=np.float64)
@@ -359,6 +368,8 @@ class StockEnv(_EnvBase):
                 tradeable_mask=mask_t,
                 nav=nav_before_trade,
             )
+        if self.force_stock_exposure is not None:
+            w_target = self._apply_force_stock_exposure(w_target=w_target)
 
         nav_after_trade, turnover_dollar, fees_dollar = self._rebalance_to_target(
             w_target=w_target,
@@ -897,6 +908,38 @@ class StockEnv(_EnvBase):
             np.divide(stock_target, stock_sum, out=out[:-1])
         out[-1] = max(0.0, 1.0 - out[:-1].sum())
         out /= max(out.sum(), 1e-12)
+        return out
+
+    def _apply_force_stock_exposure(
+        self,
+        *,
+        w_target: np.ndarray,
+    ) -> np.ndarray:
+        target = self.force_stock_exposure
+        if target is None:
+            return w_target
+        target = float(target)
+        out = self._force_weight_out_buf
+        out.fill(0.0)
+        if target <= 0.0:
+            out[-1] = 1.0
+            return out
+
+        stock = w_target[:-1]
+        stock_sum = float(stock.sum())
+        if stock_sum <= 0.0:
+            out[-1] = 1.0
+            return out
+
+        scale = target / stock_sum
+        np.multiply(stock, scale, out=out[:-1])
+        out[-1] = max(0.0, 1.0 - out[:-1].sum())
+        total = float(out.sum())
+        if total <= 0.0:
+            out.fill(0.0)
+            out[-1] = 1.0
+            return out
+        out /= total
         return out
 
     def _rebalance_to_target(

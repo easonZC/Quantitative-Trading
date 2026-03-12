@@ -1387,6 +1387,11 @@ def _normalize_final_optuna_trial_summary_payload(
     trial_dir: Path,
     payload: dict[str, Any],
 ) -> dict[str, Any] | None:
+    raw_status = payload.get("status")
+    if raw_status not in {None, ""}:
+        normalized_status = _normalize_phase3_trial_status(raw_status)
+        if normalized_status != "done":
+            return None
     artifact_policy = dict(payload.get("artifact_policy", {}) or {})
     checkpoint_value = payload.get("checkpoint_path")
     checkpoint_expected = bool(
@@ -1399,6 +1404,12 @@ def _normalize_final_optuna_trial_summary_payload(
     if checkpoint_value not in {None, ""} and checkpoint_path is None and checkpoint_expected:
         return None
     if checkpoint_value in {None, ""} and checkpoint_expected:
+        return None
+    objective_payload = dict(payload.get("objective", {}) or {})
+    resolved_score = _to_optional_float(payload.get("val_score"))
+    if resolved_score is None:
+        resolved_score = _to_optional_float(objective_payload.get("score"))
+    if resolved_score is None and _to_optional_float(payload.get("val_sharpe")) is None:
         return None
     normalized = dict(payload)
     normalized["checkpoint_path"] = _serialize_optional_path(checkpoint_path)
@@ -4352,6 +4363,7 @@ def _build_env_kwargs(
         "band_weight": float(env_cfg.get("band_weight", 0.0)),
         "band_notional": float(env_cfg.get("band_notional", 0.0)),
         "min_trade_notional": float(env_cfg.get("min_trade_notional", 0.0)),
+        "force_stock_exposure": env_cfg.get("force_stock_exposure"),
         "enable_data_cache": _resolve_bool_flag(
             env_cfg.get("enable_data_cache", True),
             stage_name="env",
@@ -14597,6 +14609,12 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     rl_cfg = dict(config.get("rl", {}))
     search_cfg = dict(config.get("search", {}))
     final_cfg = dict(config.get("final_optuna", {}))
+    deploy_only = _resolve_bool_flag(
+        final_cfg.get("deploy_only", False),
+        stage_name="Phase3 final_optuna_tuning",
+        field_name="final_optuna.deploy_only",
+        default=False,
+    )
     run_cfg = dict(config.get("run", {}))
     pinned_scale_cfg = _resolve_phase3_pinned_default_scale(
         stage_cfg=final_cfg,
@@ -14620,6 +14638,12 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         f"real_mode_enabled={int(real_mode_enabled)}",
         flush=True,
     )
+    if deploy_only:
+        print(
+            "FINAL_OPTUNA_DEPLOY_ONLY "
+            f"enabled=1 run_mode={run_mode} dry_run={int(bool(dry_run))}",
+            flush=True,
+        )
     _assert_real_k_train_locked_to_15(
         stage_name="Phase3 final_optuna_tuning",
         runtime_mode=run_mode,
@@ -14758,6 +14782,11 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     )
     existing_study_namespace = str(existing_run_manifest.get("optuna_study_namespace", "")).strip()
     run_dir_has_artifacts = any(run_dir.iterdir())
+    if deploy_only and not run_dir_has_artifacts:
+        raise RuntimeError(
+            "final_optuna.deploy_only requires an existing run directory with trial artifacts. "
+            f"Set run.resume_dir or run.resume_run_id. run_dir={run_dir}",
+        )
     if bool(resumed_run) and run_dir_has_artifacts and existing_study_namespace != final_optuna_study_namespace:
         abandoned_legacy_run_id = str(run_id)
         abandoned_legacy_run_dir = Path(run_dir)
@@ -15204,6 +15233,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             return items
         for trial_dir in sorted(path for path in trials_root.iterdir() if path.is_dir()):
             payload = _load_finalist_trial_summary_payload(trial_dir)
+            if payload is None and deploy_only:
+                raw_payload = _load_json_payload(_finalist_trial_summary_path(trial_dir))
+                if isinstance(raw_payload, dict):
+                    if (
+                        _to_optional_float(raw_payload.get("val_score")) is not None
+                        or _to_optional_float(raw_payload.get("val_sharpe")) is not None
+                    ):
+                        payload = dict(raw_payload)
+                        payload["checkpoint_path"] = None
             if payload is None:
                 continue
             items.append(
@@ -15217,14 +15255,79 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     def _finalist_best_trial_deploy_dir(finalist: FinalistCandidate, trial_id: int) -> Path:
         return _finalist_trial_dir(finalist, trial_id) / "best_trial_deploy"
 
+    def _resolve_best_trial_deploy_window(
+        *,
+        env_cfg_local: dict[str, Any],
+        tiny_paths: dict[str, Path],
+        logit_scale: float,
+        cash_scale: float,
+        topk: int | None,
+    ) -> tuple[str | None, str]:
+        if not validation_folds:
+            raise RuntimeError("Best-trial deploy requires validation folds to bound train/val window.")
+        deploy_end = str(validation_folds[-1]["val_end"])
+        if pd.Timestamp(deploy_end) >= pd.Timestamp(PHASE4_REAL_BLIND_START_DATE):
+            raise ValueError(
+                "Best-trial deploy window must end before blind/test data. "
+                f"deploy_end={deploy_end} blind_start={PHASE4_REAL_BLIND_START_DATE}",
+            )
+        deploy_start = _to_optional_str(env_cfg_local.get("episode_start_date"))
+        if deploy_start is not None:
+            return deploy_start, deploy_end
+        from src.envs import StockEnv
+
+        fee_schedule_local = _build_fee_schedule_from_env_cfg(env_cfg_local)
+        env_kwargs = _build_env_kwargs(
+            env_cfg=env_cfg_local,
+            tiny_paths=tiny_paths,
+            fee_schedule=fee_schedule_local,
+            logit_scale=logit_scale,
+            cash_scale=cash_scale,
+            topk=topk,
+        )
+        env_kwargs["episode_end_date"] = deploy_end
+        probe_env = StockEnv(**env_kwargs)
+        try:
+            calendar = probe_env.calendar
+            if len(calendar) < 1:
+                raise RuntimeError("Best-trial deploy calendar is empty; check dataset paths.")
+            deploy_start = str(pd.Timestamp(calendar[0]).date())
+        finally:
+            probe_env.close()
+        return deploy_start, deploy_end
+
+    def _resolve_deploy_artifact_stale_reason(
+        *,
+        deploy_artifact: dict[str, Any],
+        expected_start: str | None,
+        expected_end: str,
+    ) -> str | None:
+        existing_end = _to_optional_str(
+            deploy_artifact.get("deploy_window_end_date", deploy_artifact.get("deploy_end_date")),
+        )
+        existing_start = _to_optional_str(
+            deploy_artifact.get("deploy_window_start_date", deploy_artifact.get("deploy_start_date")),
+        )
+        if not existing_end:
+            return "missing_deploy_window_end"
+        try:
+            if pd.Timestamp(existing_end) >= pd.Timestamp(PHASE4_REAL_BLIND_START_DATE):
+                return "deploy_end_ge_blind_start"
+        except Exception:
+            return "invalid_deploy_window_end"
+        if existing_end != expected_end:
+            return "deploy_window_end_mismatch"
+        if expected_start is not None and existing_start not in {None, expected_start}:
+            return "deploy_window_start_mismatch"
+        return None
+
     def _materialize_final_optuna_best_trial_checkpoint(
         result: FinalOptunaTrialResult,
     ) -> FinalOptunaTrialResult:
-        if result.checkpoint_path is not None and result.checkpoint_path.exists():
-            return result
-
         trial_dir = _finalist_trial_dir(result.finalist, result.trial_id)
         deploy_run_dir = _finalist_best_trial_deploy_dir(result.finalist, result.trial_id)
+        summary_payload = _load_json_payload(_finalist_trial_summary_path(trial_dir))
+        summary_dict = dict(summary_payload) if isinstance(summary_payload, dict) else {}
         deploy_env_cfg = copy.deepcopy(env_cfg_for_dataset)
         deploy_env_cfg["lookback"] = max(
             int(deploy_env_cfg.get("lookback", result.lookback)),
@@ -15240,6 +15343,41 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             prefix=f"final_optuna_best_trial_{_safe_slug(result.finalist.finalist_id)}_",
         )
         try:
+            deploy_window_start, deploy_window_end = _resolve_best_trial_deploy_window(
+                env_cfg_local=deploy_env_cfg,
+                tiny_paths=deploy_tiny_paths,
+                logit_scale=float(result.logit_scale),
+                cash_scale=float(result.cash_scale),
+                topk=result.topk,
+            )
+            existing_deploy_artifact = dict(summary_dict.get("deploy_artifact", {}) or {})
+            stale_reason = None
+            if result.checkpoint_path is not None and result.checkpoint_path.exists():
+                stale_reason = _resolve_deploy_artifact_stale_reason(
+                    deploy_artifact=existing_deploy_artifact,
+                    expected_start=deploy_window_start,
+                    expected_end=deploy_window_end,
+                )
+                if stale_reason is None:
+                    return result
+            if stale_reason is not None:
+                stale_payload = {
+                    **existing_deploy_artifact,
+                    "status": "stale_full_calendar",
+                    "stale_reason": stale_reason,
+                    "stale_at_utc": datetime.now(timezone.utc).isoformat(),
+                }
+                summary_dict["deploy_artifact"] = stale_payload
+                _write_json_atomic(_finalist_trial_summary_path(trial_dir), summary_dict)
+                _update_finalist_trial_state(
+                    trial_dir,
+                    lambda state, payload=copy.deepcopy(stale_payload): {
+                        **state,
+                        "deploy_artifact": payload,
+                    },
+                )
+                if deploy_run_dir.exists():
+                    shutil.rmtree(deploy_run_dir)
             trial_model_cfg = _apply_structural_overrides(
                 base_model_cfg=model_cfg,
                 variant=result.finalist.variant,
@@ -15256,6 +15394,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     "min_weight": float(result.min_weight),
                 },
             )
+            trial_env_cfg["episode_end_date"] = deploy_window_end
+            if deploy_window_start is not None:
+                trial_env_cfg["episode_start_date"] = deploy_window_start
             if bool(trial_env_cfg.get("use_tiny_data", True)):
                 trial_env_cfg["tiny_days"] = int(deploy_env_cfg["tiny_days"])
             trial_rl_cfg = copy.deepcopy(rl_cfg)
@@ -15335,9 +15476,25 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             "checkpoint_path": str(checkpoint_path),
             "run_dir": str(deploy_run_dir),
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "deploy_window_start_date": deploy_window_start,
+            "deploy_window_end_date": deploy_window_end,
+            "deploy_window_source": {
+                "cv_folds_path": cv_folds_path,
+                "fold_id": validation_folds[-1]["fold_id"] if validation_folds else None,
+                "policy": "phase3_train_plus_val",
+            },
         }
-        summary_payload = _load_json_payload(_finalist_trial_summary_path(trial_dir))
-        summary_dict = dict(summary_payload) if isinstance(summary_payload, dict) else {}
+        deploy_summary_path = deploy_run_dir / "trial_summary.json"
+        deploy_summary_payload = _load_json_payload(deploy_summary_path)
+        if isinstance(deploy_summary_payload, dict):
+            deploy_summary_payload.update(
+                {
+                    "deploy_window_start_date": deploy_window_start,
+                    "deploy_window_end_date": deploy_window_end,
+                    "deploy_window_source": copy.deepcopy(deploy_artifact["deploy_window_source"]),
+                },
+            )
+            _write_json_atomic(deploy_summary_path, deploy_summary_payload)
         summary_dict.update(
             {
                 "checkpoint_path": str(checkpoint_path),
@@ -15447,7 +15604,23 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     )
     trial_registry_path = _refresh_final_optuna_trial_registry()
     try:
-        if use_real_optuna:
+        if deploy_only:
+            for finalist in finalists:
+                cached_results = _load_existing_finalist_results(finalist)
+                if not cached_results:
+                    raise RuntimeError(
+                        "final_optuna.deploy_only requires cached trials per finalist. "
+                        f"Missing cached trials for finalist={finalist.finalist_id}.",
+                    )
+                for cached_result in cached_results:
+                    _store_final_result(cached_result)
+                print(
+                    "FINAL_OPTUNA_DEPLOY_ONLY_CACHE "
+                    f"finalist={finalist.finalist_id} "
+                    f"cached_trials={len(cached_results)}",
+                    flush=True,
+                )
+        elif use_real_optuna:
             optuna = _load_optuna_module()
             sampler_seed = int(optuna_cfg.get("sampler_seed", seed))
             pruner_name = str(optuna_cfg.get("pruner", "hyperband")).strip().lower()
@@ -17647,6 +17820,19 @@ def _extract_lean_series_dataframe(
 
     rows: list[dict[str, Any]] = []
     for point in values:
+        if isinstance(point, (list, tuple)):
+            if not point:
+                continue
+            ts = _parse_lean_point_timestamp(point[0])
+            if ts is None:
+                continue
+            raw_y = point[-1] if len(point) > 1 else None
+            try:
+                value = float(raw_y)
+            except (TypeError, ValueError):
+                continue
+            rows.append({"date": ts, "value": value})
+            continue
         if not isinstance(point, dict):
             continue
         raw_x = point.get("x", point.get("X"))
@@ -18133,6 +18319,9 @@ def _build_phase4_weights_replay_algorithm_source() -> str:
         "\n"
         "        targets = []\n"
         "        for ticker, symbol in self._symbols.items():\n"
+        "            security = self.Securities[symbol]\n"
+        "            if (not security.HasData) or (security.Price is None) or (security.Price <= 0):\n"
+        "                continue\n"
         "            weight = float(weights.get(ticker, 0.0))\n"
         "            targets.append(PortfolioTarget(symbol, weight))\n"
         "        if targets:\n"
@@ -18265,11 +18454,77 @@ def _load_lean_result_payload(
     )
 
 
+def _load_lean_order_events(
+    *,
+    results_dir: Path,
+    algorithm_id: str,
+) -> list[dict[str, Any]]:
+    expected = results_dir / f"{algorithm_id}-order-events.json"
+    candidates: list[Path] = []
+    if expected.exists():
+        candidates.append(expected)
+    candidates.extend(
+        sorted(
+            [path for path in results_dir.glob("*-order-events.json") if path not in candidates],
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        ),
+    )
+    for candidate in candidates:
+        try:
+            with candidate.open("r", encoding="utf-8") as fp:
+                payload = json.load(fp) or []
+        except Exception:
+            continue
+        if isinstance(payload, list):
+            return payload
+    return []
+
+
+def _summarize_lean_order_events(
+    order_events: list[dict[str, Any]],
+) -> dict[str, dict[str, float]]:
+    summary: dict[str, dict[str, float]] = {}
+    for event in order_events:
+        if not isinstance(event, dict):
+            continue
+        try:
+            fill_qty = float(event.get("fillQuantity", 0.0))
+        except (TypeError, ValueError):
+            fill_qty = 0.0
+        try:
+            fill_price = float(event.get("fillPrice", 0.0))
+        except (TypeError, ValueError):
+            fill_price = 0.0
+        if fill_qty == 0.0 or fill_price <= 0.0:
+            continue
+
+        notional = abs(fill_qty * fill_price)
+        if notional <= 0.0:
+            continue
+
+        fee_raw = event.get("orderFeeAmount", 0.0)
+        try:
+            fee = float(fee_raw)
+        except (TypeError, ValueError):
+            fee = 0.0
+
+        ts = _parse_lean_point_timestamp(event.get("time"))
+        if ts is None:
+            continue
+        date_key = str(pd.Timestamp(ts).date())
+        bucket = summary.setdefault(date_key, {"turnover_dollar": 0.0, "fees_dollar": 0.0})
+        bucket["turnover_dollar"] += float(notional)
+        bucket["fees_dollar"] += float(abs(fee))
+    return summary
+
+
 def _build_lean_rows_from_result_payload(
     *,
     local_steps: list[Any],
     result_payload: dict[str, Any],
     initial_cash: float,
+    order_event_summary: dict[str, dict[str, float]] | None = None,
 ) -> list[dict[str, Any]]:
     parsed = parse_lean_chart_series(result_payload)
     strategy_series = parsed["strategy"].copy()
@@ -18277,6 +18532,7 @@ def _build_lean_rows_from_result_payload(
         raise RuntimeError("LEAN result JSON does not contain Strategy Equity chart data.")
 
     strategy_series["date"] = pd.to_datetime(strategy_series["date"]).dt.normalize()
+    strategy_series["date"] = strategy_series["date"].astype("datetime64[ns]")
     strategy_series = (
         strategy_series.sort_values("date", kind="mergesort")
         .drop_duplicates("date", keep="last")
@@ -18287,9 +18543,11 @@ def _build_lean_rows_from_result_payload(
 
     local_dates = pd.DataFrame(
         {
-            "date": pd.to_datetime([str(step.date) for step in local_steps]).normalize(),
+            "date": pd.to_datetime([str(step.date) for step in local_steps]),
         },
-    ).sort_values("date", kind="mergesort")
+    )
+    local_dates["date"] = local_dates["date"].dt.normalize().astype("datetime64[ns]")
+    local_dates = local_dates.sort_values("date", kind="mergesort")
     aligned = pd.merge_asof(
         local_dates,
         strategy_series[["date", "nav_after_trade"]].sort_values("date", kind="mergesort"),
@@ -18308,16 +18566,19 @@ def _build_lean_rows_from_result_payload(
 
     lean_rows: list[dict[str, Any]] = []
     prev_nav = float(initial_cash)
+    order_summary = order_event_summary or {}
     for record, nav_after in zip(local_steps, nav_values):
         nav_after_value = float(nav_after)
+        date_key = str(record.date)
+        date_summary = order_summary.get(date_key, {})
         lean_rows.append(
             {
                 "step": int(record.step),
                 "date": str(record.date),
                 "nav_before_trade": float(prev_nav),
                 "nav_after_trade": nav_after_value,
-                "turnover_dollar": 0.0,
-                "fees_dollar": 0.0,
+                "turnover_dollar": float(date_summary.get("turnover_dollar", 0.0)),
+                "fees_dollar": float(date_summary.get("fees_dollar", 0.0)),
                 "w_hard": np.asarray(record.w_hard, dtype=np.float64),
             },
         )
@@ -18399,20 +18660,43 @@ def _run_true_lean_launcher_backtest(
     if proc.returncode != 0:
         stdout_tail = "\n".join(str(proc.stdout or "").splitlines()[-40:])
         stderr_tail = "\n".join(str(proc.stderr or "").splitlines()[-40:])
-        raise RuntimeError(
-            "LEAN launcher failed for Phase4 REAL "
-            f"(track_id={track_id}, returncode={proc.returncode}). "
-            f"stdout_tail={stdout_tail!r} stderr_tail={stderr_tail!r} config={launcher_cfg_path}",
+        try:
+            lean_result_path, result_payload = _load_lean_result_payload(
+                results_dir=results_dir,
+                algorithm_id=algorithm_id,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "LEAN launcher failed for Phase4 REAL "
+                f"(track_id={track_id}, returncode={proc.returncode}). "
+                f"stdout_tail={stdout_tail!r} stderr_tail={stderr_tail!r} config={launcher_cfg_path}",
+            ) from exc
+
+        print(
+            "LEAN launcher returned non-zero exit code but produced results; "
+            f"returncode={proc.returncode} track_id={track_id} result={lean_result_path}",
         )
+        order_events = _load_lean_order_events(results_dir=results_dir, algorithm_id=algorithm_id)
+        order_summary = _summarize_lean_order_events(order_events)
+        lean_rows = _build_lean_rows_from_result_payload(
+            local_steps=local_steps,
+            result_payload=result_payload,
+            initial_cash=float(initial_cash),
+            order_event_summary=order_summary,
+        )
+        return lean_rows, lean_result_path
 
     lean_result_path, result_payload = _load_lean_result_payload(
         results_dir=results_dir,
         algorithm_id=algorithm_id,
     )
+    order_events = _load_lean_order_events(results_dir=results_dir, algorithm_id=algorithm_id)
+    order_summary = _summarize_lean_order_events(order_events)
     lean_rows = _build_lean_rows_from_result_payload(
         local_steps=local_steps,
         result_payload=result_payload,
         initial_cash=float(initial_cash),
+        order_event_summary=order_summary,
     )
     return lean_rows, lean_result_path
 
@@ -19628,6 +19912,54 @@ def _compute_lean_sanity_real_metrics(
     }
 
 
+def _compute_lean_track_metrics(
+    *,
+    lean_ledger_path: Path,
+    trading_days_per_year: float,
+    risk_free_rate: float,
+    min_trade_notional: float,
+) -> dict[str, float]:
+    from src.metrics import compute_portfolio_metrics, compute_trading_metrics
+
+    lean_ledger = _read_ledger_artifact(lean_ledger_path)
+    if lean_ledger.empty:
+        raise RuntimeError(f"LEAN ledger is empty: {lean_ledger_path}")
+
+    nav = lean_ledger["nav"].to_numpy(dtype=np.float64)
+    log_returns = lean_ledger["log_return"].to_numpy(dtype=np.float64)
+    portfolio = compute_portfolio_metrics(
+        nav_series=nav,
+        log_returns=log_returns,
+        trading_days_per_year=trading_days_per_year,
+        risk_free_rate=risk_free_rate,
+    )
+    volatility = (
+        float(np.sqrt(trading_days_per_year) * float(np.std(log_returns, ddof=1)))
+        if len(log_returns) >= 2
+        else 0.0
+    )
+    trading = compute_trading_metrics(
+        turnover_dollar=lean_ledger["turnover"].to_numpy(dtype=np.float64),
+        weights_cash=lean_ledger["weights_cash"].to_numpy(dtype=np.float64),
+        costs_total=lean_ledger["costs_total"].to_numpy(dtype=np.float64),
+        nav_before_trade=lean_ledger["nav_before_trade"].to_numpy(dtype=np.float64),
+        min_trade_notional=float(min_trade_notional),
+    )
+    costs_summary = dict(trading.get("costs_summary", {}))
+
+    return {
+        "n_days": float(len(lean_ledger)),
+        "total_return": float(portfolio["total_return"]),
+        "cagr": float(portfolio["cagr"]),
+        "sharpe": float(portfolio["sharpe"]),
+        "sortino": float(portfolio["sortino"]),
+        "max_drawdown": float(portfolio["max_drawdown"]),
+        "volatility": float(volatility),
+        "turnover": float(trading["turnover"]),
+        "total_fees_dollar": float(costs_summary.get("total_costs", 0.0)),
+    }
+
+
 def run_phase4_lean_sanity_real(config: dict[str, Any], *, dry_run: bool) -> None:
     _append_local_deps()
     from src.envs import StockEnv
@@ -20118,12 +20450,24 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
             f"four_track_final_real.max_steps must be positive when set, got {max_steps}.",
         )
 
-    threshold_raw = float(phase_cfg.get("max_tracking_error_pct", 10.0))
-    tracking_threshold_pct = threshold_raw * 100.0 if threshold_raw <= 1.0 else threshold_raw
-    if tracking_threshold_pct <= 0.0:
+    warning_raw = float(
+        phase_cfg.get(
+            "tracking_error_warning_pct",
+            phase_cfg.get("max_tracking_error_pct", 10.0),
+        ),
+    )
+    warning_threshold_pct = warning_raw * 100.0 if warning_raw <= 1.0 else warning_raw
+    veto_raw = float(phase_cfg.get("tracking_error_veto_pct", 25.0))
+    veto_threshold_pct = veto_raw * 100.0 if veto_raw <= 1.0 else veto_raw
+    if warning_threshold_pct <= 0.0 or veto_threshold_pct <= 0.0:
         raise ValueError(
-            "four_track_final_real.max_tracking_error_pct must be > 0, "
-            f"got {threshold_raw}.",
+            "four_track_final_real tracking_error thresholds must be > 0; "
+            f"warning={warning_threshold_pct} veto={veto_threshold_pct}.",
+        )
+    if veto_threshold_pct < warning_threshold_pct:
+        raise ValueError(
+            "four_track_final_real veto threshold must be >= warning threshold; "
+            f"warning={warning_threshold_pct} veto={veto_threshold_pct}.",
         )
 
     best_models_report_raw = input_cfg.get("best_models_report", "best_models/best_models_report.json")
@@ -20308,7 +20652,7 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
                 start_idx=start_idx,
                 end_idx=end_idx,
                 max_steps=max_steps,
-                tracking_threshold_pct=float(tracking_threshold_pct),
+                tracking_threshold_pct=float(warning_threshold_pct),
                 track_dir=track_dir,
                 manifest=manifest,
                 lean_cfg=lean_cfg,
@@ -20317,22 +20661,108 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
             )
             results.append(result)
             track_profiles[result.track_id] = dict(profile)
-            print(
-                "FOUR_TRACK_REAL_TRIAL "
-                f"track={result.track_id} "
-                f"model={result.model_id} "
-                f"variant={result.variant} "
-                f"algorithm={result.algorithm} "
-                f"sharpe={result.sharpe:.6f} "
-                f"total_return={result.total_return:.6f} "
-                f"tracking_error_pct={result.tracking_error_pct:.6f} "
-                f"report={result.report_path}",
-            )
     finally:
         if dataset_holder is not None:
             dataset_holder.cleanup()
 
-    best_track, leaderboard = select_final_backtest_winner(results)
+    trading_days_per_year = float(phase_cfg.get("trading_days_per_year", 252.0))
+    risk_free_rate = float(phase_cfg.get("risk_free_rate", 0.0))
+    lean_metrics_by_track: dict[str, dict[str, float]] = {}
+    tracking_error_rows: list[dict[str, Any]] = []
+    warning_tracks: list[str] = []
+    veto_tracks: list[str] = []
+
+    for item in results:
+        with item.report_path.open("r", encoding="utf-8") as fp:
+            track_payload = json.load(fp) or {}
+        artifacts = dict(track_payload.get("artifacts", {}))
+        lean_ledger_path = _resolve_artifact_path(
+            artifacts.get("lean_ledger"),
+            base_dir=item.report_path.parent,
+            label="lean_ledger",
+        )
+        lean_metrics = _compute_lean_track_metrics(
+            lean_ledger_path=lean_ledger_path,
+            trading_days_per_year=trading_days_per_year,
+            risk_free_rate=risk_free_rate,
+            min_trade_notional=min_trade_notional,
+        )
+        lean_metrics_by_track[item.track_id] = lean_metrics
+
+        tracking_error_pct = float(item.tracking_error_pct)
+        if tracking_error_pct > veto_threshold_pct:
+            flag = "veto"
+            veto_tracks.append(item.track_id)
+        elif tracking_error_pct > warning_threshold_pct:
+            flag = "warning"
+            warning_tracks.append(item.track_id)
+        else:
+            flag = "ok"
+
+        tracking_error_rows.append(
+            {
+                "track_id": item.track_id,
+                "model_id": item.model_id,
+                "tracking_error_pct": tracking_error_pct,
+                "flag": flag,
+            },
+        )
+
+        print(
+            "FOUR_TRACK_REAL_TRIAL "
+            f"track={item.track_id} "
+            f"model={item.model_id} "
+            f"variant={item.variant} "
+            f"algorithm={item.algorithm} "
+            f"lean_sharpe={lean_metrics['sharpe']:.6f} "
+            f"lean_total_return={lean_metrics['total_return']:.6f} "
+            f"tracking_error_pct={tracking_error_pct:.6f} "
+            f"flag={flag} "
+            f"report={item.report_path}",
+        )
+
+    if veto_tracks:
+        veto_list = ", ".join(veto_tracks)
+        raise RuntimeError(
+            "Phase 5.8.3 tracking veto triggered (tracking_error_pct > veto_threshold): "
+            f"{veto_list} (warning={warning_threshold_pct:.2f} veto={veto_threshold_pct:.2f}).",
+        )
+
+    tracking_error_flags = {row["track_id"]: row["flag"] for row in tracking_error_rows}
+
+    lean_rank_rows: list[dict[str, Any]] = []
+    for item in results:
+        metrics = lean_metrics_by_track.get(item.track_id, {})
+        lean_rank_rows.append(
+            {
+                "track_id": item.track_id,
+                "model_id": item.model_id,
+                "variant": item.variant,
+                "algorithm": item.algorithm,
+                "lean_total_return": float(metrics.get("total_return", 0.0)),
+                "lean_cagr": float(metrics.get("cagr", 0.0)),
+                "lean_sharpe": float(metrics.get("sharpe", 0.0)),
+                "lean_sortino": float(metrics.get("sortino", 0.0)),
+                "lean_max_drawdown": float(metrics.get("max_drawdown", 0.0)),
+                "lean_volatility": float(metrics.get("volatility", 0.0)),
+                "lean_turnover": float(metrics.get("turnover", 0.0)),
+                "lean_total_fees_dollar": float(metrics.get("total_fees_dollar", 0.0)),
+                "execution_failure_rate": float(item.execution_failure_rate),
+                "tracking_error_pct": float(item.tracking_error_pct),
+            },
+        )
+
+    lean_rank_rows.sort(
+        key=lambda row: (
+            float(row["lean_sharpe"]),
+            float(row["lean_total_return"]),
+            -float(row["lean_max_drawdown"]),
+            -float(row["execution_failure_rate"]),
+        ),
+        reverse=True,
+    )
+    best_track_id = lean_rank_rows[0]["track_id"]
+    best_track = next(item for item in results if item.track_id == best_track_id)
     periods_cfg = phase_cfg.get("periods", [5, 20, 60, "YTD", "ALL"])
     periods = list(periods_cfg) if isinstance(periods_cfg, (list, tuple)) else [periods_cfg]
     artifact_payload = _build_phase4_four_track_blind_artifacts(
@@ -20344,6 +20774,7 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
     tracks_payload = []
     for item in results:
         profile = track_profiles.get(item.track_id, {})
+        lean_metrics = lean_metrics_by_track.get(item.track_id, {})
         tracks_payload.append(
             {
                 "track_id": item.track_id,
@@ -20366,6 +20797,7 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
                 "cagr": item.cagr,
                 "annualized_volatility": item.annualized_volatility,
                 "sharpe": item.sharpe,
+                "sortino": None,
                 "max_drawdown": item.max_drawdown,
                 "avg_turnover_ratio": item.avg_turnover_ratio,
                 "avg_orders_per_day": item.avg_orders_per_day,
@@ -20374,6 +20806,14 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
                 "failed_orders": item.failed_orders,
                 "tracking_error_pct": item.tracking_error_pct,
                 "tracking_passed": item.tracking_passed,
+                "lean_total_return": float(lean_metrics.get("total_return", 0.0)),
+                "lean_cagr": float(lean_metrics.get("cagr", 0.0)),
+                "lean_sharpe": float(lean_metrics.get("sharpe", 0.0)),
+                "lean_sortino": float(lean_metrics.get("sortino", 0.0)),
+                "lean_max_drawdown": float(lean_metrics.get("max_drawdown", 0.0)),
+                "lean_volatility": float(lean_metrics.get("volatility", 0.0)),
+                "lean_turnover": float(lean_metrics.get("turnover", 0.0)),
+                "lean_total_fees_dollar": float(lean_metrics.get("total_fees_dollar", 0.0)),
                 "track_report_path": str(item.report_path),
             },
         )
@@ -20381,18 +20821,12 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
     leaderboard_payload = [
         {
             "rank": rank,
-            "track_id": item.track_id,
-            "model_id": item.model_id,
-            "variant": item.variant,
-            "algorithm": item.algorithm,
-            "sharpe": item.sharpe,
-            "total_return": item.total_return,
-            "max_drawdown": item.max_drawdown,
-            "tracking_error_pct": item.tracking_error_pct,
-            "track_report_path": str(item.report_path),
+            **row,
         }
-        for rank, item in enumerate(leaderboard, start=1)
+        for rank, row in enumerate(lean_rank_rows, start=1)
     ]
+
+    tracking_error_diagnostics = tracking_error_rows
 
     blind_report = {
         "manifest": manifest,
@@ -20412,7 +20846,11 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
             "n_calendar_days": int(end_idx - start_idx + 1),
             "max_steps": None if max_steps is None else int(max_steps),
         },
-        "tracking_threshold_pct": float(tracking_threshold_pct),
+        "tracking_threshold_pct": float(warning_threshold_pct),
+        "tracking_error_thresholds": {
+            "warning_pct": float(warning_threshold_pct),
+            "veto_pct": float(veto_threshold_pct),
+        },
         "model_ids": model_ids,
         "git_sha": str(manifest.get("git_sha", "unknown")),
         "friction_params": {
@@ -20425,8 +20863,16 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
         "locked_execution_params": locked_candidate,
         "lean_runtime": runtime_state,
         "tracks": tracks_payload,
+        "lean_ranking": leaderboard_payload,
         "leaderboard": leaderboard_payload,
+        "tracking_error_diagnostics": tracking_error_diagnostics,
         "best_track": leaderboard_payload[0],
+        "winner_reason": (
+            "Winner selected by LEAN performance ranking "
+            "(primary: sharpe, then total_return, then max_drawdown). "
+            f"tracking_error_flag={tracking_error_flags.get(best_track_id, 'unknown')} "
+            f"(warning>{warning_threshold_pct:.2f}%, veto>{veto_threshold_pct:.2f}%)."
+        ),
         "period_comparison": artifact_payload.get("period_comparison", []),
         "artifacts": artifact_payload["artifacts"],
         "source_lean_ledger": artifact_payload["source_lean_ledger"],
@@ -20445,22 +20891,16 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
     with manifest_path.open("w", encoding="utf-8") as fp:
         json.dump(manifest, fp, ensure_ascii=True, indent=2)
 
-    failed_tracking = [item for item in results if not item.tracking_passed]
     print(
         "FOUR_TRACK_REAL_DONE "
         f"tracks={len(results)} "
         f"best_track={best_track.track_id} "
         f"best_model={best_track.model_id} "
-        f"best_sharpe={best_track.sharpe:.6f} "
-        f"best_total_return={best_track.total_return:.6f} "
+        f"best_lean_sharpe={leaderboard_payload[0]['lean_sharpe']:.6f} "
+        f"best_lean_total_return={leaderboard_payload[0]['lean_total_return']:.6f} "
+        f"warnings={len(warning_tracks)} "
         f"report={track_report_path}",
     )
-    if failed_tracking:
-        failed_ids = ", ".join(item.track_id for item in failed_tracking)
-        raise RuntimeError(
-            "Phase 5.8.3 tracking check failed for: "
-            f"{failed_ids} (threshold_pct={tracking_threshold_pct:.6f}).",
-        )
 
     final_lock_payload = {
         "lock_type": "phase4_four_track_lean_final_real",

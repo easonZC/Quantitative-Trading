@@ -1,0 +1,8 @@
+includes:
+  - conf/train/final_optuna_tuning_real.yaml
+
+final_optuna:
+  deploy_only: true
+
+run:
+  resume_dir: runs/final_optuna/20260311-040209

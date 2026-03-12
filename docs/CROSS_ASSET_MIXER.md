@@ -188,12 +188,19 @@ class GlobalTokenMixer(nn.Module):
 
 因此，必须让 Mixer 的职责回归单纯的“横向比较”，而不被共同冲击污染。我们采用 **Gated Residual Late-Fusion (门控残差晚期融合)** 策略，并结合三路 LayerNorm 来保证尺度的绝对统一。
 
+**实现状态注记（当前主线代码）**：本节以下内容描述的是**推荐架构 / 目标态**。截至当前主线实现（含 Phase 4 winner 的 diffusion baseline），`macro` 的实际路径是：先在 Env 侧做 `Rolling TS` 标准化，然后以 `obs["macro"]` 全局向量形式输入网络；`x_adj` 先经过 `Temporal Encoder -> Cross-Asset Mixer -> pooling`，之后才与 `macro, w_prev, delta_exec` 直接 `concat`。也就是说，当前实现里：
+- `macro` **没有**单独经过 `MLP(x_macro)` 编码；
+- `macro` **没有**在 `Mixer` 内参与联合建模；
+- 当前落地的是**简化版 late concat**，不是本节描述的 `h_macro + gate` 式 gated late-fusion。
+
 ### 3.1 状态四分块与信息流转
-在传递给网络之前，物理状态 (State) 应当被清晰地划分为 4 块：
+在传递给网络之前，物理状态 (State) 在架构设想中可被清晰地划分为 4 块：
 - `x_adj: [B, N, L, F]`：各个股 L 窗口特征（已被 Rolling Z-Score 标准化）。
 - `macro: [B, D_macro]`：全局宏观特征（如 VIX、利差）。
 - `tradeable_mask: [B, N]`：由成分股/停牌/历史不足综合决定的掩码。
 - `w_prev: [B, N+1]`：**必须来自 `w_hard`（账本真实物理残存）**，属于不可被抹杀的状态。它将在最后的 Policy Head 决斗口送入。
+
+**当前实现补充**：现代码 observation 里实际还有 `delta_exec: [B, N+1]`，并且主线 diffusion / SAC 特征提取器的融合方式是 `concat([pooled_stock_features, macro, w_prev, delta_exec])`。因此这里的“四分块”应理解为门控融合方案的说明，不是当前代码逐字实现。
 
 ### 3.2 门控三位一体融合 (The Holy Trinity of Features)
 1. **Temporal Encoder (提取纯净自身动量)**：
@@ -259,6 +266,10 @@ h_final = torch.cat([
 # 6. Policy Head 决斗口 (拼入 Ledger 物理摩擦遗留)
 # action_logits = self.policy_head( torch.cat([h_final, w_prev_expanded], dim=-1) )
 ```
+
+**代码状态说明**：上面这段伪代码是推荐实现，不是当前主线代码的真实 forward。当前真实实现更接近：
+`h_stock = TemporalEncoder(x_adj) -> h_mixed = Mixer(h_stock, mask) -> pooled -> concat([pooled, macro, w_prev, delta_exec])`。
+如果后续要实现 `h_macro = MLP(x_macro)`、`gate_mlp`、`b_prime` 这些模块，应把它视为**新增结构升级**，不要误认为项目里已经存在。
 
 ## 4. 最终 Action 层的硬屏蔽 (双保险)
 

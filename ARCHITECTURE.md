@@ -70,6 +70,7 @@
      3. **`T10Y2Y`**: 10年期与2年期美国国债的收益率差，是经济周期的强大领先指标。
      4. **`oex_mom_20d`**: OEX 的20日动量，捕捉市场的短期情绪（月度趋势）。
      5. **`oex_mom_60d`**: OEX 的60日动量，捕捉市场的中期情绪（季度趋势）。
+- **【当前代码实现说明，避免误读】**：截至当前主线实现（含 Phase 4 winner 的 diffusion baseline），`macro` 的落地方式是：先在 Env 侧和 OHLCV 一样做 **Rolling TS 标准化**，再以 `obs["macro"]` 的全局向量形式输入网络。`macro` **当前没有** 单独经过 `MLP(x_macro)` 编码，也**没有**在 `Temporal Encoder` / `Cross-Asset Mixer` 内参与联合建模；实际实现是 `x_adj -> Temporal Encoder -> Mixer -> pooled` 之后，再与 `macro, w_prev, delta_exec` 直接拼接做 late concat。本文后续若出现 `MLP(x_macro)`、`h_macro`、`Gate(orig, macro)` 等描述，应理解为**架构设想 / 可选扩展**，不是当前已落地代码路径。
 - **微观衍生特征 (榨取日内/盘外信息)**：日内偏度 `(High-Low)/Open`、隔夜跳空收益 `Open/Close[-1]-1` (反映机构盘外抢筹意愿)、成交量冲击率 (当期Volume/20日均量)。
 - **规模与流动性表征 (OHLCV-Proxy, 强制方案)**：为了在不依赖静态市值标签的前提下感知流动性层级，只能使用利用纯净 OHLCV 序列构造的滚动指标：如 `rolling_mean(close*volume, 60d)` (滚动 60 日美元成交额)、收盘价绝对分位数等。
 
@@ -443,6 +444,7 @@
   - 形式：`h = Enc(concat_inputs)` 或 `h = Enc([x_price || x_volume || x_context])`
   - 解释：先“把数据拼起来”再统一编码，融合发生在特征抽取之前。*不推荐，时序特征容易被宏观标量冲刷。*
 - **Context-Aware Gated Residual Late-Fusion (宏观感知门控残差晚期融合，★★★★★ 极度推荐，主线标准)**
+  - **实现状态注记**：本小节描述的是目标态 / 推荐态拓扑。**当前代码尚未落地 `h_macro = MLP(x_macro)` 与 `MLPGate` 这一路径**。当前实现的 `macro` 是经 Env 侧 Rolling TS 标准化后的全局向量，在 `Temporal Encoder + Mixer + pooling` 之后，与 `macro, w_prev, delta_exec` 直接拼接；因此它属于**简化版 late concat**，不是本文这里描述的 gated late-fusion。
   - **痛点**：若把 Macro 等全局因子在最初拼入（Early-Fusion），或是进入 Mixer 前拼入（Mid-Fusion），宏观张量在截面 (N) 维度上的极度同质性会彻底摧毁并污染所有试图寻找“个股微差”的注意力/Mixer层。图神经网络容易被相同因子直接 Over-smoothing 卷死。
   - **前向传播 (The Holy Trinity Tensor Flow)**：
     1. **主路 (OHLCV 时序本体特征抽取)**：`a = h_stock_orig = TemporalEncoder(x_price_vol)` 
@@ -866,7 +868,8 @@ project_root/
   - `BaseCrossAssetMixer(nn.Module)`：`def forward(self, h_in: Tensor[B, N_max, D_stock], mask: Tensor[B, N_max]) -> Tensor[B, N_max, D_mixed]`
     - **职能**：截面横向比较（Relation）。需严格对有效 token 执行 `mask_fill`。
   - `BasePolicyHead(nn.Module)`：`def forward(self, h_final: Tensor[B, N_max, D_all], w_prev: Tensor[B, N_max+1]) -> Tensor[B, N_max+1]`
-    - **维度说明**：`h_final` 是 `[LN(h_stock_orig), LN(b_prime), LN(h_macro_exp)]` 的拼接，总特征维度 $D_{all} = D_{stock} + D_{stock\_projected} + D_{macro}$。
+    - **维度说明（架构设想）**：`h_final` 是 `[LN(h_stock_orig), LN(b_prime), LN(h_macro_exp)]` 的拼接，总特征维度 $D_{all} = D_{stock} + D_{stock\_projected} + D_{macro}$。
+    - **当前实现补充**：现代码中的主线 diffusion / SAC 特征提取器并未显式构造 `h_macro = MLP(x_macro)` 或 `h_macro_exp`。当前做法是先得到股票侧 `pooled` 表示，再直接 `concat([pooled, macro, w_prev, delta_exec])` 作为下游策略 / critic 输入。
     - **物理状态挂接**：`w_prev` **必须强制来自于 `w_hard`**（由 Ledger 组件在前一期 `env.step` 时生成的真实账本权重）。
   - **【维度处理：Cash Logit】**：Backbone 输出通常覆盖股票通道（N_max 维）。PolicyHead 需额外输出充当 cash logit 的维度，并与股票 logits 拼接成最终张量 `logits ∈ R^{B×(N_max+1)}`：
     - **状态依赖考虑**：现金分配权重建议通过输入特征（如 Macro Context）动态计算。尽量避免使用纯静态参数。

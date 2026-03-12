@@ -797,6 +797,31 @@ def test_normalize_final_optuna_trial_summary_payload_rejects_missing_expected_c
     assert normalized is None
 
 
+def test_normalize_final_optuna_trial_summary_payload_rejects_failed_summary_payload(
+    tmp_path: Path,
+) -> None:
+    payload = {
+        "trial_id": 4,
+        "status": "failed",
+        "checkpoint_path": None,
+        "val_score": None,
+        "val_sharpe": None,
+        "artifact_policy": {
+            "mode": "screening_only",
+            "deploy_after_trial": False,
+            "checkpoint_expected": False,
+            "checkpoint_generated": False,
+        },
+    }
+
+    normalized = _normalize_final_optuna_trial_summary_payload(
+        trial_dir=tmp_path,
+        payload=payload,
+    )
+
+    assert normalized is None
+
+
 def test_phase3_validate_patchtst_trial_config_rejects_patch_len_above_lookback() -> None:
     valid, reason, details = _phase3_validate_patchtst_trial_config(
         lookback=12,

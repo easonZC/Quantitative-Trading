@@ -6,6 +6,9 @@ __pycache__/
 # Logs
 runs/
 *.log
+logs/
+*.pid
+*.logpath
 
 # Environments
 .env
@@ -25,3 +28,21 @@ venv.bak/
 .vscode/
 .deps/
 .depslite/
+.phase*/
+backups/
+docs/Lean/
+
+# Model / checkpoint artifacts
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+
+# Large local datasets / arrays / archives
+data/lean/Data/
+*.npz
+*.npy
+*.tar
+*.tar.gz
+*.zip
