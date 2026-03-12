@@ -1,0 +1,11 @@
+{
+  "phase": "Phase 3-2 best-trial deploy",
+  "deploy_window_start_date": "2011-01-03",
+  "deploy_window_end_date": "2023-12-29",
+  "source": {
+    "cv_folds_path": "conf/exec/cv_folds.yaml",
+    "deploy_end_from_fold_id": "fold_4",
+    "calendar_source": "data/base/sp100_constituents_history.parquet"
+  },
+  "notes": "Start date is the earliest SP100 constituents calendar date; end date is fold_4 val_end."
+}

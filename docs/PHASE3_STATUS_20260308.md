@@ -47,6 +47,13 @@
   - Phase 3-2 final Optuna trials still produce their own checkpoints
   - final promoted models / post-selection paths consume those narrower Phase 3-2 artifacts rather than requiring every Phase 3-1 trial to deploy once
 
+## Phase 3-2 deploy window (explicit)
+
+- Deploy window: `2011-01-03` → `2023-12-29`
+- Start source: `data/base/sp100_constituents_history.parquet` (earliest calendar date)
+- End source: `conf/exec/cv_folds.yaml` (`fold_4.val_end`)
+- Tracking file: `best_models/phase3_2_deploy_window.json`
+
 ## SB3-first launch
 
 - Temporary SB3-first roster:
