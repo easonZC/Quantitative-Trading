@@ -1,0 +1,12 @@
+{
+  "n_steps":536.0,
+  "local_final_nav":6031.6473302205,
+  "lean_final_nav":6031.6471512965,
+  "terminal_nav_abs_diff":0.000178924,
+  "terminal_tracking_error_pct":0.0000029664,
+  "max_abs_nav_diff":0.000178924,
+  "mean_abs_nav_diff":0.0000479488,
+  "rmse_nav_diff":0.0000602913,
+  "max_abs_tracking_error_pct":0.0000032036,
+  "mean_abs_tracking_error_pct":0.0000009361
+}

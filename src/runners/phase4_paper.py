@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.train_impl import run_phase_b_paper_trading as _run_phase_b_paper_trading
+from src.pipeline.phase4.paper_trading import (
+    run_phase_b_paper_trading as _run_phase_b_paper_trading,
+)
 
 
 def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:

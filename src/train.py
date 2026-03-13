@@ -9,6 +9,8 @@ from src.runners.phase3_final_optuna import run_final_optuna_tuning
 from src.runners.phase4_four_track import run_four_track_lean_final_backtest
 from src.runners.phase4_four_track_lean_final_real import run_phase4_four_track_lean_final_real
 from src.runners.phase4_friction_calibration_real import run_phase4_friction_calibration_real
+from src.runners.phase4_physical_friction_calibration import run_physical_friction_calibration
+from src.runners.phase4_local_lean_sanity import run_local_lean_sanity
 from src.runners.phase4_lean_sanity_real import run_phase4_lean_sanity_real
 from src.runners.phase4_paper import run_phase_b_paper_trading
 from src.runners.phase4_production_report import run_production_report
@@ -23,8 +25,8 @@ _RUNNER_DISPATCH: dict[str, RunnerCallable] = {
     "extract_baseline_models": _impl.run_extract_baseline_models,
     "structural_auto_iteration": run_structural_auto_iteration,
     "final_optuna_tuning": run_final_optuna_tuning,
-    "physical_friction_calibration": _impl.run_physical_friction_calibration,
-    "local_lean_sanity": _impl.run_local_lean_sanity,
+    "physical_friction_calibration": run_physical_friction_calibration,
+    "local_lean_sanity": run_local_lean_sanity,
     "phase4_lean_sanity_real": run_phase4_lean_sanity_real,
     "phase4_friction_calibration_real": run_phase4_friction_calibration_real,
     "phase4_four_track_lean_final_real": run_phase4_four_track_lean_final_real,

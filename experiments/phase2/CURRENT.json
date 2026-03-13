@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "phase": "phase2",
+  "updated_at_utc": "2026-03-13T04:23:28.918948+00:00",
+  "current_stage": "baseline_promotion",
+  "source_run_dir": "/tmp/pytest-of-root/pytest-95/test_extract_baselines_archive0/runs/matrix/20260303-120000",
+  "promoted_report_path": "/tmp/pytest-of-root/pytest-95/test_extract_baselines_archive0/baseline_models/baseline_report.json",
+  "active_runtime_state_path": "/root/autodl-tmp/Quantitative-Trading/runtime/state/phase3/baseline_report_active.json"
+}

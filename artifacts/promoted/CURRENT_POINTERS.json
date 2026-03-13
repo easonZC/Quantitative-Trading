@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "layer": "artifacts/promoted",
+  "updated_at_utc": "2026-03-13T06:26:01.810856+00:00",
+  "status": "canonical_metadata_live_legacy_payloads_retained",
+  "entries": [
+    {
+      "canonical_role": "phase2_baselines_current",
+      "category": "phase2_baselines",
+      "metadata_path": "artifacts/promoted/phase2_baselines/current/metadata.json",
+      "pointer_manifest": "artifacts/promoted/phase2_baselines/current/pointer_manifest.json",
+      "canonical_report_path": "/tmp/pytest-of-root/pytest-95/test_extract_baselines_archive0/baseline_models/baseline_report.json",
+      "legacy_payload_root": "/tmp/pytest-of-root/pytest-95/test_extract_baselines_archive0/baseline_models"
+    },
+    {
+      "canonical_role": "phase3_winners_current",
+      "category": "phase3_winners",
+      "metadata_path": "artifacts/promoted/phase3_winners/current/metadata.json",
+      "pointer_manifest": "artifacts/promoted/phase3_winners/current/pointer_manifest.json",
+      "canonical_report_path": "best_models/best_models_report.json",
+      "legacy_payload_root": "best_models"
+    },
+    {
+      "canonical_role": "phase4_locked_current",
+      "category": "phase4_locked",
+      "metadata_path": "artifacts/promoted/phase4_locked/current/metadata.json",
+      "pointer_manifest": "artifacts/promoted/phase4_locked/current/pointer_manifest.json",
+      "canonical_report_path": "runs/reports/20260312-025222/track_report.json",
+      "legacy_payload_root": "runs/reports/20260312-025222"
+    },
+    {
+      "canonical_role": "phase4_paper_current",
+      "category": "phase4_paper",
+      "metadata_path": "artifacts/promoted/phase4_paper/current/metadata.json",
+      "pointer_manifest": "artifacts/promoted/phase4_paper/current/pointer_manifest.json",
+      "canonical_report_path": "runs/paper_trading/20260312-182330/phase_b_paper_trading_report.json",
+      "legacy_payload_root": "runs/paper_trading/20260312-182330"
+    },
+    {
+      "canonical_role": "phase4_production_current",
+      "category": "phase4_production",
+      "metadata_path": "artifacts/promoted/phase4_production/current/metadata.json",
+      "pointer_manifest": "artifacts/promoted/phase4_production/current/pointer_manifest.json",
+      "canonical_report_path": "/tmp/pytest-of-root/pytest-110/test_phase4_production_report_0/reports/20260313-062601/production_report.json",
+      "legacy_payload_root": "/tmp/pytest-of-root/pytest-110/test_phase4_production_report_0/reports/20260313-062601"
+    }
+  ]
+}

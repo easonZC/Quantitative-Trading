@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "phase": "phase4",
+  "updated_at_utc": "2026-03-13T06:26:01.812294+00:00",
+  "current_stage": "production",
+  "production_report_path": "/tmp/pytest-of-root/pytest-110/test_phase4_production_report_0/reports/20260313-062601/production_report.json",
+  "run_dir": "/tmp/pytest-of-root/pytest-110/test_phase4_production_report_0/reports/20260313-062601",
+  "source_four_track_report": "/tmp/pytest-of-root/pytest-110/test_phase4_production_report_0/track_report.json"
+}

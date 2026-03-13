@@ -1,0 +1,14 @@
+{
+  "schema_version": 2,
+  "layer": "runtime/state/phase3",
+  "updated_at_utc": "2026-03-13T04:23:28.915791+00:00",
+  "status": "live_runtime_state_with_legacy_compatibility",
+  "entries": [
+    {
+      "canonical_role": "phase3_active_baseline_state",
+      "canonical_state_path": "runtime/state/phase3/baseline_report_active.json",
+      "pointer_manifest": "runtime/state/phase3/baseline_report_active.pointer.json",
+      "legacy_compatibility_path": "conf/exec/baseline_report_phase3_active.json"
+    }
+  ]
+}

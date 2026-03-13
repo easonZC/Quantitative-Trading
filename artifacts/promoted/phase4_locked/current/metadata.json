@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "metadata_kind": "promoted_artifact",
+  "canonical_role": "phase4_locked_current",
+  "canonical_layer": "artifacts/promoted",
+  "metadata_status": "canonical_metadata_live_legacy_payloads_retained",
+  "updated_at_utc": "2026-03-13T00:33:11.959241+00:00",
+  "category": "phase4_locked",
+  "canonical_report_path": "runs/reports/20260312-025222/track_report.json",
+  "canonical_report_sha256": "ac7d807e9c05581c613e74c0941a07cc131f5096dbabcc1dcbd105b90fc7d4dd",
+  "legacy_payload_root": "runs/reports/20260312-025222",
+  "legacy_payload_authoritative": true,
+  "payload_summary": {
+    "manifest_run_id": "20260312-025222",
+    "manifest_model_signature": "phase4_four_track_lean_final_real",
+    "manifest_run_mode": "REAL",
+    "model_ids_count": 4,
+    "best_track_id": "track_01",
+    "best_model_id": "diffusion_r1_PatchTST-Attn-EntmaxHard_diffusion_ql"
+  },
+  "source_lineage": {
+    "source_best_models_report": "best_models/best_models_report.json",
+    "source_friction_report": "runs/friction_calibration/20260312-021636/friction_report.json",
+    "final_lock_path": "runs/reports/20260312-025222/FINAL_LOCK.json"
+  },
+  "notes": [
+    "Canonical metadata lives under artifacts/promoted/phase4_locked/current/.",
+    "The locked report bundle remains under runs/reports/ for compatibility."
+  ],
+  "canonical_lock_path": "runs/reports/20260312-025222/FINAL_LOCK.json"
+}

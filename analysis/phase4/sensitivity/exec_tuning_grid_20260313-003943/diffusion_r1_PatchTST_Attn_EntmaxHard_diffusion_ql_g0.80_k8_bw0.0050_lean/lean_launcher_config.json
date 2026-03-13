@@ -1,0 +1,45 @@
+{
+  "environment": "backtesting",
+  "algorithm-type-name": "Phase4WeightsReplayAlgorithm",
+  "algorithm-language": "Python",
+  "algorithm-location": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k8_bw0.0050_lean/phase4_weights_replay_algorithm.py",
+  "algorithm-id": "diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0_80_k8_bw0_0050_lean_20260313004221",
+  "backtest-name": "diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0_80_k8_bw0_0050_lean_20260313004221",
+  "results-destination-folder": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k8_bw0.0050_lean/lean_launcher_results",
+  "data-folder": "/root/autodl-tmp/Quantitative-Trading/data/lean/Data",
+  "log-handler": "QuantConnect.Logging.CompositeLogHandler",
+  "messaging-handler": "QuantConnect.Messaging.Messaging",
+  "job-queue-handler": "QuantConnect.Queues.JobQueue",
+  "api-handler": "QuantConnect.Api.Api",
+  "map-file-provider": "QuantConnect.Data.Auxiliary.LocalDiskMapFileProvider",
+  "factor-file-provider": "QuantConnect.Data.Auxiliary.LocalDiskFactorFileProvider",
+  "data-provider": "QuantConnect.Lean.Engine.DataFeeds.DefaultDataProvider",
+  "data-channel-provider": "DataChannelProvider",
+  "object-store": "QuantConnect.Lean.Engine.Storage.LocalObjectStore",
+  "data-aggregator": "QuantConnect.Lean.Engine.DataFeeds.AggregationManager",
+  "python-additional-paths": [
+    "/root/autodl-tmp/Quantitative-Trading"
+  ],
+  "parameters": {
+    "weights_path": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k8_bw0.0050_lean/lean_target_weights.csv",
+    "tickers": "BKNG,EMR,BAC,MSFT,PG,TXN,NFLX,LOW,JPM,MRK,ABT,DUK,INTU,BLK,GD,MO,ADBE,USB,NOW,ACN,MET,GS,MMM,GOOGL,PYPL,CL,BK,BMY,GE,COP,MA,COF,META,AIG,VZ,DE,LIN,ABBV,TSLA,CRM,AMGN,MCD,PEP,CSCO,GOOG,UNP,CMCSA,ISRG,MS,ORCL,AMD,WFC,DHR,AXP,JNJ,NVDA,SCHW,MDLZ,AVGO,HON,DIS,NKE,FDX,LMT,INTC,MDT,BRK.B,GILD,NEE,PFE,AAPL,TMO,TGT,SBUX,LLY,PM,UBER,T,UPS,CAT,TMUS,SO,UNH,C,CVS,CVX,WMT,GM,PLTR,XOM,AMZN,IBM,COST,HD,RTX,V,QCOM,BA,KO,SPG,AMT,CHTR,DOW,KHC,F,EXC,WBA,DD,BIIB,FB,ALL,KMI,SLB,OXY,AGN,RTN,UTX,CELG,HAL,TWX,MON,PCLN,EMC,NSC,APC,DVN,HPQ,EBAY,BAX,ACT,NOV,APA,FCX,AEP,WMB,HNZ,BHI,DELL,S,ETR,AA,WY,AVP,XRX,RF,CPB,SLE",
+    "start_date": "2024-01-02",
+    "end_date": "2026-02-20",
+    "initial_cash": "4000.000000",
+    "benchmark": "SPY"
+  },
+  "environments": {
+    "backtesting": {
+      "live-mode": false,
+      "setup-handler": "QuantConnect.Lean.Engine.Setup.BacktestingSetupHandler",
+      "result-handler": "QuantConnect.Lean.Engine.Results.BacktestingResultHandler",
+      "data-feed-handler": "QuantConnect.Lean.Engine.DataFeeds.FileSystemDataFeed",
+      "real-time-handler": "QuantConnect.Lean.Engine.RealTime.BacktestingRealTimeHandler",
+      "history-provider": [
+        "QuantConnect.Lean.Engine.HistoricalData.SubscriptionDataReaderHistoryProvider"
+      ],
+      "transaction-handler": "QuantConnect.Lean.Engine.TransactionHandlers.BacktestingTransactionHandler"
+    }
+  },
+  "python-venv": "/root/autodl-tmp/Quantitative-Trading/.phase3-py311"
+}

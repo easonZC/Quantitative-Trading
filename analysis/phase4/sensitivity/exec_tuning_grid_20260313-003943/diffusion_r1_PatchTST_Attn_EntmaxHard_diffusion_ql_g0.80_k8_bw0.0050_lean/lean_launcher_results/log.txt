@@ -1,0 +1,126 @@
+2026-03-13T00:42:22.8087044Z TRACE:: Engine.Main(): LEAN ALGORITHMIC TRADING ENGINE v2.5.0.0 Mode: RELEASE (64bit) Host: autodl-container-a0354fb5b2-c21333fd
+2026-03-13T00:42:22.8280712Z TRACE:: Engine.Main(): Started 08:42
+2026-03-13T00:42:22.8691142Z TRACE:: JobQueue.NextJob(): Selected /root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k8_bw0.0050_lean/phase4_weights_replay_algorithm.py
+2026-03-13T00:42:22.9045948Z ERROR:: PythonIntializer.ActivatePythonVirtualEnvironment(): virtual env '/root/autodl-tmp/Quantitative-Trading/.phase3-py311'. Failed to find system packages configuration. ConfigFile.Exits: False. Will default to true.
+2026-03-13T00:42:22.9077852Z TRACE:: AlgorithmManager.CreateTokenBucket(): Initializing LeakyBucket: Capacity: 120 RefillAmount: 18 TimeInterval: 1440
+2026-03-13T00:42:22.9145894Z TRACE:: Engine.Run(): Resource limits '0' CPUs. 2147483647 MB RAM.
+2026-03-13T00:42:22.9150969Z TRACE:: TextSubscriptionDataSourceReader.SetCacheSize(): Setting cache size to 71582788 items
+2026-03-13T00:42:23.5058758Z TRACE:: PythonInitializer.Initialize(): start...
+2026-03-13T00:42:23.8481607Z TRACE:: PythonInitializer.Initialize(): ended
+2026-03-13T00:42:23.8491594Z TRACE:: AlgorithmPythonWrapper(): Python version 3.11.10 (main, Oct  3 2024, 07:41:28) [GCC 11.2.0]: Importing python module phase4_weights_replay_algorithm
+2026-03-13T00:42:25.4444464Z TRACE:: AlgorithmPythonWrapper(): phase4_weights_replay_algorithm successfully imported.
+2026-03-13T00:42:25.5184388Z TRACE:: AlgorithmPythonWrapper(): Creating IAlgorithm instance.
+2026-03-13T00:42:25.7093506Z TRACE:: LocalObjectStore.Initialize(): Storage Root: /root/autodl-tmp/Quantitative-Trading/Lean/Launcher/bin/Release/storage. StorageFileCount 10000. StorageLimit 10240MB. StoragePermissions Read=True Write=True Delete=True
+2026-03-13T00:42:25.7169527Z TRACE:: HistoryProviderManager.Initialize(): history providers [SubscriptionDataReaderHistoryProvider]
+2026-03-13T00:42:25.7192158Z TRACE:: BaseSetupHandler.Setup(LocalPlatform): UID: 0, PID: 0, Version: 2.5.0.0, Source: WebIDE
+2026-03-13T00:42:26.2055210Z TRACE:: WeightedWorkScheduler(): will use 25 workers and MaxWorkWeight is 400
+2026-03-13T00:42:26.2146405Z TRACE:: BaseSetupHandler.SetupCurrencyConversions():
+Account Type: Margin
+
+Symbol      Quantity    Conversion = Value in USD
+USD: $        4000.00 @       1.00 = $4000
+-------------------------------------------------
+CashBook Total Value:                $4000
+
+2026-03-13T00:42:26.2158544Z TRACE:: Total margin information: TotalMarginUsed: 0.00, MarginRemaining: 4000.00
+2026-03-13T00:42:26.2160611Z TRACE:: SetUp Backtesting: User: 0 ProjectId: 0 AlgoId: diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0_80_k8_bw0_0050_lean_20260313004221
+2026-03-13T00:42:26.2161459Z TRACE:: Dates: Start: 01/02/2024 End: 02/20/2026 Cash: ¤4,000.00 MaximumRuntime: 100.00:00:00 MaxOrders: 2147483647
+2026-03-13T00:42:26.2190504Z TRACE:: BacktestingResultHandler(): Sample Period Set: 281.16
+2026-03-13T00:42:26.2193858Z TRACE:: JOB HANDLERS:
+         DataFeed:             QuantConnect.Lean.Engine.DataFeeds.FileSystemDataFeed
+         Setup:                QuantConnect.Lean.Engine.Setup.BacktestingSetupHandler
+         RealTime:             QuantConnect.Lean.Engine.RealTime.BacktestingRealTimeHandler
+         Results:              QuantConnect.Lean.Engine.Results.BacktestingResultHandler
+         Transactions:         QuantConnect.Lean.Engine.TransactionHandlers.BacktestingTransactionHandler
+         Object Store:         QuantConnect.Lean.Engine.Storage.LocalObjectStore
+         History Provider:     QuantConnect.Lean.Engine.HistoricalData.HistoryProviderManager
+         Brokerage:            QuantConnect.Brokerages.Backtesting.BacktestingBrokerage
+         Data Provider:        QuantConnect.Lean.Engine.DataFeeds.DefaultDataProvider
+
+2026-03-13T00:42:26.2283278Z TRACE:: Event Name "Daily Sampling", scheduled to run.
+2026-03-13T00:42:26.2284256Z TRACE:: AlgorithmManager.Run(): Begin DataStream - Start: 01/02/2024 00:00:00 Stop: 02/20/2026 23:59:59 Time: 01/02/2024 00:00:00 Warmup: False
+2026-03-13T00:42:26.3234308Z TRACE:: Debug: Launching analysis for diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0_80_k8_bw0_0050_lean_20260313004221 with LEAN Engine v2.5.0.0
+2026-03-13T00:42:26.5988793Z TRACE:: UniverseSelection.AddPendingInternalDataFeeds(): Adding internal benchmark data feed SPY,#0,SPY,Hour,TradeBar,Trade,Adjusted,OpenInterest,Internal
+2026-03-13T00:42:26.7756396Z TRACE:: Debug: 2024-01-02 00:00:00 Warning: SetBenchmark(SPY): no existing symbol found, benchmark security will be added with Equity type.
+2026-03-13T00:42:26.9977029Z TRACE:: Debug: 2024-01-04 00:00:00 Warning: Portfolio rebalance result ignored as it resulted in a single share trade recommendation which can generate high fees. To disable minimum order size checks please set Settings.MinimumOrderMarginPortfolioPercentage = 0.
+2026-03-13T00:42:28.2685232Z ERROR:: 2024-12-03 00:00:00 The portfolio target percent: 0.0000000000000000157685522889, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.2686203Z ERROR:: 2024-12-04 00:00:00 The portfolio target percent: 0.0000000000000000156367294778, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.2686440Z ERROR:: 2024-12-05 00:00:00 The portfolio target percent: 0.0000000000000000151579904264, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.2686595Z ERROR:: 2024-12-06 00:00:00 The portfolio target percent: 0.0000000000000000153276468244, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3187482Z ERROR:: 2024-12-09 00:00:00 The portfolio target percent: 0.0000000000000000155973887678, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3187663Z ERROR:: 2024-12-10 00:00:00 The portfolio target percent: 0.0000000000000000155216355673, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3187855Z ERROR:: 2024-12-11 00:00:00 The portfolio target percent: 0.0000000000000000153145972231, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3188034Z ERROR:: 2024-12-12 00:00:00 The portfolio target percent: 0.0000000000000000153657649614, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3188176Z ERROR:: 2024-12-13 00:00:00 The portfolio target percent: 0.0000000000000000153845204546, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3188320Z ERROR:: 2024-12-16 00:00:00 The portfolio target percent: 0.0000000000000000147979716454, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3188506Z ERROR:: 2024-12-17 16:00:00 The portfolio target percent: 0.0000000000000000148563954120, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3188881Z ERROR:: 2024-12-18 00:00:00 The portfolio target percent: 0.0000000000000000146963491984, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3189120Z ERROR:: 2024-12-19 16:00:00 The portfolio target percent: 0.0000000000000000148182243355, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3189294Z ERROR:: 2024-12-20 16:00:00 The portfolio target percent: 0.0000000000000000149251936779, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:28.3189442Z ERROR:: 2024-12-23 00:00:00 The portfolio target percent: 0.0000000000000000149495376034, does not comply with the current 'Algorithm.Settings' 'MaxAbsolutePortfolioTargetPercentage': 1000000000 or 'MinAbsolutePortfolioTargetPercentage': 0.0000000001. Skipping
+2026-03-13T00:42:29.6062530Z TRACE:: Synchronizer.GetEnumerator(): Exited thread.
+2026-03-13T00:42:29.6069320Z TRACE:: AlgorithmManager.Run(): Firing On End Of Algorithm...
+2026-03-13T00:42:29.6079394Z TRACE:: Engine.Run(): Exiting Algorithm Manager
+2026-03-13T00:42:29.6121390Z TRACE:: StopSafely(): Waiting for 'Isolator Thread' thread to stop...
+2026-03-13T00:42:29.6125170Z TRACE:: FileSystemDataFeed.Exit(): Start. Setting cancellation token...
+2026-03-13T00:42:29.6166468Z TRACE:: FileSystemDataFeed.Exit(): Exit Finished.
+2026-03-13T00:42:29.6171808Z TRACE:: BacktestingResultHandler.Exit(): starting...
+2026-03-13T00:42:29.6175939Z TRACE:: BacktestingResultHandler.Exit(): Saving logs...
+2026-03-13T00:42:29.6196705Z TRACE:: StopSafely(): Waiting for 'Result Thread' thread to stop...
+2026-03-13T00:42:29.7495013Z TRACE:: Debug: Algorithm Id:(diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0_80_k8_bw0_0050_lean_20260313004221) completed in 3.39 seconds at 22k data points per second. Processing total of 73,642 data points.
+2026-03-13T00:42:29.7495208Z TRACE:: Debug: Due to numerical precision issues in the factor file, data for the following symbols was adjust to a later starting date: [APC, 02/10/2026]
+2026-03-13T00:42:29.7495264Z TRACE:: Debug: The starting dates for the following symbols have been adjusted to match their map files first date: [APC, 2026-02-12], [PCLN, 2025-10-17]
+2026-03-13T00:42:29.7495313Z TRACE:: Debug: Your log was successfully created and can be retrieved from: /root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k8_bw0.0050_lean/lean_launcher_results/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0_80_k8_bw0_0050_lean_20260313004221-log.txt
+2026-03-13T00:42:29.7495380Z TRACE:: BacktestingResultHandler.Run(): Ending Thread...
+2026-03-13T00:42:30.1526883Z TRACE:: 
+STATISTICS:: Total Orders 190
+STATISTICS:: Average Win 0.41%
+STATISTICS:: Average Loss -0.25%
+STATISTICS:: Compounding Annual Return 14.732%
+STATISTICS:: Drawdown 11.600%
+STATISTICS:: Expectancy 0.592
+STATISTICS:: Start Equity 4000
+STATISTICS:: End Equity 5366.83
+STATISTICS:: Net Profit 34.171%
+STATISTICS:: Sharpe Ratio 0.624
+STATISTICS:: Sortino Ratio 0.714
+STATISTICS:: Probabilistic Sharpe Ratio 69.260%
+STATISTICS:: Loss Rate 40%
+STATISTICS:: Win Rate 60%
+STATISTICS:: Profit-Loss Ratio 1.66
+STATISTICS:: Alpha 0
+STATISTICS:: Beta 0
+STATISTICS:: Annual Standard Deviation 0.077
+STATISTICS:: Annual Variance 0.006
+STATISTICS:: Information Ratio 1.341
+STATISTICS:: Tracking Error 0.077
+STATISTICS:: Treynor Ratio 0
+STATISTICS:: Total Fees $190.00
+STATISTICS:: Estimated Strategy Capacity $41000000.00
+STATISTICS:: Lowest Capacity Asset SPG YETAUN63HOBP
+STATISTICS:: Portfolio Turnover 1.46%
+STATISTICS:: Drawdown Recovery 216
+STATISTICS:: OrderListHash dac489185ca06e2559beeb3cfcb0200e
+2026-03-13T00:42:30.1527156Z TRACE:: BacktestingResultHandler.SendAnalysisResult(): Processed final packet
+2026-03-13T00:42:30.1528857Z TRACE:: Engine.Run(): Disconnecting from brokerage...
+2026-03-13T00:42:30.1529148Z TRACE:: Engine.Run(): Disposing of setup handler...
+2026-03-13T00:42:30.1529295Z TRACE:: Engine.Main(): Analysis Completed and Results Posted.
+2026-03-13T00:42:30.1530685Z TRACE:: DataMonitor.Exit(): start...
+2026-03-13T00:42:30.1530809Z TRACE:: StopSafely(): Waiting for '' thread to stop...
+2026-03-13T00:42:30.1536152Z TRACE:: DataMonitor.GenerateReport():
+DATA USAGE:: Total data requests 148
+DATA USAGE:: Succeeded data requests 139
+DATA USAGE:: Failed data requests 9
+DATA USAGE:: Failed data requests percentage 6%
+DATA USAGE:: Total universe data requests 0
+DATA USAGE:: Succeeded universe data requests 0
+DATA USAGE:: Failed universe data requests 0
+DATA USAGE:: Failed universe data requests percentage 0%
+2026-03-13T00:42:30.1566875Z TRACE:: DataMonitor.Exit(): end
+2026-03-13T00:42:30.1590246Z TRACE:: Engine.Main(): Packet removed from queue: diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0_80_k8_bw0_0050_lean_20260313004221
+2026-03-13T00:42:30.1590948Z TRACE:: LeanEngineSystemHandlers.Dispose(): start...
+2026-03-13T00:42:30.1595230Z TRACE:: LeanEngineSystemHandlers.Dispose(): Disposed of system handlers.
+2026-03-13T00:42:30.1596151Z TRACE:: LeanEngineAlgorithmHandlers.Dispose(): start...
+2026-03-13T00:42:30.1597058Z TRACE:: LocalObjectStore.Dispose(): start...
+2026-03-13T00:42:30.1598657Z TRACE:: LocalObjectStore.Dispose(): end
+2026-03-13T00:42:30.1599900Z TRACE:: LeanEngineAlgorithmHandlers.Dispose(): Disposed of algorithm handlers.

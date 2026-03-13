@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.train_impl import run_final_optuna_tuning as _run_final_optuna_tuning
+from src.pipeline.phase3.final_optuna import (
+    run_final_optuna_tuning as _run_final_optuna_tuning,
+)
 
 
 def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:

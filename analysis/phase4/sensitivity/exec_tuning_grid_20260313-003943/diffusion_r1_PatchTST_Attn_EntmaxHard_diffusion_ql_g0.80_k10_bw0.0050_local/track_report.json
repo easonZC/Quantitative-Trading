@@ -1,0 +1,67 @@
+{
+  "manifest": {},
+  "track_id": "diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k10_bw0.0050_local",
+  "profile": {
+    "model_id": "diffusion_r1_PatchTST-Attn-EntmaxHard_diffusion_ql",
+    "variant": "PatchTST-Attn-EntmaxHard",
+    "algorithm": "diffusion_ql",
+    "seed": 20260303,
+    "logit_scale": 2.0,
+    "cash_scale": 1.0,
+    "profile_topk": 15,
+    "best_model_path": "/root/autodl-tmp/Quantitative-Trading/best_models/PatchTST_Attn_EntmaxHard_diffusion_ql_final.pth",
+    "source_checkpoint_path": "/root/autodl-tmp/Quantitative-Trading/runs/final_optuna/20260311-040209/finalists/diffusion_r1_patchtst_attn_entmaxhard_diffusion_ql/trials/trial_001/best_trial_deploy/checkpoints/PatchTST-Attn-EntmaxHard_diffusion_ql_sid1_seed20270437_ls2_cs1.pt"
+  },
+  "policy": {
+    "loader": "PolicyLoader",
+    "checkpoint_path": "/root/autodl-tmp/Quantitative-Trading/best_models/PatchTST_Attn_EntmaxHard_diffusion_ql_final.pth"
+  },
+  "execution": {
+    "k_live": 10,
+    "band_weight": 0.005,
+    "band_notional": 25.0,
+    "min_weight": 0.0,
+    "min_trade_notional": 25.0,
+    "execution_mode": "INTRADAY",
+    "lean_backend": "proxy_ledger_replay"
+  },
+  "metrics": {
+    "n_days": 536,
+    "total_return": 0.5439404196969508,
+    "cagr": 0.22654788011224136,
+    "annualized_volatility": 0.11574738375158224,
+    "sharpe": 1.764218035346531,
+    "max_drawdown": 0.12755854584981174,
+    "avg_turnover_ratio": 0.03674907166704581,
+    "avg_orders_per_day": 1.171641791044776,
+    "execution_failure_rate": 0.012121212121212121,
+    "attempted_orders": 330,
+    "failed_orders": 4
+  },
+  "tracking": {
+    "threshold_pct": 10.0,
+    "passed": true,
+    "metrics": {
+      "n_steps": 536.0,
+      "local_final_nav": 6175.761678787803,
+      "lean_final_nav": 6175.761739579487,
+      "terminal_nav_abs_diff": 6.0791683608840685e-05,
+      "terminal_tracking_error_pct": 9.843592866875826e-07,
+      "max_abs_nav_diff": 0.00029096192065480864,
+      "mean_abs_nav_diff": 0.00010229129672447314,
+      "rmse_nav_diff": 0.00012417831444703603,
+      "max_abs_tracking_error_pct": 5.373681712309921e-06,
+      "mean_abs_tracking_error_pct": 1.9148242704911885e-06
+    }
+  },
+  "artifacts": {
+    "ledger_dir": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k10_bw0.0050_local/ledger",
+    "local_ledger": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k10_bw0.0050_local/ledger/local_ledger.parquet",
+    "lean_ledger": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k10_bw0.0050_local/ledger/lean_ledger.parquet",
+    "local_ledger_legacy_csv": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k10_bw0.0050_local/local_ledger.csv",
+    "lean_ledger_legacy_csv": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k10_bw0.0050_local/lean_ledger.csv",
+    "tracking_error": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k10_bw0.0050_local/tracking_error.csv",
+    "tracking_metrics": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k10_bw0.0050_local/tracking_metrics.json",
+    "weights_bridge": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql_g0.80_k10_bw0.0050_local/weights_bridge.csv"
+  }
+}
