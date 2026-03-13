@@ -1,0 +1,14 @@
+includes:
+  - conf/data/tiny_synth.yaml
+  - conf/env/eod_smoke.yaml
+  - conf/model/matrix_core.yaml
+  - conf/exec/moomoo_fee.yaml
+
+runner: matrix_18_sac
+
+env:
+  topk: 2
+
+model:
+  patchtst:
+    patch_len: 4

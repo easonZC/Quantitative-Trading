@@ -134,6 +134,28 @@ from src.pipeline.phase4.runtime_helpers import (
     _set_seed,
 )
 from src.pipeline.model_runtime_helpers import MatrixVariant
+from src.pipeline.phase2.common import (
+    MatrixTrialResult,
+    MatrixTrialTask,
+    build_matrix_trial_grid,
+    build_matrix_variants,
+)
+from src.pipeline.phase2.reduction_helpers import (
+    _select_best_logit_scale_from_summary,
+    _summarize_logit_pilot_results,
+)
+from src.pipeline.phase2.parallel_helpers import (
+    _resolve_parallel_trial_workers,
+    _resolve_stage_parallel_trial_workers,
+)
+from src.pipeline.phase2.trial_tasks import (
+    _log_matrix_trial_done as _phase2_log_matrix_trial_done,
+    _run_matrix_trial_tasks as _phase2_run_matrix_trial_tasks,
+)
+from src.pipeline.phase3.common_helpers import (
+    _build_metrics_payload_from_folds,
+    _resolve_validation_folds as _phase23_resolve_validation_folds,
+)
 from src.pipeline.phase3.report_payloads import (
     build_phase2_matrix_best_overall_payload as _build_phase2_matrix_best_overall_payload,
     build_phase2_matrix_leaderboard_row_payload as _build_phase2_matrix_leaderboard_row_payload,
@@ -1588,6 +1610,9 @@ def _resolve_alignment_key(*, section: str, key: Any) -> str:
 
 
 def _load_model_alignment_registry(*, force_reload: bool = False) -> dict[str, Any]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/friction_real_helpers.py
     from src.pipeline.phase4.friction_real_helpers import (
         _load_model_alignment_registry as _load_model_alignment_registry_impl,
     )
@@ -1761,32 +1786,6 @@ def _enforce_phase3_alignment_gate(
             "Smoke-tier algorithms are only allowed in validate/dry-run scripts.",
         )
     return entry
-
-
-@dataclass
-class MatrixTrialResult:
-    variant: MatrixVariant
-    seed: int
-    logit_scale: float
-    cash_scale: float
-    val_sharpe: float
-    total_return: float
-    checkpoint_path: Path
-    metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
-    metrics_agg: dict[str, Any] = field(default_factory=dict)
-    val_score: float = 0.0
-    deploy_trained: bool = True
-
-
-@dataclass(frozen=True)
-class MatrixTrialTask:
-    trial_index: int
-    trial_total: int
-    variant: MatrixVariant
-    seed: int
-    logit_scale: float
-    cash_scale: float
-    stage: str | None = None
 
 
 @dataclass
@@ -2580,298 +2579,17 @@ def build_equal_weight_target(tradeable_mask: np.ndarray) -> np.ndarray:
     return target
 
 
-def build_matrix_variants() -> list[MatrixVariant]:
-    temporal_backbones = tuple(TEMPORAL_ENCODER_REGISTRY.keys())
-    cross_asset_mixers = tuple(CROSS_ASSET_MIXER_REGISTRY.keys())
-    execution_mappings = tuple(EXECUTION_MAPPING_REGISTRY.keys())
-    return [
-        MatrixVariant(temporal=temporal, mixer=mixer, execution_mapping=execution_mapping)
-        for temporal in temporal_backbones
-        for mixer in cross_asset_mixers
-        for execution_mapping in execution_mappings
-    ]
-
-
-def build_matrix_trial_grid(
-    variants: list[MatrixVariant],
-    *,
-    seeds: list[int],
-    logit_scales: list[float],
-    cash_scales: list[float],
-) -> list[tuple[MatrixVariant, int, float, float]]:
-    return [
-        (variant, int(seed), float(logit_scale), float(cash_scale))
-        for variant in variants
-        for seed in seeds
-        for logit_scale in logit_scales
-        for cash_scale in cash_scales
-    ]
-
-
-def _detect_effective_cpu_cores() -> float | None:
-    cpu_max_path = Path("/sys/fs/cgroup/cpu.max")
-    if cpu_max_path.exists():
-        try:
-            raw = cpu_max_path.read_text(encoding="utf-8").strip()
-            quota_str, period_str = raw.split(maxsplit=1)
-            if quota_str != "max":
-                quota = int(quota_str)
-                period = int(period_str)
-                if quota > 0 and period > 0:
-                    return float(quota) / float(period)
-        except Exception:
-            pass
-
-    quota_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
-    period_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
-    if quota_path.exists() and period_path.exists():
-        try:
-            quota = int(quota_path.read_text(encoding="utf-8").strip())
-            period = int(period_path.read_text(encoding="utf-8").strip())
-            if quota > 0 and period > 0:
-                return float(quota) / float(period)
-        except Exception:
-            pass
-    return None
-
-
-def _detect_gpu_memory_snapshot_mb() -> tuple[int, int] | None:
-    try:
-        proc = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=memory.total,memory.used",
-                "--format=csv,noheader,nounits",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except Exception:
-        return None
-
-    for line in proc.stdout.splitlines():
-        text = line.strip()
-        if not text:
-            continue
-        parts = [item.strip() for item in text.split(",")]
-        if len(parts) < 2:
-            continue
-        try:
-            total_mb = int(float(parts[0]))
-            used_mb = int(float(parts[1]))
-        except (TypeError, ValueError):
-            continue
-        if total_mb > 0 and used_mb >= 0:
-            return total_mb, used_mb
-    return None
-
-
-def _resolve_parallel_trial_workers(
-    *,
-    matrix_cfg: dict[str, Any],
-    runtime_mode: str,
-    rl_cfg: dict[str, Any] | None = None,
-) -> int:
-    raw = matrix_cfg.get("parallel_trials", 1)
-    if raw is None:
-        return 1
-
-    effective_cores = _detect_effective_cpu_cores()
-    if effective_cores is None:
-        effective_cores = float(os.cpu_count() or 1)
-    max_workers_by_cpu = max(1, int(math.floor(effective_cores)))
-
-    max_workers_cap_raw = matrix_cfg.get("parallel_trials_max")
-    if max_workers_cap_raw is not None:
-        try:
-            max_workers_cap = int(max_workers_cap_raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"matrix.parallel_trials_max expects integer or null, got {max_workers_cap_raw!r}",
-            ) from exc
-        if max_workers_cap < 1:
-            raise ValueError(f"matrix.parallel_trials_max must be >= 1, got {max_workers_cap}")
-        max_workers_by_cpu = min(max_workers_by_cpu, max_workers_cap)
-
-    use_cuda = False
-    if runtime_mode == "REAL":
-        try:
-            resolved_device = _resolve_torch_device(
-                runtime_mode=runtime_mode,
-                rl_cfg=rl_cfg or {},
-                stage_name="matrix_18_sac.parallel_trials",
-            )
-            normalized_device = str(resolved_device).strip().lower()
-            use_cuda = normalized_device == "cuda" or normalized_device.startswith("cuda:")
-        except Exception:
-            use_cuda = False
-
-    token = str(raw).strip().lower()
-    if token in {"auto", "max", "autotune"}:
-        candidate_values = [int(value) for value in _as_list(matrix_cfg.get("parallel_trials_candidates", [3, 6, 9]))]
-        normalized_candidates = sorted({value for value in candidate_values if value >= 1})
-        if not normalized_candidates:
-            normalized_candidates = [max_workers_by_cpu]
-        feasible = [value for value in normalized_candidates if value <= max_workers_by_cpu]
-        if not feasible:
-            feasible = [max_workers_by_cpu]
-
-        default_target = 0.75 if use_cuda else 0.90
-        target_util = float(matrix_cfg.get("parallel_trials_target_utilization", default_target))
-        target_util = min(max(target_util, 0.10), 1.00)
-        target_workers = max(1, int(round(effective_cores * target_util)))
-        workers = min(feasible, key=lambda value: (abs(value - target_workers), -value))
-        print(
-            "MATRIX_PARALLEL_AUTOTUNE "
-            f"effective_cores={effective_cores:.2f} "
-            f"use_cuda={int(use_cuda)} "
-            f"target_util={target_util:.2f} "
-            f"target_workers={target_workers} "
-            f"candidates={feasible} "
-            f"selected={workers}",
-            flush=True,
-        )
-    else:
-        try:
-            workers = int(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"matrix.parallel_trials expects integer/auto, got {raw!r}") from exc
-        if workers < 1:
-            raise ValueError(f"matrix.parallel_trials must be >= 1, got {workers}")
-        workers = min(workers, max_workers_by_cpu)
-
-    if runtime_mode == "REAL" and use_cuda:
-        gpu_cap_raw = matrix_cfg.get("parallel_trials_gpu_cap")
-        if gpu_cap_raw is not None:
-            try:
-                gpu_cap = int(gpu_cap_raw)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"matrix.parallel_trials_gpu_cap expects integer or null, got {gpu_cap_raw!r}",
-                ) from exc
-            if gpu_cap < 1:
-                raise ValueError(f"matrix.parallel_trials_gpu_cap must be >= 1, got {gpu_cap}")
-            previous = workers
-            workers = min(workers, gpu_cap)
-            print(
-                "MATRIX_PARALLEL_GPU_CAP "
-                f"mode=explicit "
-                f"requested={gpu_cap} "
-                f"previous={previous} "
-                f"selected={workers}",
-                flush=True,
-            )
-        else:
-            snapshot = _detect_gpu_memory_snapshot_mb()
-            if snapshot is not None:
-                total_mb, used_mb = snapshot
-                reserve_mb_raw = matrix_cfg.get("parallel_trials_gpu_reserve_mb", 4096)
-                mem_per_worker_raw = matrix_cfg.get("parallel_trials_gpu_mem_per_worker_mb", 4500)
-                try:
-                    reserve_mb = max(0, int(reserve_mb_raw))
-                    mem_per_worker_mb = max(1, int(mem_per_worker_raw))
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        "matrix.parallel_trials_gpu_reserve_mb and "
-                        f"matrix.parallel_trials_gpu_mem_per_worker_mb must be integers, got "
-                        f"{reserve_mb_raw!r} / {mem_per_worker_raw!r}",
-                    ) from exc
-                available_mb = max(0, total_mb - used_mb - reserve_mb)
-                gpu_budget_cap = max(1, available_mb // mem_per_worker_mb)
-                previous = workers
-                workers = min(workers, gpu_budget_cap)
-                print(
-                    "MATRIX_PARALLEL_GPU_CAP "
-                    "mode=budget "
-                    f"total_mb={total_mb} "
-                    f"used_mb={used_mb} "
-                    f"reserve_mb={reserve_mb} "
-                    f"mem_per_worker_mb={mem_per_worker_mb} "
-                    f"budget_cap={gpu_budget_cap} "
-                    f"previous={previous} "
-                    f"selected={workers}",
-                    flush=True,
-                )
-
-    if runtime_mode != "REAL":
-        workers = min(workers, 2)
-
-    return max(1, workers)
-
-
-def _resolve_stage_parallel_trial_workers(
-    *,
-    matrix_cfg: dict[str, Any],
-    runtime_mode: str,
-    rl_cfg: dict[str, Any] | None,
-    stage_name: str,
-    default_workers: int,
-) -> int:
-    stage = str(stage_name).strip().lower()
-    if stage in {"", "none"}:
-        return max(1, int(default_workers))
-
-    override_key = f"parallel_trials_{stage}"
-    override_value = matrix_cfg.get(override_key)
-    if override_value is None:
-        return max(1, int(default_workers))
-
-    stage_cfg = dict(matrix_cfg)
-    stage_cfg["parallel_trials"] = override_value
-    stage_key_map = {
-        "candidates": "parallel_trials_candidates",
-        "max": "parallel_trials_max",
-        "gpu_cap": "parallel_trials_gpu_cap",
-        "target_utilization": "parallel_trials_target_utilization",
-        "gpu_reserve_mb": "parallel_trials_gpu_reserve_mb",
-        "gpu_mem_per_worker_mb": "parallel_trials_gpu_mem_per_worker_mb",
-    }
-    for suffix, base_key in stage_key_map.items():
-        stage_specific_key = f"parallel_trials_{stage}_{suffix}"
-        stage_specific_value = matrix_cfg.get(stage_specific_key)
-        if stage_specific_value is not None:
-            stage_cfg[base_key] = stage_specific_value
-
-    selected = _resolve_parallel_trial_workers(
-        matrix_cfg=stage_cfg,
-        runtime_mode=runtime_mode,
-        rl_cfg=rl_cfg,
-    )
-    print(
-        "MATRIX_PARALLEL_STAGE_OVERRIDE "
-        f"stage={stage} "
-        f"default={int(default_workers)} "
-        f"override_key={override_key} "
-        f"override_value={override_value} "
-        f"selected={int(selected)}",
-        flush=True,
-    )
-    return max(1, int(selected))
-
-
 def _log_matrix_trial_done(
     *,
     task: MatrixTrialTask,
     result: MatrixTrialResult,
     elapsed_sec: float,
 ) -> None:
-    line = (
-        "MATRIX_TRIAL "
-        f"idx={task.trial_index}/{task.trial_total} "
-        f"variant={result.variant.signature} "
-        f"seed={result.seed} "
-        f"logit_scale={result.logit_scale:.2f} "
-        f"cash_scale={result.cash_scale:.2f} "
-        f"val_sharpe={result.val_sharpe:.6f} "
-        f"total_return={result.total_return:.6f} "
-        f"elapsed_sec={elapsed_sec:.2f} "
-        f"deploy_trained={int(bool(result.deploy_trained))}"
+    _phase2_log_matrix_trial_done(
+        task=task,
+        result=result,
+        elapsed_sec=elapsed_sec,
     )
-    if task.stage:
-        line += f" stage={task.stage}"
-    print(line, flush=True)
 
 
 def _run_matrix_trial_tasks(
@@ -2886,171 +2604,18 @@ def _run_matrix_trial_tasks(
     run_dir: Path,
     dry_run: bool,
 ) -> list[MatrixTrialResult]:
-    if not tasks:
-        return []
-
-    ordered_tasks = sorted(tasks, key=lambda item: int(item.trial_index))
-    results_by_index: dict[int, MatrixTrialResult] = {}
-
-    if parallel_workers <= 1 or len(ordered_tasks) <= 1:
-        for task in ordered_tasks:
-            trial_started_at = time.perf_counter()
-            result = _run_single_matrix_trial(
-                variant=task.variant,
-                seed=task.seed,
-                logit_scale=task.logit_scale,
-                cash_scale=task.cash_scale,
-                validation_folds=validation_folds,
-                env_cfg=env_cfg,
-                model_cfg=model_cfg,
-                rl_cfg=rl_cfg,
-                tiny_paths=tiny_paths,
-                run_dir=run_dir,
-                dry_run=dry_run,
-                trial_index=task.trial_index,
-                trial_total=task.trial_total,
-                stage=task.stage,
-            )
-            elapsed_sec = time.perf_counter() - trial_started_at
-            results_by_index[int(task.trial_index)] = result
-            _log_matrix_trial_done(
-                task=task,
-                result=result,
-                elapsed_sec=elapsed_sec,
-            )
-        return [results_by_index[item.trial_index] for item in ordered_tasks]
-
-    max_workers = max(1, min(int(parallel_workers), len(ordered_tasks)))
-
-    def _is_cuda_oom_error(exc: BaseException) -> bool:
-        seen: set[int] = set()
-        cursor: BaseException | None = exc
-        while cursor is not None and id(cursor) not in seen:
-            seen.add(id(cursor))
-            message = str(cursor).lower()
-            if "cuda out of memory" in message or "cuda error: out of memory" in message:
-                return True
-            cursor = cursor.__cause__ if cursor.__cause__ is not None else cursor.__context__
-        return False
-    ctx = mp.get_context("spawn")
-    print(
-        "MATRIX_PARALLEL_STAGE "
-        f"workers={max_workers} "
-        f"tasks={len(ordered_tasks)} "
-        "start_method=spawn",
-        flush=True,
+    return _phase2_run_matrix_trial_tasks(
+        tasks=tasks,
+        parallel_workers=parallel_workers,
+        validation_folds=validation_folds,
+        env_cfg=env_cfg,
+        model_cfg=model_cfg,
+        rl_cfg=rl_cfg,
+        tiny_paths=tiny_paths,
+        run_dir=run_dir,
+        dry_run=dry_run,
+        run_single_trial_fn=_run_single_matrix_trial,
     )
-
-    future_meta: dict[concurrent.futures.Future[MatrixTrialResult], tuple[MatrixTrialTask, float]] = {}
-    retry_unresolved_tasks: list[MatrixTrialTask] | None = None
-    retry_workers: int | None = None
-    with concurrent.futures.ProcessPoolExecutor(
-        max_workers=max_workers,
-        mp_context=ctx,
-    ) as executor:
-        for task in ordered_tasks:
-            started_at = time.perf_counter()
-            future = executor.submit(
-                _run_single_matrix_trial,
-                variant=task.variant,
-                seed=task.seed,
-                logit_scale=task.logit_scale,
-                cash_scale=task.cash_scale,
-                validation_folds=validation_folds,
-                env_cfg=env_cfg,
-                model_cfg=model_cfg,
-                rl_cfg=rl_cfg,
-                tiny_paths=tiny_paths,
-                run_dir=run_dir,
-                dry_run=dry_run,
-                trial_index=task.trial_index,
-                trial_total=task.trial_total,
-                stage=task.stage,
-            )
-            future_meta[future] = (task, started_at)
-
-        for future in concurrent.futures.as_completed(future_meta):
-            task, started_at = future_meta[future]
-            try:
-                result = future.result()
-            except Exception as exc:
-                for pending in future_meta:
-                    pending.cancel()
-                unresolved_tasks = [item for item in ordered_tasks if int(item.trial_index) not in results_by_index]
-                if max_workers > 1 and _is_cuda_oom_error(exc):
-                    next_workers = max(1, max_workers // 2)
-                    print(
-                        "MATRIX_PARALLEL_OOM_BACKOFF "
-                        f"failed_idx={task.trial_index}/{task.trial_total} "
-                        f"failed_variant={task.variant.signature} "
-                        f"failed_seed={task.seed} "
-                        f"workers={max_workers} "
-                        f"next_workers={next_workers} "
-                        f"remaining_tasks={len(unresolved_tasks)}",
-                        flush=True,
-                    )
-                    retry_unresolved_tasks = unresolved_tasks
-                    retry_workers = next_workers
-                    break
-
-                raise RuntimeError(
-                    "Matrix trial failed "
-                    f"idx={task.trial_index}/{task.trial_total} "
-                    f"variant={task.variant.signature} "
-                    f"seed={task.seed} "
-                    f"logit_scale={task.logit_scale:.2f} "
-                    f"cash_scale={task.cash_scale:.2f}",
-                ) from exc
-            elapsed_sec = time.perf_counter() - started_at
-            results_by_index[int(task.trial_index)] = result
-            _log_matrix_trial_done(
-                task=task,
-                result=result,
-                elapsed_sec=elapsed_sec,
-            )
-
-    if retry_unresolved_tasks is not None:
-        assert retry_workers is not None
-        retry_results = _run_matrix_trial_tasks(
-            tasks=retry_unresolved_tasks,
-            parallel_workers=retry_workers,
-            validation_folds=validation_folds,
-            env_cfg=env_cfg,
-            model_cfg=model_cfg,
-            rl_cfg=rl_cfg,
-            tiny_paths=tiny_paths,
-            run_dir=run_dir,
-            dry_run=dry_run,
-        )
-        retry_by_key: dict[tuple[str, int, float, float], MatrixTrialResult] = {
-            (
-                item.variant.signature,
-                int(item.seed),
-                float(item.logit_scale),
-                float(item.cash_scale),
-            ): item
-            for item in retry_results
-        }
-        for unresolved_task in retry_unresolved_tasks:
-            key = (
-                unresolved_task.variant.signature,
-                int(unresolved_task.seed),
-                float(unresolved_task.logit_scale),
-                float(unresolved_task.cash_scale),
-            )
-            retry_item = retry_by_key.get(key)
-            if retry_item is None:
-                raise RuntimeError(
-                    "Matrix trial retry missing result "
-                    f"idx={unresolved_task.trial_index}/{unresolved_task.trial_total} "
-                    f"variant={unresolved_task.variant.signature} "
-                    f"seed={unresolved_task.seed} "
-                    f"logit_scale={unresolved_task.logit_scale:.2f} "
-                    f"cash_scale={unresolved_task.cash_scale:.2f}",
-                )
-            results_by_index[int(unresolved_task.trial_index)] = retry_item
-
-    return [results_by_index[item.trial_index] for item in ordered_tasks]
 
 
 def _run_phase3_trial_call(
@@ -3340,51 +2905,6 @@ def _execute_phase3_trial_calls(
     )
 
 
-def _summarize_logit_pilot_results(
-    pilot_results: list[MatrixTrialResult],
-) -> list[dict[str, Any]]:
-    if not pilot_results:
-        return []
-
-    grouped: dict[float, list[MatrixTrialResult]] = {}
-    for item in pilot_results:
-        grouped.setdefault(float(item.logit_scale), []).append(item)
-
-    summary: list[dict[str, Any]] = []
-    for logit_scale in sorted(grouped):
-        bucket = grouped[logit_scale]
-        sharpe_values = [float(entry.val_sharpe) for entry in bucket]
-        return_values = [float(entry.total_return) for entry in bucket]
-        summary.append(
-            {
-                "logit_scale": float(logit_scale),
-                "n_trials": len(bucket),
-                "n_unique_seeds": len({int(entry.seed) for entry in bucket}),
-                "val_sharpe_mean": float(np.mean(sharpe_values)),
-                "val_sharpe_std": float(np.std(sharpe_values)),
-                "total_return_mean": float(np.mean(return_values)),
-                "total_return_std": float(np.std(return_values)),
-            },
-        )
-    return summary
-
-
-def _select_best_logit_scale_from_summary(
-    logit_summary: list[dict[str, Any]],
-) -> float:
-    if not logit_summary:
-        raise ValueError("logit_summary cannot be empty.")
-    best = max(
-        logit_summary,
-        key=lambda item: (
-            float(item["val_sharpe_mean"]),
-            float(item["total_return_mean"]),
-            -float(item["logit_scale"]),
-        ),
-    )
-    return float(best["logit_scale"])
-
-
 def build_friction_candidates(
     *,
     k_live_values: list[int],
@@ -3422,6 +2942,9 @@ def select_friction_best_candidate(
 
 
 def extract_locked_friction_candidate(report_payload: dict[str, Any]) -> dict[str, Any]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/selection_helpers.py
     from src.pipeline.phase4.selection_helpers import (
         extract_locked_friction_candidate as _extract_locked_friction_candidate_impl,
     )
@@ -3430,6 +2953,9 @@ def extract_locked_friction_candidate(report_payload: dict[str, Any]) -> dict[st
 
 
 def validate_phase_b_price_table(price_cfg: dict[str, Any]) -> dict[str, str]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/paper_helpers.py
     from src.pipeline.phase4.paper_helpers import (
         validate_phase_b_price_table as _validate_phase_b_price_table_impl,
     )
@@ -3438,6 +2964,9 @@ def validate_phase_b_price_table(price_cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def resolve_phase_b_execution_mode(mode: Any) -> str:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/paper_helpers.py
     from src.pipeline.phase4.paper_helpers import (
         resolve_phase_b_execution_mode as _resolve_phase_b_execution_mode_impl,
     )
@@ -3446,6 +2975,9 @@ def resolve_phase_b_execution_mode(mode: Any) -> str:
 
 
 def extract_phase_b_paper_profile(report_payload: dict[str, Any]) -> dict[str, Any]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/paper_helpers.py
     from src.pipeline.phase4.paper_helpers import (
         extract_phase_b_paper_profile as _extract_phase_b_paper_profile_impl,
     )
@@ -3454,6 +2986,9 @@ def extract_phase_b_paper_profile(report_payload: dict[str, Any]) -> dict[str, A
 
 
 def rank_four_track_results(results: list[FinalBacktestTrackResult]) -> list[FinalBacktestTrackResult]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/selection_helpers.py
     from src.pipeline.phase4.selection_helpers import (
         rank_four_track_results as _rank_four_track_results_impl,
     )
@@ -3464,6 +2999,9 @@ def rank_four_track_results(results: list[FinalBacktestTrackResult]) -> list[Fin
 def select_final_backtest_winner(
     results: list[FinalBacktestTrackResult],
 ) -> tuple[FinalBacktestTrackResult, list[FinalBacktestTrackResult]]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/selection_helpers.py
     from src.pipeline.phase4.selection_helpers import (
         select_final_backtest_winner as _select_final_backtest_winner_impl,
     )
@@ -3476,6 +3014,9 @@ def _build_calibration_action(
     profile_key: str,
     cash_bias: float,
 ) -> np.ndarray:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/calibration_action.py
     from src.pipeline.phase4.calibration_action import (
         _build_calibration_action as _build_calibration_action_impl,
     )
@@ -3489,6 +3030,9 @@ def _build_calibration_action(
 
 
 def _resolve_profile_best_model_path(profile: dict[str, Any]) -> Path:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/profile_loading.py
     from src.pipeline.phase4.profile_loading import (
         _resolve_profile_best_model_path as _resolve_profile_best_model_path_impl,
     )
@@ -3566,193 +3110,21 @@ def _resolve_phase3_mode_flags(config: dict[str, Any], *, dry_run: bool) -> tupl
     run_mode = _resolve_run_mode(config, dry_run=False)
     real_mode_enabled = bool(run_mode == "REAL" and not dry_run)
     return run_mode, real_mode_enabled
-def _normalize_fold_date(value: Any, *, field: str) -> str:
-    if value is None:
-        raise ValueError(f"Fold field '{field}' is required.")
-    text = str(value).strip()
-    if not text:
-        raise ValueError(f"Fold field '{field}' is required.")
-    try:
-        return str(pd.Timestamp(text).date())
-    except Exception as exc:  # pragma: no cover - defensive parse guard
-        raise ValueError(f"Invalid fold date for '{field}': {value!r}") from exc
-
-
 def _resolve_validation_folds(
     stage_cfg: dict[str, Any],
     *,
     runtime_mode: str,
     stage_name: str,
 ) -> tuple[str | None, list[dict[str, str]]]:
-    if runtime_mode != "REAL":
-        return None, []
-
-    fold_path_raw = stage_cfg.get("cv_folds_path", "conf/exec/cv_folds.yaml")
-    folds_path = _resolve_project_path(Path(str(fold_path_raw)))
-    if not folds_path.exists():
-        raise FileNotFoundError(f"{stage_name} REAL requires fold config: {folds_path}")
-
-    with folds_path.open("r", encoding="utf-8") as fp:
-        payload = yaml.safe_load(fp) or {}
-
-    folds_raw = payload.get("folds")
-    if not isinstance(folds_raw, list) or not folds_raw:
-        raise ValueError(f"{stage_name} REAL requires non-empty folds list in {folds_path}.")
-
-    normalized_folds: list[dict[str, str]] = []
-    prev_train_end: pd.Timestamp | None = None
-    prev_val_end: pd.Timestamp | None = None
-    for idx, fold in enumerate(folds_raw, start=1):
-        if not isinstance(fold, dict):
-            raise ValueError(f"{stage_name} fold entry #{idx} must be a mapping.")
-        fold_id = str(fold.get("fold_id", f"fold_{idx}"))
-        train_end = _normalize_fold_date(fold.get("train_end"), field=f"{fold_id}.train_end")
-        val_start = _normalize_fold_date(fold.get("val_start"), field=f"{fold_id}.val_start")
-        val_end = _normalize_fold_date(fold.get("val_end"), field=f"{fold_id}.val_end")
-        train_end_ts = pd.Timestamp(train_end)
-        val_start_ts = pd.Timestamp(val_start)
-        val_end_ts = pd.Timestamp(val_end)
-        if train_end_ts >= val_start_ts:
-            raise ValueError(
-                f"{stage_name} fold {fold_id} requires train_end < val_start; "
-                f"got train_end={train_end}, val_start={val_start}.",
-            )
-        if val_end_ts < val_start_ts:
-            raise ValueError(
-                f"{stage_name} fold {fold_id} requires val_end >= val_start; "
-                f"got val_start={val_start}, val_end={val_end}.",
-            )
-        if prev_train_end is not None and train_end_ts < prev_train_end:
-            raise ValueError(
-                f"{stage_name} folds must be chronological with non-decreasing train_end; "
-                f"fold {fold_id} has train_end={train_end} earlier than previous {prev_train_end.date()}.",
-            )
-        if prev_val_end is not None and val_start_ts <= prev_val_end:
-            raise ValueError(
-                f"{stage_name} folds must be non-overlapping in validation windows; "
-                f"fold {fold_id} has val_start={val_start} not after previous val_end={prev_val_end.date()}.",
-            )
-        normalized_folds.append(
-            {
-                "fold_id": fold_id,
-                "train_end": train_end,
-                "val_start": val_start,
-                "val_end": val_end,
-            },
-        )
-        prev_train_end = train_end_ts
-        prev_val_end = val_end_ts
-
-    if len(normalized_folds) < 4:
-        raise ValueError(
-            f"{stage_name} REAL requires at least 4 folds, got {len(normalized_folds)} "
-            f"from {folds_path}.",
-        )
-
-    return str(folds_path), normalized_folds
-
-
-def _build_metrics_payload_from_folds(
-    metrics_by_fold: list[dict[str, Any]],
-) -> tuple[dict[str, Any], float]:
-    if not metrics_by_fold:
-        raise ValueError("metrics_by_fold cannot be empty.")
-
-    sharpe_values = [float(item["val_sharpe"]) for item in metrics_by_fold]
-    total_return_values = [float(item["total_return"]) for item in metrics_by_fold]
-    max_drawdown_values = [
-        value
-        for value in (
-            _to_optional_float(item.get("max_drawdown"))
-            for item in metrics_by_fold
-        )
-        if value is not None
-    ]
-    turnover_values = [
-        value
-        for value in (
-            _to_optional_float(item.get("turnover"))
-            for item in metrics_by_fold
-        )
-        if value is not None
-    ]
-    action_entropy_values = [
-        value
-        for value in (
-            _to_optional_float(item.get("action_entropy"))
-            for item in metrics_by_fold
-        )
-        if value is not None
-    ]
-    cash_ratio_values = [
-        value
-        for value in (
-            _resolve_first_numeric(
-                item.get("avg_cash_weight"),
-                item.get("cash_ratio"),
-            )
-            for item in metrics_by_fold
-        )
-        if value is not None
-    ]
-    net_stock_exposure_values = [
-        value
-        for value in (
-            _to_optional_float(item.get("avg_net_stock_exposure"))
-            for item in metrics_by_fold
-        )
-        if value is not None
-    ]
-    gross_stock_exposure_values = [
-        value
-        for value in (
-            _to_optional_float(item.get("avg_gross_stock_exposure"))
-            for item in metrics_by_fold
-        )
-        if value is not None
-    ]
-    invested_ratio_values = [
-        value
-        for value in (
-            _to_optional_float(item.get("avg_invested_ratio"))
-            for item in metrics_by_fold
-        )
-        if value is not None
-    ]
-    max_weight_values = [
-        value
-        for value in (
-            _to_optional_float(item.get("max_weight"))
-            for item in metrics_by_fold
-        )
-        if value is not None
-    ]
-    metrics_agg = {
-        "n_folds": len(metrics_by_fold),
-        "val_sharpe_mean": float(np.mean(sharpe_values)),
-        "total_return_mean": float(np.mean(total_return_values)),
-        "max_drawdown_mean": (
-            None if not max_drawdown_values else float(np.mean(max_drawdown_values))
-        ),
-        "turnover_mean": None if not turnover_values else float(np.mean(turnover_values)),
-        "action_entropy_mean": (
-            None if not action_entropy_values else float(np.mean(action_entropy_values))
-        ),
-        "avg_cash_weight": None if not cash_ratio_values else float(np.mean(cash_ratio_values)),
-        "cash_ratio_mean": None if not cash_ratio_values else float(np.mean(cash_ratio_values)),
-        "avg_net_stock_exposure": (
-            None if not net_stock_exposure_values else float(np.mean(net_stock_exposure_values))
-        ),
-        "avg_gross_stock_exposure": (
-            None if not gross_stock_exposure_values else float(np.mean(gross_stock_exposure_values))
-        ),
-        "avg_invested_ratio": (
-            None if not invested_ratio_values else float(np.mean(invested_ratio_values))
-        ),
-        "max_weight_mean": None if not max_weight_values else float(np.mean(max_weight_values)),
-    }
-    val_score = float(metrics_agg["val_sharpe_mean"])
-    return metrics_agg, val_score
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/common_helpers.py
+    return _phase23_resolve_validation_folds(
+        stage_cfg,
+        runtime_mode=runtime_mode,
+        stage_name=stage_name,
+        project_root=PROJECT_ROOT,
+    )
 
 
 def _evaluate_policy_with_validation_folds(
@@ -3762,79 +3134,37 @@ def _evaluate_policy_with_validation_folds(
     seed: int,
     validation_folds: list[dict[str, str]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any], float]:
-    if not validation_folds:
-        metrics = _evaluate_matrix_policy(
-            policy,
-            env_kwargs=env_kwargs,
-            seed=seed,
-        )
-        metrics_by_fold = [
-            {
-                "fold_id": "fold_1",
-                "val_sharpe": float(metrics["val_sharpe"]),
-                "total_return": float(metrics["total_return"]),
-                "max_drawdown": float(metrics["max_drawdown"]),
-                "turnover": float(metrics["turnover"]),
-                "action_entropy": float(metrics.get("action_entropy", 0.0)),
-                "avg_cash_weight": float(metrics.get("avg_cash_weight", metrics.get("cash_ratio", 0.0))),
-                "avg_net_stock_exposure": float(metrics.get("avg_net_stock_exposure", 0.0)),
-                "avg_gross_stock_exposure": float(metrics.get("avg_gross_stock_exposure", 0.0)),
-                "avg_invested_ratio": float(metrics.get("avg_invested_ratio", 0.0)),
-                "cash_ratio": float(metrics.get("cash_ratio", 0.0)),
-                "max_weight": float(metrics.get("max_weight", 0.0)),
-            },
-        ]
-        metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
-        return metrics_by_fold, metrics_agg, val_score
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/common_helpers.py
+    from src.pipeline.phase3.common_helpers import (
+        _evaluate_policy_with_validation_folds as _phase23_evaluate_policy_with_validation_folds,
+    )
 
-    metrics_by_fold: list[dict[str, Any]] = []
-    for idx, fold in enumerate(validation_folds, start=1):
-        fold_env_kwargs = dict(env_kwargs)
-        fold_env_kwargs["episode_start_date"] = fold["val_start"]
-        fold_env_kwargs["episode_end_date"] = fold["val_end"]
-        fold_metrics = _evaluate_matrix_policy(
-            policy,
-            env_kwargs=fold_env_kwargs,
-            seed=seed + idx,
-        )
-        metrics_by_fold.append(
-            {
-                "fold_id": fold["fold_id"],
-                "train_end": fold.get("train_end"),
-                "val_start": fold["val_start"],
-                "val_end": fold["val_end"],
-                "val_sharpe": float(fold_metrics["val_sharpe"]),
-                "total_return": float(fold_metrics["total_return"]),
-                "max_drawdown": float(fold_metrics["max_drawdown"]),
-                "turnover": float(fold_metrics["turnover"]),
-                "action_entropy": float(fold_metrics.get("action_entropy", 0.0)),
-                "avg_cash_weight": float(
-                    fold_metrics.get("avg_cash_weight", fold_metrics.get("cash_ratio", 0.0)),
-                ),
-                "avg_net_stock_exposure": float(fold_metrics.get("avg_net_stock_exposure", 0.0)),
-                "avg_gross_stock_exposure": float(fold_metrics.get("avg_gross_stock_exposure", 0.0)),
-                "avg_invested_ratio": float(fold_metrics.get("avg_invested_ratio", 0.0)),
-                "cash_ratio": float(fold_metrics.get("cash_ratio", 0.0)),
-                "max_weight": float(fold_metrics.get("max_weight", 0.0)),
-            },
-        )
-
-    metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
-    return metrics_by_fold, metrics_agg, val_score
+    return _phase23_evaluate_policy_with_validation_folds(
+        policy,
+        env_kwargs=env_kwargs,
+        seed=seed,
+        validation_folds=validation_folds,
+        evaluate_policy_fn=_evaluate_matrix_policy,
+    )
 
 
 def _resolve_execution_topk(
     execution_mapping: str,
     env_cfg: dict[str, Any],
 ) -> int | None:
-    if execution_mapping == "EntmaxOnly":
-        return None
-    if execution_mapping == "EntmaxHard":
-        topk = env_cfg.get("topk")
-        if topk is None:
-            return 15
-        return int(topk)
-    raise ValueError(f"Unsupported execution_mapping: {execution_mapping}")
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase2/runtime_helpers.py
+    from src.pipeline.phase2.runtime_helpers import (
+        _resolve_execution_topk as _phase2_resolve_execution_topk,
+    )
+
+    return _phase2_resolve_execution_topk(
+        execution_mapping=execution_mapping,
+        env_cfg=env_cfg,
+    )
 
 
 def _assert_real_k_train_locked_to_15(
@@ -3845,34 +3175,20 @@ def _assert_real_k_train_locked_to_15(
     search_cfg: dict[str, Any] | None = None,
     require_search_topk: bool = False,
 ) -> None:
-    if str(runtime_mode).strip().upper() != "REAL":
-        return
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/common_helpers.py
+    from src.pipeline.phase3.common_helpers import (
+        _assert_real_k_train_locked_to_15 as _phase23_assert_real_k_train_locked_to_15,
+    )
 
-    env_topk_raw = env_cfg.get("topk")
-    if env_topk_raw is not None and int(env_topk_raw) != 15:
-        raise ValueError(
-            f"{stage_name} REAL requires env.topk=15 (K_train lock), got {env_topk_raw}.",
-        )
-
-    if search_cfg is None:
-        return
-    search_topk_raw = search_cfg.get("topk")
-    if search_topk_raw is None:
-        if require_search_topk:
-            raise ValueError(
-                f"{stage_name} REAL requires explicit search.topk=[15] (K_train lock).",
-            )
-        return
-    search_topk_values = {
-        int(value)
-        for value in _as_list(search_topk_raw)
-        if value is not None
-    }
-    if search_topk_values and search_topk_values != {15}:
-        raise ValueError(
-            f"{stage_name} REAL requires search.topk fixed to [15] (K_train lock), "
-            f"got {sorted(search_topk_values)}.",
-        )
+    _phase23_assert_real_k_train_locked_to_15(
+        stage_name=stage_name,
+        runtime_mode=runtime_mode,
+        env_cfg=env_cfg,
+        search_cfg=search_cfg,
+        require_search_topk=require_search_topk,
+    )
 
 
 def _assert_phase3_friction_search_disabled(
@@ -4632,1047 +3948,53 @@ def _run_single_matrix_trial(
     trial_total: int | None = None,
     stage: str | None = None,
 ) -> MatrixTrialResult:
-    _append_local_deps()
-    # Cap intra-op/inter-op threads inside matrix trial workers as well.
-    # n_envs=1 uses DummyVecEnv, so the vec-env thread cap path is not invoked.
-    _configure_subproc_thread_cap(
-        context="matrix_trial_worker",
-        emit_log=True,
-        cap_torch_threads=True,
-    )
-    os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
-    Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
-
-    import torch
-    from gymnasium import spaces
-    from stable_baselines3.common.callbacks import BaseCallback
-    from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-
-    from src.envs import StockEnv
-    from src.policies import load_policy
-    from src.rl_agents.fast_sac import FeatureCachedSAC
-
-    _set_seed(seed)
-    torch.manual_seed(seed)
-    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
-    sb3_device = _resolve_torch_device(
-        runtime_mode=runtime_mode,
-        rl_cfg=rl_cfg,
-        stage_name="matrix_18_sac",
-    )
-    _configure_torch_runtime_acceleration(
-        context="matrix_18_sac",
-        resolved_device=sb3_device,
-    )
-    sb3_n_envs = _resolve_sb3_n_envs(
-        rl_cfg=rl_cfg,
-        stage_name="matrix_18_sac",
-    )
-    sb3_vec_env_backend = _resolve_sb3_vec_env_backend(
-        rl_cfg=rl_cfg,
-        stage_name="matrix_18_sac",
-    )
-    sb3_vec_env_start_method = _resolve_sb3_vec_env_start_method(
-        rl_cfg=rl_cfg,
-        stage_name="matrix_18_sac",
-    )
-    trial_label = "?" if trial_index is None or trial_total is None else f"{trial_index}/{trial_total}"
-    trial_started_at = time.perf_counter()
-
-    fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
-    topk = _resolve_execution_topk(variant.execution_mapping, env_cfg)
-    env_kwargs = _build_env_kwargs(
-        env_cfg=env_cfg,
-        tiny_paths=tiny_paths,
-        fee_schedule=fee_schedule,
-        logit_scale=logit_scale,
-        cash_scale=cash_scale,
-        topk=topk,
-    )
-    train_env_base_kwargs, random_reset_start, min_episode_steps = _build_training_env_kwargs(
-        env_kwargs=env_kwargs,
-        rl_cfg=rl_cfg,
-        stage_name="matrix_18_sac",
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase2/trial_runner.py
+    from src.pipeline.phase2.trial_runner import (
+        _run_single_matrix_trial as _phase2_run_single_matrix_trial,
     )
 
-    _append_timing_event(
-        run_dir,
-        {
-            "event": "phase2_trial_start",
-            "trial_label": trial_label,
-            "trial_index": int(trial_index) if trial_index is not None else None,
-            "trial_total": int(trial_total) if trial_total is not None else None,
-            "variant": variant.signature,
-            "seed": int(seed),
-            "logit_scale": float(logit_scale),
-            "cash_scale": float(cash_scale),
-            "stage": stage,
-            "device": str(sb3_device),
-            "n_envs": int(sb3_n_envs),
-            "vec_env": str(sb3_vec_env_backend),
-        },
-    )
-
-    probe_started_at = time.perf_counter()
-    probe_env = StockEnv(**env_kwargs)
-    try:
-        obs_space = probe_env.observation_space
-        input_features = int(obs_space.spaces["x_adj"].shape[-1])
-    finally:
-        probe_env.close()
-    _append_timing_event(
-        run_dir,
-        {
-            "event": "phase2_env_probe_init",
-            "trial_label": trial_label,
-            "variant": variant.signature,
-            "seed": int(seed),
-            "elapsed_sec": float(time.perf_counter() - probe_started_at),
-        },
-    )
-
-    class MatrixFeatureExtractor(BaseFeaturesExtractor):
-        def __init__(
-            self,
-            observation_space: spaces.Dict,
-            *,
-            temporal_name: str,
-            mixer_name: str,
-            model_cfg_local: dict[str, Any],
-        ) -> None:
-            macro_dim = int(observation_space.spaces["macro"].shape[0])
-            w_prev_dim = int(observation_space.spaces["w_prev"].shape[0])
-            temporal = _build_temporal_encoder(
-                temporal_name=temporal_name,
-                input_features=input_features,
-                model_cfg=model_cfg_local,
-                run_mode=runtime_mode,
-            )
-            d_model = int(temporal.output_dim)
-            features_dim = int((2 * d_model) + macro_dim + w_prev_dim + w_prev_dim)
-            super().__init__(observation_space, features_dim=features_dim)
-            self.temporal = temporal
-            self.mixer = _build_cross_asset_mixer(
-                mixer_name=mixer_name,
-                d_model=d_model,
-                model_cfg=model_cfg_local,
-            )
-
-        def forward(self, observations: dict[str, torch.Tensor]) -> torch.Tensor:
-            x_adj = observations["x_adj"]
-            tradeable_mask = observations["tradeable_mask"].to(dtype=torch.bool)
-            macro = observations["macro"]
-            w_prev = observations["w_prev"]
-            delta_exec = observations["delta_exec"]
-
-            h_stock = self.temporal(x_adj)
-            h_mixed = self.mixer(h_stock, tradeable_mask)
-            mask_expanded = tradeable_mask.unsqueeze(-1).to(dtype=h_stock.dtype)
-            denom = mask_expanded.sum(dim=1).clamp(min=1.0)
-            pooled_stock = (h_stock * mask_expanded).sum(dim=1) / denom
-            pooled_mixed = h_mixed.sum(dim=1) / denom
-            pooled = torch.cat([pooled_stock, pooled_mixed], dim=-1)
-            return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
-
-    sac_share_features_extractor = _resolve_bool_flag(
-        rl_cfg.get("sac_share_features_extractor", rl_cfg.get("share_features_extractor", True)),
-        stage_name="matrix_18_sac",
-        field_name="sac_share_features_extractor",
-        default=True,
-    )
-    sac_n_critics_raw = rl_cfg.get("sac_n_critics", rl_cfg.get("n_critics", 2))
-    sac_n_critics = _resolve_optional_positive_int(
-        sac_n_critics_raw,
-        stage_name="matrix_18_sac",
-        field_name="sac_n_critics",
-    )
-    if sac_n_critics is None:
-        sac_n_critics = 2
-    policy_kwargs = {
-        "features_extractor_class": MatrixFeatureExtractor,
-        "features_extractor_kwargs": {
-            "temporal_name": variant.temporal,
-            "mixer_name": variant.mixer,
-            "model_cfg_local": model_cfg,
-        },
-        "net_arch": [int(v) for v in rl_cfg.get("net_arch", [128, 128])],
-        "share_features_extractor": sac_share_features_extractor,
-        "n_critics": int(sac_n_critics),
-    }
-
-    total_timesteps = int(
-        rl_cfg.get("dry_run_timesteps", 48) if dry_run else rl_cfg.get("total_timesteps", 20_000),
-    )
-    phase2_deploy_train_enabled = _resolve_bool_flag(
-        rl_cfg.get("phase2_deploy_train_enabled", False),
-        stage_name="matrix_18_sac",
-        field_name="phase2_deploy_train_enabled",
-        default=False,
-    )
-    fold_progress_report_every = max(
-        100,
-        int(
-            rl_cfg.get(
-                "fold_progress_report_every",
-                max(200, total_timesteps // 10),
-            ),
-        ),
-    )
-    skip_deploy_train = bool(validation_folds) and (
-        (not phase2_deploy_train_enabled) or str(stage or "").strip().lower() == "pilot"
-    )
-    print(
-        "MATRIX_TRIAL_START "
-        f"idx={trial_label} "
-        f"variant={variant.signature} "
-        f"seed={seed} "
-        f"logit_scale={logit_scale:.2f} "
-        f"cash_scale={cash_scale:.2f} "
-        f"device={sb3_device} "
-        f"n_envs={sb3_n_envs} "
-        f"vec_env={sb3_vec_env_backend} "
-        f"timesteps={total_timesteps} "
-        f"folds={len(validation_folds)} "
-        f"random_reset_start={random_reset_start} "
-        f"min_episode_steps={min_episode_steps} "
-        f"share_features_extractor={sac_share_features_extractor} "
-        f"n_critics={int(sac_n_critics)} "
-        f"phase2_deploy_train_enabled={int(phase2_deploy_train_enabled)} "
-        f"skip_deploy_train={int(skip_deploy_train)}",
-        flush=True,
-    )
-
-    class _FoldProgressCallback(BaseCallback):
-        def __init__(
-            self,
-            *,
-            trial_label_local: str,
-            fold_index_local: int,
-            fold_total_local: int,
-            fold_id_local: str,
-            total_timesteps_local: int,
-            report_every_local: int,
-            stage_local: str | None,
-        ) -> None:
-            super().__init__(verbose=0)
-            self._trial_label = trial_label_local
-            self._fold_index = int(fold_index_local)
-            self._fold_total = int(fold_total_local)
-            self._fold_id = str(fold_id_local)
-            self._total_timesteps = max(1, int(total_timesteps_local))
-            self._report_every = max(1, int(report_every_local))
-            self._next_report = self._report_every
-            self._last_reported = 0
-            self._started_at = time.perf_counter()
-            self._stage = stage_local
-
-        def _on_step(self) -> bool:
-            current = min(int(self.num_timesteps), self._total_timesteps)
-            should_report = False
-            if current >= self._next_report:
-                should_report = True
-                while self._next_report <= current:
-                    self._next_report += self._report_every
-            if current >= self._total_timesteps and current != self._last_reported:
-                should_report = True
-            if not should_report:
-                return True
-
-            self._last_reported = current
-            pct = 100.0 * float(current) / float(self._total_timesteps)
-            elapsed_sec = time.perf_counter() - self._started_at
-            print(
-                "MATRIX_FOLD_PROGRESS "
-                f"idx={self._trial_label} "
-                f"fold={self._fold_index}/{self._fold_total} "
-                f"fold_id={self._fold_id} "
-                f"timesteps={current}/{self._total_timesteps} "
-                f"pct={pct:.2f} "
-                f"elapsed_sec={elapsed_sec:.2f}",
-                flush=True,
-            )
-            _append_timing_event(
-                run_dir,
-                {
-                    "event": "phase2_fold_progress",
-                    "trial_label": self._trial_label,
-                    "variant": variant.signature,
-                    "seed": int(seed),
-                    "fold_index": int(self._fold_index),
-                    "fold_total": int(self._fold_total),
-                    "fold_id": self._fold_id,
-                    "timesteps_done": int(current),
-                    "timesteps_total": int(self._total_timesteps),
-                    "progress_pct": float(pct),
-                    "elapsed_sec": float(elapsed_sec),
-                    "stage": self._stage,
-                },
-            )
-            return True
-
-    def _train_sac_model(
-        *,
-        train_env_kwargs: dict[str, Any],
-        train_seed: int,
-        fold_index: int | None = None,
-        fold_total: int | None = None,
-        fold_id: str | None = None,
-        phase_tag: str,
-    ) -> tuple[Any, dict[str, float]]:
-        env_init_started_at = time.perf_counter()
-
-        def make_env() -> StockEnv:
-            return StockEnv(**train_env_kwargs)
-
-        vec_env = _build_sb3_vec_env(
-            make_env=make_env,
-            n_envs=sb3_n_envs,
-            backend=sb3_vec_env_backend,
-            start_method=sb3_vec_env_start_method,
-        )
-        env_init_sec = time.perf_counter() - env_init_started_at
-
-        model_init_started_at = time.perf_counter()
-        model = FeatureCachedSAC(
-            policy="MultiInputPolicy",
-            env=vec_env,
-            learning_rate=float(rl_cfg.get("learning_rate", 3e-4)),
-            buffer_size=int(rl_cfg.get("buffer_size", 512)),
-            learning_starts=int(rl_cfg.get("learning_starts", 4)),
-            batch_size=int(rl_cfg.get("batch_size", 8)),
-            tau=float(rl_cfg.get("tau", 0.005)),
-            gamma=float(rl_cfg.get("gamma", 0.99)),
-            train_freq=(int(rl_cfg.get("train_freq", 1)), "step"),
-            gradient_steps=int(rl_cfg.get("gradient_steps", 1)),
-            policy_kwargs=policy_kwargs,
-            seed=train_seed,
-            device=sb3_device,
-            verbose=0,
-        )
-        model_init_sec = time.perf_counter() - model_init_started_at
-
-        callback = None
-        if fold_index is not None and fold_total is not None and fold_id is not None:
-            callback = _FoldProgressCallback(
-                trial_label_local=trial_label,
-                fold_index_local=int(fold_index),
-                fold_total_local=int(fold_total),
-                fold_id_local=str(fold_id),
-                total_timesteps_local=total_timesteps,
-                report_every_local=fold_progress_report_every,
-                stage_local=stage,
-            )
-
-        learn_started_at = time.perf_counter()
-        try:
-            model.learn(total_timesteps=total_timesteps, progress_bar=False, callback=callback)
-        finally:
-            vec_env.close()
-        learn_sec = time.perf_counter() - learn_started_at
-        learn_update_sec = float(getattr(model, "_timing_train_sec", 0.0))
-        learn_rollout_sec_est = max(0.0, learn_sec - learn_update_sec)
-        timing = {
-            "env_init_sec": float(env_init_sec),
-            "model_init_sec": float(model_init_sec),
-            "learn_sec": float(learn_sec),
-            "learn_rollout_sec_est": float(learn_rollout_sec_est),
-            "learn_update_sec": float(learn_update_sec),
-            "learn_overhead_sec": float(max(0.0, learn_sec - learn_rollout_sec_est - learn_update_sec)),
-        }
-        # keep phase tag outside numeric timing map to avoid mixed types in typed dict.
-        _append_timing_event(
-            run_dir,
-            {
-                "event": "phase2_train_timing",
-                "trial_label": trial_label,
-                "variant": variant.signature,
-                "seed": int(seed),
-                "phase_tag": phase_tag,
-                "fold_index": None if fold_index is None else int(fold_index),
-                "fold_total": None if fold_total is None else int(fold_total),
-                "fold_id": fold_id,
-                "env_init_sec": float(env_init_sec),
-                "model_init_sec": float(model_init_sec),
-                "learn_sec": float(learn_sec),
-                "learn_rollout_sec_est": float(learn_rollout_sec_est),
-                "learn_update_sec": float(learn_update_sec),
-                "learn_overhead_sec": float(max(0.0, learn_sec - learn_rollout_sec_est - learn_update_sec)),
-            },
-        )
-        return model, timing
-
-    if validation_folds:
-        metrics_by_fold: list[dict[str, Any]] = []
-        last_fold_model: Any | None = None
-        for idx, fold in enumerate(validation_folds, start=1):
-            fold_started_at = time.perf_counter()
-            print(
-                "MATRIX_FOLD_START "
-                f"idx={trial_label} "
-                f"fold={idx}/{len(validation_folds)} "
-                f"fold_id={fold['fold_id']} "
-                f"train_end={fold['train_end']} "
-                f"val_start={fold['val_start']} "
-                f"val_end={fold['val_end']}",
-                flush=True,
-            )
-            fold_train_env_kwargs = dict(train_env_base_kwargs)
-            fold_train_env_kwargs["episode_end_date"] = fold["train_end"]
-            fold_model, _ = _train_sac_model(
-                train_env_kwargs=fold_train_env_kwargs,
-                train_seed=seed + (idx * 1_000),
-                fold_index=idx,
-                fold_total=len(validation_folds),
-                fold_id=fold["fold_id"],
-                phase_tag="fold_train",
-            )
-            last_fold_model = fold_model
-
-            fold_eval_policy = load_policy("sac", checkpoint_path=None, meta={"model": fold_model})
-            fold_eval_env_kwargs = dict(env_kwargs)
-            fold_eval_env_kwargs["episode_start_date"] = fold["val_start"]
-            fold_eval_env_kwargs["episode_end_date"] = fold["val_end"]
-            fold_metrics = _evaluate_matrix_policy(
-                fold_eval_policy,
-                env_kwargs=fold_eval_env_kwargs,
-                seed=seed + 17 + idx,
-            )
-            fold_elapsed_sec = time.perf_counter() - fold_started_at
-            _append_timing_event(
-                run_dir,
-                {
-                    "event": "phase2_fold_eval_timing",
-                    "trial_label": trial_label,
-                    "variant": variant.signature,
-                    "seed": int(seed),
-                    "fold_index": int(idx),
-                    "fold_total": int(len(validation_folds)),
-                    "fold_id": fold["fold_id"],
-                    "eval_total_sec": float(fold_metrics.get("eval_total_sec", 0.0)),
-                    "env_step_sec_total": float(fold_metrics.get("env_step_sec_total", 0.0)),
-                    "env_step_count": float(fold_metrics.get("env_step_count", 0.0)),
-                    "fold_elapsed_sec": float(fold_elapsed_sec),
-                },
-            )
-            metrics_by_fold.append(
-                {
-                    "fold_id": fold["fold_id"],
-                    "train_end": fold["train_end"],
-                    "val_start": fold["val_start"],
-                    "val_end": fold["val_end"],
-                    "val_sharpe": float(fold_metrics["val_sharpe"]),
-                    "total_return": float(fold_metrics["total_return"]),
-                    "max_drawdown": float(fold_metrics["max_drawdown"]),
-                    "turnover": float(fold_metrics["turnover"]),
-                },
-            )
-            print(
-                "MATRIX_FOLD_DONE "
-                f"idx={trial_label} "
-                f"fold={idx}/{len(validation_folds)} "
-                f"fold_id={fold['fold_id']} "
-                f"val_sharpe={float(fold_metrics['val_sharpe']):.6f} "
-                    f"total_return={float(fold_metrics['total_return']):.6f} "
-                    f"elapsed_sec={fold_elapsed_sec:.2f}",
-                flush=True,
-            )
-            _append_timing_event(
-                run_dir,
-                {
-                    "event": "phase2_fold_done",
-                    "trial_label": trial_label,
-                    "variant": variant.signature,
-                    "seed": int(seed),
-                    "fold_index": int(idx),
-                    "fold_total": int(len(validation_folds)),
-                    "fold_id": fold["fold_id"],
-                    "val_sharpe": float(fold_metrics["val_sharpe"]),
-                    "total_return": float(fold_metrics["total_return"]),
-                    "elapsed_sec": float(fold_elapsed_sec),
-                },
-            )
-
-        metrics_agg, val_score = _build_metrics_payload_from_folds(metrics_by_fold)
-        val_sharpe = float(metrics_agg["val_sharpe_mean"])
-        total_return = float(metrics_agg["total_return_mean"])
-        if skip_deploy_train:
-            if last_fold_model is None:
-                raise RuntimeError("Expected at least one fold model before deploy skip path.")
-            model = last_fold_model
-            deploy_trained = False
-            print(
-                "MATRIX_DEPLOY_TRAIN_SKIPPED "
-                f"idx={trial_label} "
-                "reason=pilot_stage",
-                flush=True,
-            )
-        else:
-            deploy_env_kwargs = dict(train_env_base_kwargs)
-            deploy_env_kwargs["episode_end_date"] = validation_folds[-1]["val_end"]
-            deploy_started_at = time.perf_counter()
-            print(
-                "MATRIX_DEPLOY_TRAIN_START "
-                f"idx={trial_label} "
-                f"train_end={validation_folds[-1]['val_end']} "
-                f"seed={seed + 999_001}",
-                flush=True,
-            )
-            model, _ = _train_sac_model(
-                train_env_kwargs=deploy_env_kwargs,
-                train_seed=seed + 999_001,
-                phase_tag="deploy_train",
-            )
-            deploy_trained = True
-            print(
-                "MATRIX_DEPLOY_TRAIN_DONE "
-                f"idx={trial_label} "
-                f"elapsed_sec={time.perf_counter() - deploy_started_at:.2f}",
-                flush=True,
-            )
-    else:
-        model, _ = _train_sac_model(
-            train_env_kwargs=train_env_base_kwargs,
-            train_seed=seed,
-            phase_tag="single_train",
-        )
-        eval_policy = load_policy("sac", checkpoint_path=None, meta={"model": model})
-        metrics_by_fold, metrics_agg, val_score = _evaluate_policy_with_validation_folds(
-            eval_policy,
-            env_kwargs=env_kwargs,
-            seed=seed + 17,
-            validation_folds=validation_folds,
-        )
-        val_sharpe = float(metrics_agg["val_sharpe_mean"])
-        total_return = float(metrics_agg["total_return_mean"])
-        deploy_trained = True
-
-    checkpoint_path = run_dir / "checkpoints" / f"{variant.signature}_seed{seed}_ls{logit_scale:g}_cs{cash_scale:g}.pt"
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    checkpoint_started_at = time.perf_counter()
-    torch.save(
-        {
-            "policy_state_dict": model.policy.state_dict(),
-            "seed": seed,
-            "variant": variant.signature,
-            "logit_scale": logit_scale,
-            "cash_scale": cash_scale,
-            "val_sharpe": val_sharpe,
-            "total_return": total_return,
-            "metrics_by_fold": metrics_by_fold,
-            "metrics_agg": metrics_agg,
-            "val_score": val_score,
-            "deploy_trained": bool(deploy_trained),
-        },
-        checkpoint_path,
-    )
-    _append_timing_event(
-        run_dir,
-        {
-            "event": "phase2_checkpoint_save",
-            "trial_label": trial_label,
-            "variant": variant.signature,
-            "seed": int(seed),
-            "logit_scale": float(logit_scale),
-            "cash_scale": float(cash_scale),
-            "elapsed_sec": float(time.perf_counter() - checkpoint_started_at),
-            "checkpoint_path": str(checkpoint_path),
-        },
-    )
-    _append_timing_event(
-        run_dir,
-        {
-            "event": "phase2_trial_done",
-            "trial_label": trial_label,
-            "variant": variant.signature,
-            "seed": int(seed),
-            "logit_scale": float(logit_scale),
-            "cash_scale": float(cash_scale),
-            "stage": stage,
-            "val_sharpe": float(val_sharpe),
-            "total_return": float(total_return),
-            "deploy_trained": int(bool(deploy_trained)),
-            "elapsed_sec": float(time.perf_counter() - trial_started_at),
-        },
-    )
-    return MatrixTrialResult(
+    return _phase2_run_single_matrix_trial(
         variant=variant,
         seed=seed,
         logit_scale=logit_scale,
         cash_scale=cash_scale,
-        val_sharpe=val_sharpe,
-        total_return=total_return,
-        checkpoint_path=checkpoint_path,
-        metrics_by_fold=metrics_by_fold,
-        metrics_agg=metrics_agg,
-        val_score=val_score,
-        deploy_trained=bool(deploy_trained),
+        validation_folds=validation_folds,
+        env_cfg=env_cfg,
+        model_cfg=model_cfg,
+        rl_cfg=rl_cfg,
+        tiny_paths=tiny_paths,
+        run_dir=run_dir,
+        dry_run=dry_run,
+        trial_index=trial_index,
+        trial_total=trial_total,
+        stage=stage,
     )
 
 
 def run_matrix_18_sac(config: dict[str, Any], *, dry_run: bool) -> None:
-    _append_local_deps()
-    os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
-    Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
-
-    seed = int(config.get("seed", 20260303))
-    _set_seed(seed)
-
-    env_cfg = dict(config.get("env", {}))
-    model_cfg = dict(config.get("model", {}))
-    rl_cfg = dict(config.get("rl", {}))
-    matrix_cfg = dict(config.get("matrix", {}))
-    run_cfg = dict(config.get("run", {}))
-    runtime_mode = "SMOKE" if dry_run or bool(env_cfg.get("use_tiny_data", False)) else "REAL"
-    _assert_real_k_train_locked_to_15(
-        stage_name="Phase2 matrix_18_sac",
-        runtime_mode=runtime_mode,
-        env_cfg=env_cfg,
-    )
-    cv_folds_path, validation_folds = _resolve_validation_folds(
-        matrix_cfg,
-        runtime_mode=runtime_mode,
-        stage_name="Phase2 matrix_18_sac",
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase2/matrix_18_sac.py
+    from src.pipeline.phase2.matrix_18_sac import (
+        run_matrix_18_sac as _run_matrix_18_sac,
     )
 
-    variants = build_matrix_variants()
-    seed_grid = [seed] if dry_run else [int(v) for v in matrix_cfg.get("seeds", [seed])]
-    logit_scales = [float(v) for v in matrix_cfg.get("logit_scales", [1.0, 5.0, 15.0])]
-    cash_scales = [float(v) for v in matrix_cfg.get("cash_scales", [1.0])]
-    trial_grid = build_matrix_trial_grid(
-        variants,
-        seeds=seed_grid,
-        logit_scales=logit_scales,
-        cash_scales=cash_scales,
-    )
-    reduction_cfg = dict(matrix_cfg.get("reduction", {}))
-    reduction_enabled = (
-        runtime_mode == "REAL"
-        and _resolve_bool_flag(
-            reduction_cfg.get("enabled", False),
-            stage_name="matrix_18_sac",
-            field_name="matrix.reduction.enabled",
-            default=False,
-        )
-    )
-    pilot_variant_signature = str(reduction_cfg.get("pilot_variant", "TCN-None-EntmaxOnly"))
-    pilot_cash_scale = float(reduction_cfg.get("pilot_cash_scale", cash_scales[0]))
-    final_seed = int(reduction_cfg.get("final_seed", seed_grid[0]))
-    final_cash_scale = float(reduction_cfg.get("final_cash_scale", pilot_cash_scale))
-
-    pilot_variant = None
-    pilot_grid: list[tuple[MatrixVariant, int, float, float]] = []
-    planned_trials = len(trial_grid)
-    phase2_deploy_train_enabled = _resolve_bool_flag(
-        rl_cfg.get("phase2_deploy_train_enabled", False),
-        stage_name="matrix_18_sac",
-        field_name="phase2_deploy_train_enabled",
-        default=False,
-    )
-    parallel_trial_workers = _resolve_parallel_trial_workers(
-        matrix_cfg=matrix_cfg,
-        runtime_mode=runtime_mode,
-        rl_cfg=rl_cfg,
-    )
-    pilot_parallel_workers = _resolve_stage_parallel_trial_workers(
-        matrix_cfg=matrix_cfg,
-        runtime_mode=runtime_mode,
-        rl_cfg=rl_cfg,
-        stage_name="pilot",
-        default_workers=parallel_trial_workers,
-    )
-    matrix_parallel_workers = _resolve_stage_parallel_trial_workers(
-        matrix_cfg=matrix_cfg,
-        runtime_mode=runtime_mode,
-        rl_cfg=rl_cfg,
-        stage_name="matrix",
-        default_workers=parallel_trial_workers,
-    )
-    full_grid_parallel_workers = _resolve_stage_parallel_trial_workers(
-        matrix_cfg=matrix_cfg,
-        runtime_mode=runtime_mode,
-        rl_cfg=rl_cfg,
-        stage_name="full_grid",
-        default_workers=parallel_trial_workers,
-    )
-    if reduction_enabled:
-        variants_by_signature = {item.signature: item for item in variants}
-        pilot_variant = variants_by_signature.get(pilot_variant_signature)
-        if pilot_variant is None:
-            known_signatures = sorted(variants_by_signature)
-            raise ValueError(
-                "matrix.reduction.pilot_variant is not part of the official 18-group roster: "
-                f"{pilot_variant_signature}. Known variants={known_signatures}",
-            )
-        pilot_grid = [
-            (pilot_variant, int(seed_item), float(logit_scale_item), float(pilot_cash_scale))
-            for seed_item in seed_grid
-            for logit_scale_item in logit_scales
-        ]
-        planned_trials = len(pilot_grid) + len(variants)
-    print(
-        "MATRIX_RUN_START "
-        f"runtime_mode={runtime_mode} "
-        f"trials={planned_trials} "
-        f"variants={len(variants)} "
-        f"seeds={seed_grid} "
-        f"logit_scales={logit_scales} "
-        f"cash_scales={cash_scales} "
-        f"folds={len(validation_folds)} "
-        f"parallel_trials={parallel_trial_workers} "
-        f"parallel_trials_pilot={pilot_parallel_workers} "
-        f"parallel_trials_matrix={matrix_parallel_workers} "
-        f"parallel_trials_full_grid={full_grid_parallel_workers} "
-        f"phase2_deploy_train_enabled={int(phase2_deploy_train_enabled)} "
-        f"reduction_enabled={reduction_enabled}",
-        flush=True,
-    )
-
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    run_dir = Path(run_cfg.get("output_dir", "runs/matrix")) / run_id
-    if not run_dir.is_absolute():
-        run_dir = PROJECT_ROOT / run_dir
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    data_version = str(run_cfg.get("data_version", "tiny_synth_v1"))
-    fee_schedule_id = str(run_cfg.get("fee_schedule_id", "Moomoo_US_2025_08"))
-    manifest = _build_run_manifest(
-        run_id=run_id,
-        seed=seed,
-        data_version=data_version,
-        model_signature="matrix_3x3x2_sac",
-        fee_schedule_id=fee_schedule_id,
-        config=config,
-        dry_run=dry_run,
-    )
-
-    tiny_paths, dataset_holder = _resolve_dataset_paths(
-        env_cfg,
-        prefix="matrix_18_sac_",
-    )
-
-    all_results: list[MatrixTrialResult] = []
-    pilot_stage_results: list[MatrixTrialResult] = []
-    matrix_stage_results: list[MatrixTrialResult] = []
-    reduction_details: dict[str, Any] | None = None
-    try:
-        if reduction_enabled:
-            trial_counter = 0
-            pilot_results: list[MatrixTrialResult] = []
-
-            assert pilot_variant is not None
-            print(
-                "MATRIX_REDUCTION_STAGE "
-                "stage=pilot_logit_selection "
-                f"pilot_variant={pilot_variant.signature} "
-                f"pilot_trials={len(pilot_grid)} "
-                f"pilot_cash_scale={pilot_cash_scale:.2f}",
-                flush=True,
-            )
-            pilot_tasks: list[MatrixTrialTask] = []
-            for variant, trial_seed, logit_scale, cash_scale in pilot_grid:
-                trial_counter += 1
-                pilot_tasks.append(
-                    MatrixTrialTask(
-                        trial_index=trial_counter,
-                        trial_total=planned_trials,
-                        variant=variant,
-                        seed=int(trial_seed),
-                        logit_scale=float(logit_scale),
-                        cash_scale=float(cash_scale),
-                        stage="pilot",
-                    ),
-                )
-            pilot_results = _run_matrix_trial_tasks(
-                tasks=pilot_tasks,
-                parallel_workers=pilot_parallel_workers,
-                validation_folds=validation_folds,
-                env_cfg=env_cfg,
-                model_cfg=model_cfg,
-                rl_cfg=rl_cfg,
-                tiny_paths=tiny_paths,
-                run_dir=run_dir,
-                dry_run=dry_run,
-            )
-            pilot_stage_results = list(pilot_results)
-            all_results.extend(pilot_results)
-
-            pilot_logit_summary = _summarize_logit_pilot_results(pilot_results)
-            selected_logit_scale = _select_best_logit_scale_from_summary(pilot_logit_summary)
-            print(
-                "MATRIX_REDUCTION_PICK "
-                f"selected_logit_scale={selected_logit_scale:.2f} "
-                f"final_seed={final_seed} "
-                f"final_cash_scale={final_cash_scale:.2f}",
-                flush=True,
-            )
-
-            for entry in pilot_logit_summary:
-                print(
-                    "MATRIX_REDUCTION_LOGIT "
-                    f"logit_scale={float(entry['logit_scale']):.2f} "
-                    f"n_trials={int(entry['n_trials'])} "
-                    f"n_seeds={int(entry['n_unique_seeds'])} "
-                    f"val_sharpe_mean={float(entry['val_sharpe_mean']):.6f} "
-                    f"total_return_mean={float(entry['total_return_mean']):.6f}",
-                    flush=True,
-                )
-
-            print(
-                "MATRIX_REDUCTION_STAGE "
-                "stage=matrix_full_single_seed "
-                f"variants={len(variants)} "
-                f"final_seed={final_seed} "
-                f"selected_logit_scale={selected_logit_scale:.2f} "
-                f"final_cash_scale={final_cash_scale:.2f}",
-                flush=True,
-            )
-
-            matrix_tasks: list[MatrixTrialTask] = []
-            for variant in variants:
-                trial_counter += 1
-                matrix_tasks.append(
-                    MatrixTrialTask(
-                        trial_index=trial_counter,
-                        trial_total=planned_trials,
-                        variant=variant,
-                        seed=int(final_seed),
-                        logit_scale=float(selected_logit_scale),
-                        cash_scale=float(final_cash_scale),
-                        stage="matrix",
-                    ),
-                )
-            matrix_results = _run_matrix_trial_tasks(
-                tasks=matrix_tasks,
-                parallel_workers=matrix_parallel_workers,
-                validation_folds=validation_folds,
-                env_cfg=env_cfg,
-                model_cfg=model_cfg,
-                rl_cfg=rl_cfg,
-                tiny_paths=tiny_paths,
-                run_dir=run_dir,
-                dry_run=dry_run,
-            )
-            matrix_stage_results = list(matrix_results)
-            all_results.extend(matrix_results)
-
-            reduction_details = {
-                "enabled": True,
-                "pilot_variant": pilot_variant.signature,
-                "pilot_trial_count": len(pilot_grid),
-                "pilot_cash_scale": float(pilot_cash_scale),
-                "pilot_logit_summary": pilot_logit_summary,
-                "selected_logit_scale": float(selected_logit_scale),
-                "final_seed": int(final_seed),
-                "final_cash_scale": float(final_cash_scale),
-                "final_variant_count": len(variants),
-                "reused_trial_count": 0,
-                "matrix_reuse_enabled": False,
-                "phase2_deploy_train_enabled": bool(phase2_deploy_train_enabled),
-            }
-        else:
-            full_grid_tasks: list[MatrixTrialTask] = []
-            for index, (variant, trial_seed, logit_scale, cash_scale) in enumerate(trial_grid, start=1):
-                full_grid_tasks.append(
-                    MatrixTrialTask(
-                        trial_index=index,
-                        trial_total=len(trial_grid),
-                        variant=variant,
-                        seed=int(trial_seed),
-                        logit_scale=float(logit_scale),
-                        cash_scale=float(cash_scale),
-                        stage=None,
-                    ),
-                )
-            full_grid_results = _run_matrix_trial_tasks(
-                tasks=full_grid_tasks,
-                parallel_workers=full_grid_parallel_workers,
-                validation_folds=validation_folds,
-                env_cfg=env_cfg,
-                model_cfg=model_cfg,
-                rl_cfg=rl_cfg,
-                tiny_paths=tiny_paths,
-                run_dir=run_dir,
-                dry_run=dry_run,
-            )
-            matrix_stage_results = list(full_grid_results)
-            all_results.extend(full_grid_results)
-    finally:
-        if dataset_holder is not None:
-            dataset_holder.cleanup()
-
-    if not all_results:
-        raise RuntimeError("Matrix run did not produce any trial results.")
-    if not matrix_stage_results:
-        raise RuntimeError("Matrix run did not produce matrix-stage results.")
-
-    # In reduction mode, pilot serves only logit-scale selection and is excluded from matrix ranking.
-    ranking_results = matrix_stage_results
-
-    by_variant: dict[str, MatrixTrialResult] = {}
-    for result in ranking_results:
-        signature = result.variant.signature
-        current = by_variant.get(signature)
-        if current is None or result.val_sharpe > current.val_sharpe:
-            by_variant[signature] = result
-
-    best_overall = max(ranking_results, key=lambda x: x.val_sharpe)
-    alignment_registry = _load_model_alignment_registry()
-    leaderboard = [
-        _with_report_identity(
-            _build_phase2_matrix_leaderboard_row_payload(
-                item=item,
-                checkpoint_path=str(item.checkpoint_path),
-            ),
-            manifest=manifest,
-            algorithm="sac",
-            variant=item.variant,
-            alignment_registry=alignment_registry,
-        )
-        for item in sorted(by_variant.values(), key=lambda x: x.val_sharpe, reverse=True)
-    ]
-
-    phase2_search_profile = {
-        "name": str(matrix_cfg.get("search_profile_name", "default")),
-        "objective": str(
-            matrix_cfg.get(
-                "search_profile_objective",
-                "Phase-2 ranking throughput with acceptable ordering stability",
-            ),
-        ),
-        "tradeoff_note": str(
-            matrix_cfg.get(
-                "search_profile_tradeoff",
-                "Lighter widths / critic setup may alter fine-grained ranking; "
-                "Phase3+ retrains from its own configs.",
-            ),
-        ),
-        "rl": {
-            "net_arch": [int(v) for v in rl_cfg.get("net_arch", [128, 128])],
-            "sac_n_critics": int(rl_cfg.get("sac_n_critics", rl_cfg.get("n_critics", 2))),
-            "total_timesteps": int(
-                rl_cfg.get("dry_run_timesteps", 48)
-                if dry_run
-                else rl_cfg.get("total_timesteps", 20_000),
-            ),
-            "train_freq": int(rl_cfg.get("train_freq", 1)),
-            "gradient_steps": int(rl_cfg.get("gradient_steps", 1)),
-        },
-        "model": {
-            "tcn_channels": [int(v) for v in dict(model_cfg.get("tcn", {})).get("channels", [32, 32, 32, 32])],
-            "mamba_d_model": int(
-                dict(dict(model_cfg.get("mamba", {})).get("mamba_ssm", {})).get("d_model", 64),
-            ),
-            "patchtst_d_model": int(dict(model_cfg.get("patchtst", {})).get("d_model", 64)),
-        },
-    }
-
-    report_payload = _build_phase2_matrix_report_payload(
-        manifest=manifest,
-        dry_run=bool(dry_run),
-        report_runtime=_build_report_runtime_metadata(manifest=manifest),
-        alignment_registry_path=str(alignment_registry.get("_path", MODEL_ALIGNMENT_CONFIG_PATH)),
-        n_variants=len(variants),
-        n_trials=len(ranking_results),
-        n_trials_total=len(all_results),
-        n_trials_pilot=len(pilot_stage_results),
-        n_trials_matrix_stage=len(matrix_stage_results),
-        cv_folds_path=cv_folds_path,
-        validation_folds=validation_folds,
-        seeds=seed_grid,
-        logit_scales=logit_scales,
-        cash_scales=cash_scales,
-        planned_trials=planned_trials,
-        executed_trials=len(ranking_results),
-        executed_trials_total=len(all_results),
-        executed_trials_pilot=len(pilot_stage_results),
-        executed_trials_matrix_stage=len(matrix_stage_results),
-        parallel_trials=int(parallel_trial_workers),
-        parallel_trials_pilot=int(pilot_parallel_workers),
-        parallel_trials_matrix=int(matrix_parallel_workers),
-        parallel_trials_full_grid=int(full_grid_parallel_workers),
-        phase2_deploy_train_enabled=bool(phase2_deploy_train_enabled),
-        reduction_enabled=bool(reduction_enabled),
-        reduction_details=reduction_details,
-        phase2_search_profile=phase2_search_profile,
-        best_overall=_build_phase2_matrix_best_overall_payload(
-            item=best_overall,
-            checkpoint_path=str(best_overall.checkpoint_path),
-        ),
-        leaderboard=leaderboard,
-    )
-    report_payload["best_overall"] = _with_report_identity(
-        dict(report_payload["best_overall"]),
-        manifest=manifest,
-        algorithm="sac",
-        variant=best_overall.variant,
-        alignment_registry=alignment_registry,
-    )
-
-    report_path = run_dir / "matrix_report.json"
-    with report_path.open("w", encoding="utf-8") as fp:
-        json.dump(report_payload, fp, ensure_ascii=True, indent=2)
-
-    manifest_path = run_dir / "run_manifest.json"
-    with manifest_path.open("w", encoding="utf-8") as fp:
-        json.dump(manifest, fp, ensure_ascii=True, indent=2)
-
-    for signature in sorted(by_variant):
-        item = by_variant[signature]
-        print(
-            "MATRIX_BEST "
-            f"variant={signature} "
-            f"seed={item.seed} "
-            f"logit_scale={item.logit_scale:.2f} "
-            f"cash_scale={item.cash_scale:.2f} "
-            f"val_sharpe={item.val_sharpe:.6f}",
-            flush=True,
-        )
-    print(
-        "MATRIX_DONE "
-        f"trials={len(ranking_results)} "
-        f"trials_total={len(all_results)} "
-        f"best_variant={best_overall.variant.signature} "
-        f"val_sharpe={best_overall.val_sharpe:.6f} "
-        f"reduction_mode={'two_stage_reduction' if reduction_enabled else 'full_grid'} "
-        f"report={report_path}",
-        flush=True,
-    )
-    write_experiment_run_metadata(
-        PROJECT_ROOT,
-        phase="phase2",
-        run_id=run_id,
-        payload={
-            "workflow": "matrix_screening",
-            "status": "completed",
-            "dry_run": bool(dry_run),
-            "run_mode": str(manifest.get("run_mode", "")),
-            "run_dir": str(run_dir),
-            "primary_legacy_root": str(run_dir),
-            "primary_report_path": str(report_path),
-            "manifest_path": str(manifest_path),
-            "lineage_anchors": {
-                "best_variant": str(best_overall.variant.signature),
-                "best_checkpoint_path": str(best_overall.checkpoint_path),
-            },
-        },
-    )
-    write_experiment_phase_index(
-        PROJECT_ROOT,
-        phase="phase2",
-        payload={
-            "current_stage": "matrix_screening",
-            "matrix_run_dir": str(run_dir),
-            "matrix_report_path": str(report_path),
-            "manifest_path": str(manifest_path),
-        },
-    )
+    _run_matrix_18_sac(config=config, dry_run=dry_run)
 
 
 def _resolve_matrix_report_path(promotion_cfg: dict[str, Any]) -> Path:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/paths.py
     return _phase4_resolve_matrix_report_path(PROJECT_ROOT, promotion_cfg)
 
 
 def _parse_variant_signature(signature: str) -> tuple[str, str, str]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/model_runtime_helpers.py
     from src.pipeline.model_runtime_helpers import (
         _parse_variant_signature as _parse_variant_signature_impl,
     )
@@ -5681,6 +4003,9 @@ def _parse_variant_signature(signature: str) -> tuple[str, str, str]:
 
 
 def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> None:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase2/extract_baseline_models.py
     from src.pipeline.phase2.extract_baseline_models import (
         run_extract_baseline_models as _run_extract_baseline_models,
     )
@@ -5689,6 +4014,9 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
 
 
 def _resolve_phase3_active_baseline_selection_defaults() -> tuple[int, bool]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/promotion_helpers.py
     from src.pipeline.phase3.promotion_helpers import (
         _resolve_phase3_active_baseline_selection_defaults as _resolve_phase3_active_baseline_selection_defaults_impl,
     )
@@ -5701,6 +4029,9 @@ def _build_phase3_active_baseline_payload(
     baseline_report: dict[str, Any],
     source_baseline_report: Path,
 ) -> dict[str, Any]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/runtime_payloads.py
     from src.pipeline.phase3.runtime_payloads import (
         _build_phase3_active_baseline_payload as _build_phase3_active_baseline_payload_impl,
     )
@@ -5719,6 +4050,9 @@ def _resolve_baseline_report_path(auto_cfg: dict[str, Any]) -> Path:
 
 
 def _resolve_best_models_report_path(input_cfg: dict[str, Any]) -> Path:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/profile_loading.py
     from src.pipeline.phase4.profile_loading import (
         _resolve_best_models_report_path as _resolve_best_models_report_path_impl,
     )
@@ -5811,6 +4145,9 @@ def _load_phase3_rl_candidates(auto_cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_algorithm_name(name: str) -> str:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/model_runtime_helpers.py
     from src.pipeline.model_runtime_helpers import (
         _normalize_algorithm_name as _normalize_algorithm_name_impl,
     )
@@ -7439,6 +5776,9 @@ def _safe_float_tag(value: float) -> str:
 
 
 def _is_diffusion_algorithm(name: str) -> bool:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/model_runtime_helpers.py
     from src.pipeline.model_runtime_helpers import (
         _is_diffusion_algorithm as _is_diffusion_algorithm_impl,
     )
@@ -9785,6 +8125,9 @@ def _build_phase3_scale_probe_summary(
 
 
 def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> None:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/auto_iteration.py
     from src.pipeline.phase3.auto_iteration import (
         run_structural_auto_iteration as _run_structural_auto_iteration,
     )
@@ -11395,6 +9738,9 @@ def _suggest_trial_value(
 
 
 def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/final_optuna.py
     from src.pipeline.phase3.final_optuna import (
         run_final_optuna_tuning as _run_final_optuna_tuning,
     )
@@ -11545,8 +9891,9 @@ def _run_single_friction_trial(
 
 
 def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) -> None:
-    # Compatibility surface: the canonical implementation now lives in
-    # src/pipeline/phase4_physical_friction_calibration.py.
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/physical_friction_calibration.py
     from src.pipeline.phase4.physical_friction_calibration import (
         run_physical_friction_calibration as _run_physical_friction_calibration_impl,
     )
@@ -11557,6 +9904,9 @@ def run_physical_friction_calibration(config: dict[str, Any], *, dry_run: bool) 
 def _resolve_phase4_friction_real_folds(
     calibration_cfg: dict[str, Any],
 ) -> tuple[str, list[dict[str, Any]]]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/friction_real_helpers.py
     from src.pipeline.phase4.friction_real_helpers import (
         _resolve_phase4_friction_real_folds as _resolve_phase4_friction_real_folds_impl,
     )
@@ -11567,6 +9917,9 @@ def _resolve_phase4_friction_real_folds(
 def _load_friction_grid_config(
     calibration_cfg: dict[str, Any],
 ) -> tuple[str, list[int], list[dict[str, Any]], list[float], list[float]]:
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/friction_real_helpers.py
     from src.pipeline.phase4.friction_real_helpers import (
         _load_friction_grid_config as _load_friction_grid_config_impl,
     )
@@ -11575,8 +9928,9 @@ def _load_friction_grid_config(
 
 
 def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: bool) -> None:
-    # Compatibility surface: the canonical implementation now lives in
-    # src/pipeline/phase4_friction_calibration_real.py.
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/friction_calibration_real.py
     from src.pipeline.phase4.friction_calibration_real import (
         run_phase4_friction_calibration_real as _run_phase4_friction_calibration_real_impl,
     )
@@ -11585,8 +9939,9 @@ def run_phase4_friction_calibration_real(config: dict[str, Any], *, dry_run: boo
 
 
 def run_local_lean_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
-    # Compatibility surface: the canonical implementation now lives in
-    # src/pipeline/phase4_local_lean_sanity.py.
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/local_lean_sanity.py
     from src.pipeline.phase4.local_lean_sanity import (
         run_local_lean_sanity as _run_local_lean_sanity_impl,
     )
@@ -11595,8 +9950,9 @@ def run_local_lean_sanity(config: dict[str, Any], *, dry_run: bool) -> None:
 
 
 def run_phase4_lean_sanity_real(config: dict[str, Any], *, dry_run: bool) -> None:
-    # Compatibility surface: the canonical implementation now lives in
-    # src/pipeline/phase4_lean_sanity_real.py.
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/lean_sanity_real.py
     from src.pipeline.phase4.lean_sanity_real import (
         run_phase4_lean_sanity_real as _run_phase4_lean_sanity_real_impl,
     )
@@ -11605,8 +9961,9 @@ def run_phase4_lean_sanity_real(config: dict[str, Any], *, dry_run: bool) -> Non
 
 
 def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bool) -> None:
-    # Compatibility surface: the canonical implementation now lives in
-    # src/pipeline/phase4_four_track_final_real.py.
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/four_track_final_real.py
     from src.pipeline.phase4.four_track_final_real import (
         run_phase4_four_track_lean_final_real as _run_phase4_four_track_lean_final_real_impl,
     )
@@ -11615,8 +9972,9 @@ def run_phase4_four_track_lean_final_real(config: dict[str, Any], *, dry_run: bo
 
 
 def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool) -> None:
-    # Compatibility surface: the canonical implementation now lives in
-    # src/pipeline/phase4_four_track_backtest.py.
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/four_track_backtest.py
     from src.pipeline.phase4.four_track_backtest import (
         run_four_track_lean_final_backtest as _run_four_track_lean_final_backtest_impl,
     )
@@ -11625,8 +9983,9 @@ def run_four_track_lean_final_backtest(config: dict[str, Any], *, dry_run: bool)
 
 
 def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
-    # Compatibility surface: the canonical implementation now lives in
-    # src/pipeline/phase4_paper_trading.py.
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/paper_trading.py
     from src.pipeline.phase4.paper_trading import (
         run_phase_b_paper_trading as _run_phase_b_paper_trading_impl,
     )
@@ -11635,8 +9994,9 @@ def run_phase_b_paper_trading(config: dict[str, Any], *, dry_run: bool) -> None:
 
 
 def run_production_report(config: dict[str, Any], *, dry_run: bool) -> None:
-    # Compatibility surface: the canonical implementation now lives in
-    # src/pipeline/phase4_production_report.py.
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/production_report.py
     from src.pipeline.phase4.production_report import (
         run_production_report as _run_production_report_impl,
     )
@@ -11645,8 +10005,9 @@ def run_production_report(config: dict[str, Any], *, dry_run: bool) -> None:
 
 
 def run_phase4_production_report_real(config: dict[str, Any], *, dry_run: bool) -> None:
-    # Compatibility surface: the canonical implementation now lives in
-    # src/pipeline/phase4_production_report_real.py.
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase4/production_report_real.py
     from src.pipeline.phase4.production_report_real import (
         run_phase4_production_report_real as _run_phase4_production_report_real_impl,
     )

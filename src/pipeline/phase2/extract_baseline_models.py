@@ -16,6 +16,7 @@ from src.canonical_layers import (
     write_phase3_active_baseline_state,
 )
 from src.pipeline.model_runtime_helpers import _parse_variant_signature
+from src.pipeline.phase2.common import build_matrix_variants
 from src.pipeline.phase3.active_state_payloads import _build_phase3_active_baseline_payload
 from src.pipeline.phase4.paths import resolve_matrix_report_path
 from src.pipeline.phase4.runtime_helpers import _build_run_manifest
@@ -29,7 +30,6 @@ from src.pipeline.promotion_payloads import (
 _hard_filter_rule_payload = _legacy._hard_filter_rule_payload
 _load_promotion_hard_filters = _legacy._load_promotion_hard_filters
 _normalize_checkpoint_path = _legacy._normalize_checkpoint_path
-build_matrix_variants = _legacy.build_matrix_variants
 
 
 def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> None:

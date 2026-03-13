@@ -4,24 +4,24 @@
   "canonical_role": "phase3_active_baseline_state",
   "canonical_layer": "runtime/state/phase3",
   "canonical_layer_status": "live_runtime_state_with_legacy_compatibility",
-  "updated_at_utc": "2026-03-13T04:23:28.915112+00:00",
+  "updated_at_utc": "2026-03-13T20:12:08.424565+00:00",
   "canonical_pointer_path": "runtime/state/phase3/baseline_report_active.pointer.json",
   "canonical_state_path": "runtime/state/phase3/baseline_report_active.json",
   "future_canonical_state_path": "runtime/state/phase3/baseline_report_active.json",
   "legacy_compatibility_path": "conf/exec/baseline_report_phase3_active.json",
-  "canonical_state_sha256": "90e283c5230c826c3451262c6e7a49909ec2d3c90dab32d5de96718cf2812fd4",
-  "legacy_compatibility_sha256": "90e283c5230c826c3451262c6e7a49909ec2d3c90dab32d5de96718cf2812fd4",
+  "canonical_state_sha256": "52da79416073c6c0452e2639bddea30979fe34e756bfead9b1a3b336cdd1e97c",
+  "legacy_compatibility_sha256": "52da79416073c6c0452e2639bddea30979fe34e756bfead9b1a3b336cdd1e97c",
   "canonical_state_authoritative": true,
   "legacy_payload_authoritative": false,
   "payload_summary": {
-    "generated_at_utc": "2026-03-13T04:23:28.911671+00:00",
-    "manifest_run_id": "20260313-042328",
+    "generated_at_utc": "2026-03-13T20:12:08.422043+00:00",
+    "manifest_run_id": "20260313-201208",
     "manifest_model_signature": "phase3_extract_baseline_models",
     "manifest_run_mode": "REAL",
     "selected_models_count": 3
   },
   "source_lineage": {
-    "source_baseline_report": "/tmp/pytest-of-root/pytest-95/test_extract_baselines_archive0/baseline_models/baseline_report.json"
+    "source_baseline_report": "/tmp/pytest-of-root/pytest-148/test_extract_baselines_archive0/baseline_models/baseline_report.json"
   },
   "transition_notes": [
     "runtime/state/phase3/baseline_report_active.json is now the canonical live state file.",

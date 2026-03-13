@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "layer": "artifacts/promoted",
-  "updated_at_utc": "2026-03-13T06:26:01.810856+00:00",
+  "updated_at_utc": "2026-03-13T20:12:08.427068+00:00",
   "status": "canonical_metadata_live_legacy_payloads_retained",
   "entries": [
     {
@@ -9,8 +9,8 @@
       "category": "phase2_baselines",
       "metadata_path": "artifacts/promoted/phase2_baselines/current/metadata.json",
       "pointer_manifest": "artifacts/promoted/phase2_baselines/current/pointer_manifest.json",
-      "canonical_report_path": "/tmp/pytest-of-root/pytest-95/test_extract_baselines_archive0/baseline_models/baseline_report.json",
-      "legacy_payload_root": "/tmp/pytest-of-root/pytest-95/test_extract_baselines_archive0/baseline_models"
+      "canonical_report_path": "/tmp/pytest-of-root/pytest-148/test_extract_baselines_archive0/baseline_models/baseline_report.json",
+      "legacy_payload_root": "/tmp/pytest-of-root/pytest-148/test_extract_baselines_archive0/baseline_models"
     },
     {
       "canonical_role": "phase3_winners_current",

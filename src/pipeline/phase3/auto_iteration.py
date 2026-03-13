@@ -12,7 +12,12 @@ from src import train_impl as _legacy
 from src.canonical_layers import write_experiment_phase_index, write_experiment_run_metadata
 from src.metrics.scoring import RANKING_DIRECTION
 from src.pipeline.model_runtime_helpers import MatrixVariant
-from src.pipeline.phase3.common_helpers import _phase3_trial_spec_path, _phase3_trial_state_path
+from src.pipeline.phase3.common_helpers import (
+    _assert_real_k_train_locked_to_15,
+    _phase3_trial_spec_path,
+    _phase3_trial_state_path,
+    _resolve_validation_folds as _phase23_resolve_validation_folds,
+)
 from src.pipeline.phase3.promotion_helpers import _phase3_default_scale_center_payload
 from src.pipeline.phase3.report_payloads import (
     build_phase3_auto_iteration_best_overall_payload as _build_phase3_auto_iteration_best_overall_payload,
@@ -47,7 +52,6 @@ _apply_structural_overrides = _legacy._apply_structural_overrides
 _as_list = _legacy._as_list
 _assert_execution_constraints_for_real_promotion = _legacy._assert_execution_constraints_for_real_promotion
 _assert_phase3_friction_search_disabled = _legacy._assert_phase3_friction_search_disabled
-_assert_real_k_train_locked_to_15 = _legacy._assert_real_k_train_locked_to_15
 _build_mixer_trial_space = _legacy._build_mixer_trial_space
 _build_phase3_diffusion_progressive_schedule_state = _legacy._build_phase3_diffusion_progressive_schedule_state
 _build_phase3_diffusion_progressive_schedule_state_from_snapshot = _legacy._build_phase3_diffusion_progressive_schedule_state_from_snapshot
@@ -93,7 +97,6 @@ _resolve_phase3_top2_rule = _legacy._resolve_phase3_top2_rule
 _resolve_phase3_trial_artifact_policy = _legacy._resolve_phase3_trial_artifact_policy
 _resolve_phase3_trial_parallel = _legacy._resolve_phase3_trial_parallel
 _resolve_soft_score_weights = _legacy._resolve_soft_score_weights
-_resolve_validation_folds = _legacy._resolve_validation_folds
 _select_baselines_with_temporal_family_coverage = _legacy._select_baselines_with_temporal_family_coverage
 _serialize_optional_path = _legacy._serialize_optional_path
 _to_optional_float = _legacy._to_optional_float
@@ -106,6 +109,20 @@ _write_json_atomic = _legacy._write_json_atomic
 _write_phase3_leaderboard_artifacts = _legacy._write_phase3_leaderboard_artifacts
 _write_phase3_trial_registry = _legacy._write_phase3_trial_registry
 select_structural_champions = _legacy.select_structural_champions
+
+
+def _resolve_validation_folds(
+    stage_cfg: dict[str, Any],
+    *,
+    runtime_mode: str,
+    stage_name: str,
+) -> tuple[str | None, list[dict[str, str]]]:
+    return _phase23_resolve_validation_folds(
+        stage_cfg,
+        runtime_mode=runtime_mode,
+        stage_name=stage_name,
+        project_root=PROJECT_ROOT,
+    )
 
 def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> None:
     seed = int(config.get("seed", 20260303))
