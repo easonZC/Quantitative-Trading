@@ -4,8 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-PID_FILE="logs/phase3_final_optuna.pid"
-LOGPATH_FILE="logs/phase3_final_optuna.logpath"
+ACTIVE_LOG_DIR="runtime/logs/active"
+LEGACY_LOG_DIR="logs"
+PID_FILE="$ACTIVE_LOG_DIR/phase3_final_optuna.pid"
+LOGPATH_FILE="$ACTIVE_LOG_DIR/phase3_final_optuna.logpath"
+LEGACY_PID_FILE="$LEGACY_LOG_DIR/phase3_final_optuna.pid"
+LEGACY_LOGPATH_FILE="$LEGACY_LOG_DIR/phase3_final_optuna.logpath"
 
 read_trimmed_file() {
   local path="$1"
@@ -44,7 +48,14 @@ resolve_worker_pid() {
 }
 
 pid_value="$(read_trimmed_file "$PID_FILE")"
+if [[ -z "${pid_value:-}" ]]; then
+  pid_value="$(read_trimmed_file "$LEGACY_PID_FILE")"
+fi
+
 log_path="$(read_trimmed_file "$LOGPATH_FILE")"
+if [[ -z "${log_path:-}" ]]; then
+  log_path="$(read_trimmed_file "$LEGACY_LOGPATH_FILE")"
+fi
 worker_pid=""
 worker_alive="0"
 
@@ -53,7 +64,7 @@ if worker_pid="$(resolve_worker_pid "${pid_value:-}")"; then
 fi
 
 if [[ -z "${log_path:-}" || ! -f "$log_path" ]]; then
-  latest_log="$(ls -1t logs/phase3_final_optuna_*.log 2>/dev/null | head -n 1 || true)"
+  latest_log="$(ls -1t "$ACTIVE_LOG_DIR"/phase3_final_optuna_*.log "$LEGACY_LOG_DIR"/phase3_final_optuna_*.log 2>/dev/null | head -n 1 || true)"
   if [[ -n "${latest_log:-}" ]]; then
     log_path="$latest_log"
   fi

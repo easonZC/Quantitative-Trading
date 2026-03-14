@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-LAUNCH_LOG="${1:-runs/history/20260304-070920-launch/stdout.log}"
+LAUNCH_LOG="${1:-archive/legacy_runs/runs/history/20260304-070920-launch/stdout.log}"
 PIPELINE_LOG="${2:-runs/history/20260304-070920-real-pipeline/pipeline.log}"
 OUT_LOG="${3:-runs/history/20260304-070920-real-pipeline/monitor.log}"
 INTERVAL="${4:-60}"

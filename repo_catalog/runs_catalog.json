@@ -49,10 +49,10 @@
     "why_it_matters": "Current paper result tied to locked final"
   },
   {
-    "path": "runs/analysis/regime_diagnostic_20260312-191231/",
+    "path": "archive/legacy_runs/runs/analysis/regime_diagnostic_20260312-191231/",
     "phase": "Phase 4 analysis",
     "purpose": "regime/risk-timing diagnostic",
-    "status": "important analysis",
+    "status": "archived analysis",
     "why_it_matters": "Documents current diffusion baseline cash/regime behavior"
   },
   {

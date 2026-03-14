@@ -22,6 +22,8 @@ For a new engineer, use this order:
 4. `ARCHITECTURE.md`
 5. `docs/LEAN_GUIDE.md` when the task involves LEAN
 
+For the current docs surface and archive layout, see `docs/README.md`.
+
 ## Current Operational Surface
 
 - code: `src/`
@@ -30,6 +32,25 @@ For a new engineer, use this order:
 - canonical Phase 3 runtime state: `runtime/state/phase3/`
 - lightweight phase lineage: `experiments/phase2/`, `experiments/phase3/`, `experiments/phase4/`
 - legacy payload roots still in active use: `baseline_models/`, `best_models/`, `runs/...`
+
+## Naming Surface Map
+
+| Surface | Canonical Role | Not The Same As |
+| --- | --- | --- |
+| `src/` | reusable Python library code and the public entrypoint | `scripts/` operator wrappers |
+| `src/pipeline/` | reusable pipeline orchestration modules | `scripts/pipeline/` run/ops entry scripts |
+| `scripts/` | operator-facing shell/Python entrypoints and maintenance tools | `src/` importable library code |
+| `scripts/experiments/` | experiment-driving helper scripts and analysis sweeps | `experiments/` tracked phase lineage pointers |
+| `experiments/` | small repo-tracked phase indexes such as `phase*/CURRENT.json` | `runs/` large historical payload roots |
+| `runs/` | heavy reports, backtest outputs, paper outputs, and history | `artifacts/promoted/` small promoted metadata |
+| `artifacts/promoted/` | canonical promoted-model pointer surface | `best_models/` and `baseline_models/` legacy payload mirrors |
+| `runtime/state/phase3/` | active Phase 3 control-plane state | `runs/auto_iteration/` and `runs/final_optuna/` payload history |
+
+## Live-State Note
+
+- `experiments/phase*/CURRENT.json` is a tracked pointer layer, not a run payload directory.
+- Its `updated_at_utc` field can change when tracked pointers are refreshed, even if no new experiment was run.
+- Review these diffs as control-plane pointer updates. See `docs/LIVE_STATE_GIT_POLICY.md`.
 
 ## Active Configs
 
@@ -70,3 +91,4 @@ python -m src.train --config conf/train/phase4_four_track_lean_final_real.yaml
 - Top-level `scripts/*.py` and `scripts/*.sh` are compatibility wrappers.
 - Canonical script implementations live under grouped subdirectories in `scripts/`.
 - Historical cleanup planning docs are archived under `docs/archive/repo_cleanup/`.
+- Historical status / migration snapshots are archived under `docs/archive/status/`.

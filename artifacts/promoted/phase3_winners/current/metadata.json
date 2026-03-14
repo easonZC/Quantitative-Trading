@@ -4,7 +4,7 @@
   "canonical_role": "phase3_winners_current",
   "canonical_layer": "artifacts/promoted",
   "metadata_status": "canonical_metadata_live_legacy_payloads_retained",
-  "updated_at_utc": "2026-03-13T00:33:11.956771+00:00",
+  "updated_at_utc": "2026-03-14T00:45:32.186906+00:00",
   "category": "phase3_winners",
   "canonical_report_path": "best_models/best_models_report.json",
   "canonical_report_sha256": "cddf19efff3274114466485ee6efc6c7801084b562f118803589bea692bc1ce2",
@@ -22,7 +22,7 @@
     "trial_registry_path": "runs/final_optuna/20260311-040209/trial_registry.json"
   },
   "notes": [
-    "Canonical metadata lives under artifacts/promoted/phase3_winners/current/.",
+    "Canonical metadata now lives under artifacts/promoted/phase3_winners/current/.",
     "Promoted checkpoints remain under best_models/ for compatibility."
   ]
 }

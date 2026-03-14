@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import ast
 import json
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,82 +15,22 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src import train_impl as impl
-from src.envs import StockEnv
 from src.metrics import compute_portfolio_metrics, compute_trading_metrics, read_ledger
+from scripts.experiments.phase4_analysis_paths import resolve_phase4_sensitivity_run_dir
+from scripts.experiments.phase4_experiment_helpers import (
+    build_execution_env_kwargs,
+    build_phase4_track_row,
+    compute_holdings_summary,
+    configure_true_lean_process_env,
+    require_real_lean_runtime,
+    resolve_phase4_eval_window,
+    select_true_lean_candidates,
+    resolve_target_profile,
+    run_phase4_track,
+)
 
 
 TARGET_MODEL_ID = "diffusion_r1_PatchTST-Attn-EntmaxHard_diffusion_ql"
-
-
-def _parse_weights_assets(series: pd.Series) -> np.ndarray:
-    assets = []
-    for item in series.to_numpy():
-        if isinstance(item, str):
-            try:
-                assets.append(json.loads(item))
-            except json.JSONDecodeError:
-                try:
-                    assets.append(ast.literal_eval(item))
-                except (SyntaxError, ValueError):
-                    assets.append([])
-        else:
-            assets.append(item)
-    if not assets:
-        return np.zeros((0, 0), dtype=np.float64)
-    return np.vstack([np.asarray(row, dtype=np.float64).reshape(-1) for row in assets])
-
-
-def _holdings_metrics(ledger: pd.DataFrame) -> dict[str, float]:
-    if ledger.empty:
-        return {
-            "avg_cash_weight": 0.0,
-            "avg_holdings": 0.0,
-            "avg_top1_weight": 0.0,
-            "avg_top5_weight": 0.0,
-            "avg_top10_weight": 0.0,
-            "effective_holdings": 0.0,
-            "zero_stock_days": 0.0,
-        }
-
-    weights_assets = _parse_weights_assets(ledger["weights_assets"])
-    weights_cash = ledger["weights_cash"].to_numpy(dtype=np.float64)
-
-    if weights_assets.size == 0:
-        return {
-            "avg_cash_weight": float(np.mean(weights_cash)) if weights_cash.size else 0.0,
-            "avg_holdings": 0.0,
-            "avg_top1_weight": 0.0,
-            "avg_top5_weight": 0.0,
-            "avg_top10_weight": 0.0,
-            "effective_holdings": 0.0,
-            "zero_stock_days": float(len(ledger)),
-        }
-
-    mask = weights_assets > 1e-9
-    avg_holdings = float(np.mean(mask.sum(axis=1)))
-
-    sorted_weights = np.sort(weights_assets, axis=1)
-    top1 = sorted_weights[:, -1]
-    top5 = sorted_weights[:, -5:].sum(axis=1) if weights_assets.shape[1] >= 5 else sorted_weights.sum(axis=1)
-    top10 = (
-        sorted_weights[:, -10:].sum(axis=1) if weights_assets.shape[1] >= 10 else sorted_weights.sum(axis=1)
-    )
-
-    sum_sq = np.sum(np.square(weights_assets), axis=1)
-    effective = np.where(sum_sq > 1e-12, 1.0 / sum_sq, 0.0)
-
-    zero_stock_days = float(np.sum(weights_assets.sum(axis=1) <= 1e-12))
-
-    return {
-        "avg_cash_weight": float(np.mean(weights_cash)) if weights_cash.size else 0.0,
-        "avg_holdings": avg_holdings,
-        "avg_top1_weight": float(np.mean(top1)),
-        "avg_top5_weight": float(np.mean(top5)),
-        "avg_top10_weight": float(np.mean(top10)),
-        "effective_holdings": float(np.mean(effective)),
-        "zero_stock_days": zero_stock_days,
-    }
-
 
 def _compute_ledger_metrics(
     ledger: pd.DataFrame,
@@ -136,11 +74,7 @@ def _compute_ledger_metrics(
 
 
 def _resolve_target_profile(best_models_report: Path) -> dict[str, Any]:
-    profiles = impl._load_final_backtest_model_profiles(best_models_report, dry_run=False, max_tracks=4)
-    for profile in profiles:
-        if str(profile.get("model_id")) == TARGET_MODEL_ID:
-            return profile
-    raise RuntimeError(f"Target model_id not found in best_models_report: {TARGET_MODEL_ID}")
+    return resolve_target_profile(best_models_report, model_id=TARGET_MODEL_ID)
 
 
 def _build_env_kwargs(
@@ -153,29 +87,15 @@ def _build_env_kwargs(
     band_weight: float,
     force_stock_exposure: float | None,
 ) -> dict[str, Any]:
-    env_kwargs = impl._build_env_kwargs(
+    return build_execution_env_kwargs(
         env_cfg,
         tiny_paths,
         fee_schedule,
-        logit_scale=float(profile["logit_scale"]),
-        cash_scale=float(profile["cash_scale"]),
+        profile=profile,
         topk=int(k_live),
+        band_weight=float(band_weight),
+        force_stock_exposure=force_stock_exposure,
     )
-    env_kwargs["band_weight"] = float(band_weight)
-    env_kwargs["band_notional"] = 25.0
-    env_kwargs["min_weight"] = 0.0
-    env_kwargs["min_trade_notional"] = 25.0
-    env_kwargs["force_stock_exposure"] = force_stock_exposure
-    return env_kwargs
-
-
-def _tracking_flag(tracking_error_pct: float) -> str:
-    if tracking_error_pct > 25.0:
-        return "veto"
-    if tracking_error_pct > 10.0:
-        return "warning"
-    return "ok"
-
 
 def _run_local_setting(
     *,
@@ -199,64 +119,41 @@ def _run_local_setting(
         band_weight=float(setting["band_weight"]),
         force_stock_exposure=setting["force_stock_exposure"],
     )
-    track_slug = impl._sanitize_track_token(profile["model_id"])
-    track_dir = output_root / f"{track_slug}_{setting['setting_id']}_local"
-    track_dir.mkdir(parents=True, exist_ok=True)
-
-    result = impl._run_single_final_backtest_track(
-        track_id=f"{track_slug}_{setting['setting_id']}_local",
+    track = run_phase4_track(
         profile=profile,
         env_kwargs=env_kwargs,
         fee_schedule=fee_schedule,
         start_idx=start_idx,
         end_idx=end_idx,
-        max_steps=None,
-        tracking_threshold_pct=10.0,
-        track_dir=track_dir,
+        output_root=output_root,
+        track_token=f"{setting['setting_id']}_local",
         manifest={},
-        lean_cfg=None,
-        lean_runtime_state=None,
         use_true_lean=False,
     )
-
-    with result.report_path.open("r", encoding="utf-8") as fp:
-        track_payload = json.load(fp) or {}
-    artifacts = dict(track_payload.get("artifacts", {}))
-    local_ledger_path = impl._resolve_artifact_path(
-        artifacts.get("local_ledger"),
-        base_dir=result.report_path.parent,
-        label="local_ledger",
-    )
-    local_ledger = read_ledger(local_ledger_path)
+    local_ledger = read_ledger(track.local_ledger_path)
     metrics = _compute_ledger_metrics(
         local_ledger,
         trading_days_per_year=trading_days_per_year,
         risk_free_rate=risk_free_rate,
         min_trade_notional=25.0,
     )
-    holdings = _holdings_metrics(local_ledger)
-    tracking_error_pct = float(
-        track_payload.get("tracking", {})
-        .get("metrics", {})
-        .get("max_abs_tracking_error_pct", 0.0)
-    )
+    holdings = compute_holdings_summary(local_ledger)
 
-    return {
-        "backend": "local_replay",
-        "setting_id": setting["setting_id"],
-        "force_stock_exposure": setting["force_stock_exposure"],
-        "k_live": setting["k_live"],
-        "band_weight": setting["band_weight"],
-        "band_notional": 25.0,
-        "min_weight": 0.0,
-        "min_trade_notional": 25.0,
-        **metrics,
-        **holdings,
-        "tracking_error_pct": tracking_error_pct,
-        "tracking_flag": _tracking_flag(tracking_error_pct),
-        "track_report_path": str(result.report_path),
-        "local_ledger_path": str(local_ledger_path),
-    }
+    return build_phase4_track_row(
+        base_fields={
+            "backend": "local_replay",
+            "setting_id": setting["setting_id"],
+            "force_stock_exposure": setting["force_stock_exposure"],
+            "k_live": setting["k_live"],
+            "band_weight": setting["band_weight"],
+            "band_notional": 25.0,
+            "min_weight": 0.0,
+            "min_trade_notional": 25.0,
+        },
+        metrics=metrics,
+        holdings=holdings,
+        track=track,
+    )
 
 
 def _run_true_lean_setting(
@@ -283,102 +180,53 @@ def _run_true_lean_setting(
         band_weight=float(setting["band_weight"]),
         force_stock_exposure=setting["force_stock_exposure"],
     )
-    track_slug = impl._sanitize_track_token(profile["model_id"])
-    track_dir = output_root / f"{track_slug}_{setting['setting_id']}_lean"
-    track_dir.mkdir(parents=True, exist_ok=True)
-
-    result = impl._run_single_final_backtest_track(
-        track_id=f"{track_slug}_{setting['setting_id']}_lean",
+    track = run_phase4_track(
         profile=profile,
         env_kwargs=env_kwargs,
         fee_schedule=fee_schedule,
         start_idx=start_idx,
         end_idx=end_idx,
-        max_steps=None,
-        tracking_threshold_pct=10.0,
-        track_dir=track_dir,
+        output_root=output_root,
+        track_token=f"{setting['setting_id']}_lean",
         manifest={},
         lean_cfg=lean_cfg,
         lean_runtime_state=runtime_state,
         use_true_lean=True,
     )
-
-    with result.report_path.open("r", encoding="utf-8") as fp:
-        track_payload = json.load(fp) or {}
-    artifacts = dict(track_payload.get("artifacts", {}))
-    local_ledger_path = impl._resolve_artifact_path(
-        artifacts.get("local_ledger"),
-        base_dir=result.report_path.parent,
-        label="local_ledger",
-    )
-    lean_ledger_path = impl._resolve_artifact_path(
-        artifacts.get("lean_ledger"),
-        base_dir=result.report_path.parent,
-        label="lean_ledger",
-    )
-    local_ledger = read_ledger(local_ledger_path)
+    local_ledger = read_ledger(track.local_ledger_path)
     lean_metrics = impl._compute_lean_track_metrics(
-        lean_ledger_path=lean_ledger_path,
+        lean_ledger_path=track.lean_ledger_path,
         trading_days_per_year=trading_days_per_year,
         risk_free_rate=risk_free_rate,
         min_trade_notional=25.0,
     )
-    holdings = _holdings_metrics(local_ledger)
-    tracking_error_pct = float(
-        track_payload.get("tracking", {})
-        .get("metrics", {})
-        .get("max_abs_tracking_error_pct", 0.0)
+    holdings = compute_holdings_summary(local_ledger)
+
+    return build_phase4_track_row(
+        base_fields={
+            "backend": "true_lean",
+            "setting_id": setting["setting_id"],
+            "force_stock_exposure": setting["force_stock_exposure"],
+            "k_live": setting["k_live"],
+            "band_weight": setting["band_weight"],
+            "band_notional": 25.0,
+            "min_weight": 0.0,
+            "min_trade_notional": 25.0,
+        },
+        metrics={
+            "total_return": lean_metrics["total_return"],
+            "cagr": lean_metrics["cagr"],
+            "sharpe": lean_metrics["sharpe"],
+            "sortino": lean_metrics["sortino"],
+            "max_drawdown": lean_metrics["max_drawdown"],
+            "volatility": lean_metrics["volatility"],
+            "turnover": lean_metrics["turnover"],
+            "total_fees": lean_metrics["total_fees_dollar"],
+        },
+        holdings=holdings,
+        track=track,
+        include_lean_ledger_path=True,
     )
-
-    return {
-        "backend": "true_lean",
-        "setting_id": setting["setting_id"],
-        "force_stock_exposure": setting["force_stock_exposure"],
-        "k_live": setting["k_live"],
-        "band_weight": setting["band_weight"],
-        "band_notional": 25.0,
-        "min_weight": 0.0,
-        "min_trade_notional": 25.0,
-        "total_return": lean_metrics["total_return"],
-        "cagr": lean_metrics["cagr"],
-        "sharpe": lean_metrics["sharpe"],
-        "sortino": lean_metrics["sortino"],
-        "max_drawdown": lean_metrics["max_drawdown"],
-        "volatility": lean_metrics["volatility"],
-        "turnover": lean_metrics["turnover"],
-        "total_fees": lean_metrics["total_fees_dollar"],
-        **holdings,
-        "tracking_error_pct": tracking_error_pct,
-        "tracking_flag": _tracking_flag(tracking_error_pct),
-        "track_report_path": str(result.report_path),
-        "local_ledger_path": str(local_ledger_path),
-        "lean_ledger_path": str(lean_ledger_path),
-    }
-
-
-def _select_true_lean_candidates(local_df: pd.DataFrame) -> list[str]:
-    grid_df = local_df[local_df["setting_id"] != "baseline"].copy()
-    if grid_df.empty:
-        return ["baseline"]
-
-    best_sharpe = grid_df.sort_values("sharpe", ascending=False).iloc[0]["setting_id"]
-    best_return = grid_df.sort_values("total_return", ascending=False).iloc[0]["setting_id"]
-
-    grid_df["rank_sharpe"] = grid_df["sharpe"].rank(ascending=False, method="min")
-    grid_df["rank_return"] = grid_df["total_return"].rank(ascending=False, method="min")
-    grid_df["rank_dd"] = grid_df["max_drawdown"].rank(ascending=True, method="min")
-    grid_df["rank_score"] = (grid_df["rank_sharpe"] + grid_df["rank_return"] + grid_df["rank_dd"]) / 3.0
-    balanced = grid_df.sort_values("rank_score", ascending=True).iloc[0]["setting_id"]
-
-    ordered = ["baseline", best_sharpe, balanced]
-    unique = []
-    for setting_id in ordered:
-        if setting_id not in unique:
-            unique.append(setting_id)
-
-    if len(unique) < 3 and best_return not in unique:
-        unique.append(best_return)
-    return unique[:3]
 
 
 def _heatmap(
@@ -426,9 +274,7 @@ def main() -> None:
     phase_cfg = dict(config.get("four_track_final_real", {}))
     input_cfg = dict(config.get("input", {}))
 
-    lean_cfg.setdefault("dotnet_path", "/root/.dotnet/dotnet")
-    os.environ["PATH"] = f"/root/.dotnet:{os.environ.get('PATH', '')}"
-    os.environ["PYTHONNET_PYDLL"] = "/root/autodl-tmp/Quantitative-Trading/.phase3-py311/lib/libpython3.11.so"
+    configure_true_lean_process_env(lean_cfg)
 
     best_models_report = impl._resolve_best_models_report_path(input_cfg)
 
@@ -436,36 +282,16 @@ def main() -> None:
     tiny_paths, dataset_holder = impl._resolve_dataset_paths(env_cfg, prefix="execution_tuning_grid_")
     fee_schedule = impl._build_fee_schedule_from_env_cfg(env_cfg)
 
-    probe_env_kwargs = impl._build_env_kwargs(
+    start_idx, end_idx, _, _ = resolve_phase4_eval_window(
         env_cfg,
         tiny_paths,
         fee_schedule,
-        logit_scale=float(profile["logit_scale"]),
-        cash_scale=float(profile["cash_scale"]),
-        topk=8,
+        profile=profile,
+        phase_cfg=phase_cfg,
     )
-    probe_env = StockEnv(**probe_env_kwargs)
-    try:
-        start_date = impl._parse_calendar_date(
-            phase_cfg.get("blind_start_date", impl.PHASE4_REAL_BLIND_START_DATE),
-            field_name="four_track_final_real.blind_start_date",
-        )
-        end_date = impl._parse_calendar_date(
-            phase_cfg.get("blind_end_date", impl.PHASE4_REAL_BLIND_END_DATE),
-            field_name="four_track_final_real.blind_end_date",
-        )
-        start_idx, end_idx = impl._resolve_eval_window_indices(
-            calendar=probe_env.calendar,
-            start_date=start_date,
-            end_date=end_date,
-        )
-    finally:
-        probe_env.close()
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    output_root = Path("analysis/phase4/sensitivity") / f"exec_tuning_grid_{run_id}"
-    if not output_root.is_absolute():
-        output_root = (impl.PROJECT_ROOT / output_root).resolve()
+    output_root = resolve_phase4_sensitivity_run_dir(f"exec_tuning_grid_{run_id}")
     output_root.mkdir(parents=True, exist_ok=True)
 
     trading_days_per_year = float(phase_cfg.get("trading_days_per_year", 252.0))
@@ -520,17 +346,13 @@ def main() -> None:
     local_df.to_csv(local_csv, index=False)
     local_df.to_json(local_json, orient="records", indent=2)
 
-    candidates = _select_true_lean_candidates(local_df)
+    candidates = select_true_lean_candidates(local_df)
     candidate_settings = [s for s in settings if s["setting_id"] in candidates]
 
     true_rows: list[dict[str, Any]] = []
-    runtime_state = impl._assert_real_lean_runtime_available(
-        lean_cfg=lean_cfg,
+    runtime_state = require_real_lean_runtime(
+        lean_cfg,
         stage_name="execution_tuning_grid",
-    )
-    impl._assert_real_stage_no_proxy_backend(
-        stage_name="execution_tuning_grid",
-        execution_mode=str(runtime_state.get("execution_mode", "")),
     )
 
     for setting in candidate_settings:

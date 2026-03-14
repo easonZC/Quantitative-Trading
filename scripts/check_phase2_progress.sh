@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Compatibility wrapper. Prefer scripts/maintenance/check_phase2_progress.sh.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 exec bash "$ROOT_DIR/scripts/maintenance/check_phase2_progress.sh" "$@"

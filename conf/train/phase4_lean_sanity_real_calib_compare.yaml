@@ -8,7 +8,7 @@ runner: phase4_lean_sanity_real
 seed: 20260304
 
 input:
-  best_models_report: runs/tmp/best_models_report_topk8.json
+  best_models_report: archive/legacy_runs/runs/tmp/best_models_report_topk8.json
 
 env:
   band_weight: 0.005

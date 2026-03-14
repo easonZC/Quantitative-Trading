@@ -10,9 +10,14 @@ This file defines the current artifact model: canonical metadata/state layers, l
 | Phase 3 active runtime state | active baseline bridge from Phase 2 into Phase 3 | `runtime/state/phase3/` |
 | phase lineage indexes | current phase-level lineage for future runs | `experiments/phase2/`, `experiments/phase3/`, `experiments/phase4/` |
 | future small analysis outputs | future semantic home for derived analysis | `analysis/` |
-| future runtime logs | future semantic home for small runtime logs | `runtime/logs/` |
+| runtime logs | canonical home for small runtime logs and maintenance logs | `runtime/logs/` |
 
 These layers are canonical for metadata and runtime state. They do not relocate large legacy payload trees.
+
+Runtime log note:
+- new operator-facing pid/logpath/current-process logs should go under `runtime/logs/active/`
+- maintenance, audits, and cleanup outputs should go under `runtime/logs/maintenance/`
+- `logs/`, `runs/logs/`, and `runs/launcher_logs/` remain historical compatibility areas only
 
 ## Legacy Payload Roots That Still Matter
 
@@ -63,6 +68,8 @@ These files now auto-update for new runs in the active pipeline:
 - `experiments/phase3/CURRENT.json`
 - `experiments/phase4/CURRENT.json`
 
+Git policy for tracked live state vs ignored generated lineage is documented in `docs/LIVE_STATE_GIT_POLICY.md`.
+
 Per-run lightweight lineage metadata now lands under:
 
 - `experiments/phase2/runs/<run_id>/metadata.json`
@@ -75,7 +82,7 @@ These files are intentionally small and only store enough information to recover
 
 Historical analysis remains under legacy roots. The most important current ones are:
 
-- `runs/analysis/regime_diagnostic_20260312-191231/`
+- `archive/legacy_runs/runs/analysis/regime_diagnostic_20260312-191231/`
 - `runs/analysis/paper_vs_truelean_20260312-185238/`
 - `runs/analysis/delta_exec_phase_b_20260312-185138/`
 - `runs/sensitivity/exec_tuning_grid_20260312-051335/`
@@ -83,6 +90,8 @@ Historical analysis remains under legacy roots. The most important current ones 
 - `runs/sensitivity/exec_limits_20260312-041403_lean/`
 
 Future small analysis outputs should prefer `analysis/`, but historical sensitivity and analysis payloads remain under `runs/`.
+
+For current Phase 4 experiments, prefer `analysis/phase4/...`; treat `runs/analysis/` and `runs/sensitivity/` as historical payload roots.
 
 ## Compatibility Summary
 

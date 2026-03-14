@@ -41,10 +41,10 @@ Phase2/Phase3/Phase4 关键报告条目统一写入：
 - 新增算法 key 必须先登记到 `conf/model_alignment.yaml`，再接入训练流水线。
 
 ## 7. 最小验证脚本
-- 脚本：`scripts/validate_alignment_patchtst_diffusion.py`
+- 脚本：`scripts/experiments/validate_alignment_patchtst_diffusion.py`
 - 用途：
   - 打印 alignment 注册表快照
   - 运行 4 组最小 dry-run 校验（SAC/TCN、SAC/PatchTST、Diffusion-QL/PatchTST、IDQL/PatchTST）
   - 验证 `idql_mid` 与 `diffusion_bc_proxy` 在 Phase3 的硬拒绝
 - 运行命令：
-  - `python scripts/validate_alignment_patchtst_diffusion.py --output-dir runs/alignment_validate`
+  - `python scripts/experiments/validate_alignment_patchtst_diffusion.py --output-dir runs/alignment_validate`

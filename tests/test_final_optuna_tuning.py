@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from src.pipeline.phase3 import final_optuna_payload_helpers as final_optuna_payload_helpers
 from src.train import (
     FinalistCandidate,
     MatrixVariant,
@@ -820,6 +821,132 @@ def test_normalize_final_optuna_trial_summary_payload_rejects_failed_summary_pay
     )
 
     assert normalized is None
+
+
+def test_build_final_optuna_trial_registry_record_prefers_state_and_summary_fields(tmp_path: Path) -> None:
+    finalist = FinalistCandidate(
+        group="diffusion",
+        rank=1,
+        variant=MatrixVariant("PatchTST", "None", "EntmaxHard"),
+        algorithm="diffusion_ql",
+        seed=11,
+        structural_id=3,
+        logit_scale=5.0,
+        cash_scale=1.0,
+        topk=15,
+        val_sharpe=1.2,
+        total_return=0.03,
+        model_overrides={},
+        checkpoint_path=None,
+    )
+    trial_dir = tmp_path / "finalists" / "f1" / "trials" / "trial_001"
+    record = final_optuna_payload_helpers._build_final_optuna_trial_registry_record(
+        finalist=finalist,
+        trial_dir=trial_dir,
+        spec_payload={
+            "trial_id": 7,
+            "scale_source": "phase31_default",
+            "default_scale_center": {"logit_scale": 5.0, "cash_scale": 1.0},
+            "temporal": {"patch_len": 16},
+            "mixer": {},
+            "mapping": {"logit_scale": 5.0, "cash_scale": 1.0, "topk": 15},
+            "env": {"lookback": 32},
+            "rl": {"learning_rate": 3e-4},
+        },
+        state_payload={
+            "trial_id": 9,
+            "status": "failed",
+            "checkpoint_path": None,
+            "last_error": "boom",
+            "failure_type": "cuda_oom",
+            "failure_stage": "final_optuna_objective",
+            "failure_context": {"stage": "final_optuna_objective"},
+            "seed_runs": {"seed_0": {"status": "failed"}},
+            "artifact_policy": {"checkpoint_expected": False},
+        },
+        summary_payload={
+            "failure_type": "summary_failure",
+            "metrics_agg": {"val_sharpe_mean": 1.1},
+            "val_score": -1.1,
+            "objective": {"score": -1.1},
+        },
+    )
+
+    assert record["trial_id"] == 9
+    assert record["status"] == "failed"
+    assert record["failure_type"] == "cuda_oom"
+    assert record["lookback"] == 32
+    assert record["topk"] == 15
+    assert record["metrics_agg"] == {"val_sharpe_mean": 1.1}
+    assert record["objective"] == {"score": -1.1}
+
+
+def test_resolve_final_optuna_deploy_artifact_stale_reason_detects_blind_start_conflict() -> None:
+    reason = final_optuna_payload_helpers._resolve_final_optuna_deploy_artifact_stale_reason(
+        deploy_artifact={
+            "deploy_window_start_date": "2023-01-01",
+            "deploy_window_end_date": "2024-01-01",
+        },
+        expected_start="2023-01-01",
+        expected_end="2023-12-31",
+        blind_start_date="2024-01-01",
+    )
+
+    assert reason == "deploy_end_ge_blind_start"
+
+
+def test_build_final_optuna_deploy_artifact_payload_tracks_window_source(tmp_path: Path) -> None:
+    artifact = final_optuna_payload_helpers._build_final_optuna_deploy_artifact_payload(
+        checkpoint_path=tmp_path / "best.pt",
+        deploy_run_dir=tmp_path / "deploy",
+        deploy_window_start="2023-01-01",
+        deploy_window_end="2023-12-31",
+        cv_folds_path="conf/exec/cv_folds.yaml",
+        last_validation_fold_id="fold_4",
+    )
+
+    assert artifact["status"] == "done"
+    assert artifact["checkpoint_path"].endswith("best.pt")
+    assert artifact["deploy_window_start_date"] == "2023-01-01"
+    assert artifact["deploy_window_end_date"] == "2023-12-31"
+    assert artifact["deploy_window_source"] == {
+        "cv_folds_path": "conf/exec/cv_folds.yaml",
+        "fold_id": "fold_4",
+        "policy": "phase3_train_plus_val",
+    }
+
+
+def test_build_final_optuna_resume_artifact_policy_preserves_existing_mode_and_flags() -> None:
+    policy = final_optuna_payload_helpers._build_final_optuna_resume_artifact_policy(
+        base_policy={
+            "mode": "best_trial_deploy",
+            "deploy_after_trial": False,
+            "custom": "keep",
+        },
+        checkpoint_path="/tmp/best.pt",
+    )
+
+    assert policy == {
+        "mode": "best_trial_deploy",
+        "deploy_after_trial": False,
+        "checkpoint_expected": True,
+        "checkpoint_generated": True,
+        "custom": "keep",
+    }
+
+
+def test_build_final_optuna_screening_artifact_policy_resets_checkpoint_flags() -> None:
+    policy = final_optuna_payload_helpers._build_final_optuna_screening_artifact_policy(
+        base_policy={"mode": "best_trial_deploy", "custom": "keep"},
+    )
+
+    assert policy == {
+        "mode": "screening_only",
+        "deploy_after_trial": False,
+        "checkpoint_expected": False,
+        "checkpoint_generated": False,
+        "custom": "keep",
+    }
 
 
 def test_phase3_validate_patchtst_trial_config_rejects_patch_len_above_lookback() -> None:

@@ -17,6 +17,29 @@ PHASE3_ACTIVE_STATE_INDEX = "runtime/state/phase3/CURRENT_POINTERS.json"
 PROMOTED_ROOT = "artifacts/promoted"
 PROMOTED_POINTERS_INDEX = "artifacts/promoted/CURRENT_POINTERS.json"
 PROMOTED_CURRENT_INDEX = "artifacts/promoted/CURRENT_PROMOTED.json"
+SEMANTIC_ROOT_ANCHORS = frozenset(
+    {
+        "analysis",
+        "artifacts",
+        "baseline_models",
+        "best_models",
+        "conf",
+        "experiments",
+        "reports",
+        "runs",
+        "runtime",
+    },
+)
+PATHISH_SUFFIXES = (
+    ".json",
+    ".pt",
+    ".pth",
+    ".parquet",
+    ".csv",
+    ".yaml",
+    ".yml",
+    ".txt",
+)
 
 
 def _utc_now() -> str:
@@ -30,16 +53,123 @@ def _resolve_project_path(project_root: Path, raw_path: str) -> Path:
     return path
 
 
+def _is_under(parent: Path, child: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _iter_absolute_path_values(payload: Any) -> list[Path]:
+    resolved: list[Path] = []
+
+    def _walk(value: Any) -> None:
+        if value in (None, ""):
+            return
+        if isinstance(value, Path):
+            if value.is_absolute():
+                resolved.append(value)
+            return
+        if isinstance(value, str):
+            candidate = Path(value)
+            if candidate.is_absolute():
+                resolved.append(candidate)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                _walk(item)
+            return
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                _walk(item)
+
+    _walk(payload)
+    return resolved
+
+
+def _candidate_root(path: Path) -> Path:
+    resolved = path.resolve()
+    candidate = resolved.parent if resolved.suffix else resolved
+    parts = candidate.parts
+    for idx, part in enumerate(parts):
+        if idx > 0 and part in SEMANTIC_ROOT_ANCHORS:
+            return Path(*parts[:idx])
+    return candidate
+
+
+def _resolve_semantic_root(project_root: Path, *payloads: Any) -> Path:
+    repo_root = project_root.resolve()
+    external_roots: list[Path] = []
+    for payload in payloads:
+        for path in _iter_absolute_path_values(payload):
+            relocated = _relocate_to_project_root(project_root, path)
+            if relocated is not None and _is_under(repo_root, relocated):
+                continue
+            candidate_root = _candidate_root(path)
+            if not _is_under(repo_root, candidate_root):
+                external_roots.append(candidate_root)
+
+    if not external_roots:
+        return project_root
+
+    common_root = Path(os.path.commonpath([str(path) for path in external_roots]))
+    return common_root
+
+
+def _relocate_to_project_root(project_root: Path, path: Path) -> Path | None:
+    project_root_resolved = project_root.resolve()
+    path_resolved = path.resolve()
+    if _is_under(project_root_resolved, path_resolved):
+        return path_resolved
+
+    project_name = project_root_resolved.name
+    parts = path_resolved.parts
+    for idx, part in enumerate(parts):
+        if part != project_name:
+            continue
+        candidate = project_root_resolved.joinpath(*parts[idx + 1 :])
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _looks_like_path_text(value: str) -> bool:
+    text = value.strip()
+    if not text:
+        return False
+    if "/" in text or "\\" in text:
+        return True
+    return text.lower().endswith(PATHISH_SUFFIXES)
+
+
 def _to_repo_relative(project_root: Path, raw_path: Any) -> str | None:
     if raw_path in (None, ""):
         return None
     path = Path(str(raw_path))
     if not path.is_absolute():
         return str(path)
-    try:
-        return str(path.resolve().relative_to(project_root.resolve()))
-    except Exception:
+    relocated = _relocate_to_project_root(project_root, path)
+    if relocated is None:
         return str(path)
+    return str(relocated.relative_to(project_root.resolve()))
+
+
+def _normalize_payload_paths(project_root: Path, payload: Any) -> Any:
+    if isinstance(payload, Path):
+        return _to_repo_relative(project_root, payload)
+    if isinstance(payload, str):
+        if not _looks_like_path_text(payload):
+            return payload
+        normalized = _to_repo_relative(project_root, payload)
+        return payload if normalized is None else normalized
+    if isinstance(payload, dict):
+        return {key: _normalize_payload_paths(project_root, value) for key, value in payload.items()}
+    if isinstance(payload, list):
+        return [_normalize_payload_paths(project_root, value) for value in payload]
+    if isinstance(payload, tuple):
+        return tuple(_normalize_payload_paths(project_root, value) for value in payload)
+    return payload
 
 
 def _sha256_file(path: Path) -> str | None:
@@ -93,16 +223,18 @@ def write_phase3_active_baseline_state(
     payload: dict[str, Any],
     compatibility_legacy_copy: bool = True,
 ) -> dict[str, Path]:
-    ensure_semantic_roots(project_root)
+    semantic_root = _resolve_semantic_root(project_root, payload)
+    ensure_semantic_roots(semantic_root)
+    normalized_payload = _normalize_payload_paths(semantic_root, payload)
 
-    canonical_path = _resolve_project_path(project_root, PHASE3_ACTIVE_STATE_CANONICAL)
-    legacy_path = _resolve_project_path(project_root, PHASE3_ACTIVE_STATE_LEGACY)
-    pointer_path = _resolve_project_path(project_root, PHASE3_ACTIVE_STATE_POINTER)
-    index_path = _resolve_project_path(project_root, PHASE3_ACTIVE_STATE_INDEX)
+    canonical_path = _resolve_project_path(semantic_root, PHASE3_ACTIVE_STATE_CANONICAL)
+    legacy_path = _resolve_project_path(semantic_root, PHASE3_ACTIVE_STATE_LEGACY)
+    pointer_path = _resolve_project_path(semantic_root, PHASE3_ACTIVE_STATE_POINTER)
+    index_path = _resolve_project_path(semantic_root, PHASE3_ACTIVE_STATE_INDEX)
 
-    _write_json_atomic(canonical_path, payload)
+    _write_json_atomic(canonical_path, normalized_payload)
     if compatibility_legacy_copy:
-        _write_json_atomic(legacy_path, payload)
+        _write_json_atomic(legacy_path, normalized_payload)
 
     pointer_payload = {
         "schema_version": 2,
@@ -120,14 +252,14 @@ def write_phase3_active_baseline_state(
         "canonical_state_authoritative": True,
         "legacy_payload_authoritative": False,
         "payload_summary": {
-            "generated_at_utc": payload.get("generated_at_utc"),
-            "manifest_run_id": dict(payload.get("manifest", {})).get("run_id"),
-            "manifest_model_signature": dict(payload.get("manifest", {})).get("model_signature"),
-            "manifest_run_mode": dict(payload.get("manifest", {})).get("run_mode"),
-            "selected_models_count": len(payload.get("selected_models", []) or []),
+            "generated_at_utc": normalized_payload.get("generated_at_utc"),
+            "manifest_run_id": dict(normalized_payload.get("manifest", {})).get("run_id"),
+            "manifest_model_signature": dict(normalized_payload.get("manifest", {})).get("model_signature"),
+            "manifest_run_mode": dict(normalized_payload.get("manifest", {})).get("run_mode"),
+            "selected_models_count": len(normalized_payload.get("selected_models", []) or []),
         },
         "source_lineage": {
-            "source_baseline_report": _to_repo_relative(project_root, payload.get("source_baseline_report")),
+            "source_baseline_report": normalized_payload.get("source_baseline_report"),
         },
         "transition_notes": [
             "runtime/state/phase3/baseline_report_active.json is now the canonical live state file.",
@@ -171,11 +303,20 @@ def sync_promoted_artifact_metadata(
     notes: list[str],
     extra_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Path]:
-    ensure_semantic_roots(project_root)
+    semantic_root = _resolve_semantic_root(
+        project_root,
+        canonical_report_path,
+        legacy_payload_root,
+        source_lineage,
+        extra_metadata,
+    )
+    ensure_semantic_roots(semantic_root)
 
-    current_dir = _resolve_project_path(project_root, f"{PROMOTED_ROOT}/{category}/current")
+    current_dir = _resolve_project_path(semantic_root, f"{PROMOTED_ROOT}/{category}/current")
     current_dir.mkdir(parents=True, exist_ok=True)
-    canonical_report = _resolve_project_path(project_root, canonical_report_path)
+    canonical_report = _resolve_project_path(semantic_root, canonical_report_path)
+    normalized_source_lineage = _normalize_payload_paths(semantic_root, source_lineage)
+    normalized_extra_metadata = _normalize_payload_paths(semantic_root, extra_metadata) if extra_metadata else None
 
     metadata_payload: dict[str, Any] = {
         "schema_version": 2,
@@ -185,19 +326,16 @@ def sync_promoted_artifact_metadata(
         "metadata_status": "canonical_metadata_live_legacy_payloads_retained",
         "updated_at_utc": _utc_now(),
         "category": category,
-        "canonical_report_path": _to_repo_relative(project_root, canonical_report_path),
+        "canonical_report_path": _to_repo_relative(semantic_root, canonical_report_path),
         "canonical_report_sha256": _sha256_file(canonical_report),
-        "legacy_payload_root": _to_repo_relative(project_root, legacy_payload_root),
+        "legacy_payload_root": _to_repo_relative(semantic_root, legacy_payload_root),
         "legacy_payload_authoritative": True,
         "payload_summary": payload_summary,
-        "source_lineage": {
-            key: _to_repo_relative(project_root, value) if isinstance(value, (str, Path)) else value
-            for key, value in source_lineage.items()
-        },
+        "source_lineage": normalized_source_lineage,
         "notes": list(notes),
     }
-    if extra_metadata:
-        metadata_payload.update(extra_metadata)
+    if normalized_extra_metadata:
+        metadata_payload.update(normalized_extra_metadata)
 
     pointer_payload = {
         "schema_version": 2,
@@ -222,8 +360,8 @@ def sync_promoted_artifact_metadata(
     _write_json_atomic(metadata_path, metadata_payload)
     _write_json_atomic(pointer_path, pointer_payload)
 
-    pointer_index_path = _resolve_project_path(project_root, PROMOTED_POINTERS_INDEX)
-    current_index_path = _resolve_project_path(project_root, PROMOTED_CURRENT_INDEX)
+    pointer_index_path = _resolve_project_path(semantic_root, PROMOTED_POINTERS_INDEX)
+    current_index_path = _resolve_project_path(semantic_root, PROMOTED_CURRENT_INDEX)
     existing_index = _read_json(current_index_path)
     entries: list[dict[str, Any]] = []
     if isinstance(existing_index, dict):
@@ -264,13 +402,15 @@ def write_experiment_phase_index(
     phase: str,
     payload: dict[str, Any],
 ) -> Path:
-    ensure_semantic_roots(project_root)
-    index_path = _resolve_project_path(project_root, f"experiments/{phase}/CURRENT.json")
+    semantic_root = _resolve_semantic_root(project_root, payload)
+    ensure_semantic_roots(semantic_root)
+    index_path = _resolve_project_path(semantic_root, f"experiments/{phase}/CURRENT.json")
+    normalized_payload = _normalize_payload_paths(semantic_root, payload)
     wrapped_payload = {
         "schema_version": 1,
         "phase": phase,
         "updated_at_utc": _utc_now(),
-        **payload,
+        **normalized_payload,
     }
     _write_json_atomic(index_path, wrapped_payload)
     return index_path
@@ -283,14 +423,16 @@ def write_experiment_run_metadata(
     run_id: str,
     payload: dict[str, Any],
 ) -> Path:
-    ensure_semantic_roots(project_root)
-    metadata_path = _resolve_project_path(project_root, f"experiments/{phase}/runs/{run_id}/metadata.json")
+    semantic_root = _resolve_semantic_root(project_root, payload)
+    ensure_semantic_roots(semantic_root)
+    metadata_path = _resolve_project_path(semantic_root, f"experiments/{phase}/runs/{run_id}/metadata.json")
+    normalized_payload = _normalize_payload_paths(semantic_root, payload)
     wrapped_payload = {
         "schema_version": 1,
         "phase": phase,
         "run_id": str(run_id),
         "updated_at_utc": _utc_now(),
-        **payload,
+        **normalized_payload,
     }
     _write_json_atomic(metadata_path, wrapped_payload)
     return metadata_path

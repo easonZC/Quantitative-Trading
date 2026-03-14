@@ -169,8 +169,8 @@
   - 为正式 Phase3-1 选择更快、更稳的 SB3 运行配置，再单独评估 diffusion。
   - 基准均走真实 Phase3-1 trial 核心路径，但先裁到 `fold_1` / `fold_1~2` 做效率测试。
 - 基准脚本：
-  - 单 trial：`scripts/benchmark_phase3_sb3_efficiency.py`
-  - trial 并发：`scripts/benchmark_phase3_sb3_parallel.py`
+  - 单 trial：`scripts/experiments/benchmark_phase3_sb3_efficiency.py`
+  - trial 并发：`scripts/experiments/benchmark_phase3_sb3_parallel.py`
 
 ### 10.1 单 trial：`dummy` / `subproc` 与 `n_envs`
 - 测试对象：
@@ -228,9 +228,9 @@
 
 ### 10.3 Diffusion-QL：单 trial 优先吃满 GPU，不建议再做 trial 并发
 - 基准脚本：
-  - 单 trial：`scripts/benchmark_phase3_diffusion_efficiency.py`
-  - trial 并发：`scripts/benchmark_phase3_diffusion_parallel.py`
-  - 资源监控：`scripts/monitor_resources.py`
+  - 单 trial：`scripts/experiments/benchmark_phase3_diffusion_efficiency.py`
+  - trial 并发：`scripts/experiments/benchmark_phase3_diffusion_parallel.py`
+  - 资源监控：`scripts/maintenance/monitor_resources.py`
 - 测试对象：
   - `Mamba-DeepSets-EntmaxHard` + `diffusion_ql`
   - `fold_1`

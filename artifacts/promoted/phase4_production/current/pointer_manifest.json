@@ -4,21 +4,21 @@
   "canonical_role": "phase4_production_current",
   "canonical_layer": "artifacts/promoted",
   "canonical_layer_status": "canonical_metadata_live_legacy_payloads_retained",
-  "updated_at_utc": "2026-03-13T06:26:01.808085+00:00",
+  "updated_at_utc": "2026-03-14T00:45:32.196385+00:00",
   "canonical_pointer_path": "artifacts/promoted/phase4_production/current/pointer_manifest.json",
-  "canonical_report_path": "/tmp/pytest-of-root/pytest-110/test_phase4_production_report_0/reports/20260313-062601/production_report.json",
-  "canonical_report_sha256": "9d3dfc7d10cc7defd78ad76734715a9d423b48bd9496a931ee5528a644c44022",
+  "canonical_report_path": "runs/reports/20260312-033116/production_report.json",
+  "canonical_report_sha256": "a0b469709a4641471a6d3504d354e591388903222655fe2b87d2e5612d206ab8",
   "canonical_metadata_path": "artifacts/promoted/phase4_production/current/metadata.json",
-  "legacy_payload_root": "/tmp/pytest-of-root/pytest-110/test_phase4_production_report_0/reports/20260313-062601",
+  "legacy_payload_root": "runs/reports/20260312-033116",
   "legacy_payload_authoritative": true,
   "payload_summary": {
-    "manifest_run_id": "20260313-062601",
+    "manifest_run_id": "20260312-033116",
     "manifest_model_signature": "phase4_production_report_real",
     "manifest_run_mode": "REAL"
   },
   "source_lineage": {
-    "source_four_track_report": "/tmp/pytest-of-root/pytest-110/test_phase4_production_report_0/track_report.json",
-    "source_lean_ledger": "/tmp/pytest-of-root/pytest-110/test_phase4_production_report_0/lean_ledger.csv"
+    "source_four_track_report": "runs/reports/20260312-025222/track_report.json",
+    "source_lean_ledger": "runs/reports/20260312-025222/track_01_diffusion_r1_PatchTST_Attn_EntmaxHard_diffusion_ql/ledger/lean_ledger.parquet"
   },
   "notes": [
     "Canonical metadata now lives under artifacts/promoted/phase4_production/current/.",

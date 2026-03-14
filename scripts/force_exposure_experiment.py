@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+"""Compatibility wrapper. Prefer scripts/experiments/force_exposure_experiment.py."""
+
 import runpy
 from pathlib import Path
 

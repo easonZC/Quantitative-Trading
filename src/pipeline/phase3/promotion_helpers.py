@@ -5,8 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from src.pipeline.config_loading_helpers import _load_config
-from src.pipeline.model_runtime_helpers import _parse_variant_signature
+from src.pipeline.model_runtime_helpers import (
+    _normalize_algorithm_name,
+    _parse_variant_signature,
+)
 from src.pipeline.phase3.common_helpers import (
+    _as_list,
     _normalize_phase3_trial_status,
     _resolve_first_numeric,
 )
@@ -159,3 +163,85 @@ def _passes_promotion_hard_filters(
     if not violations:
         return True, None
     return False, f"{identifier}: {'; '.join(violations)}"
+
+
+def _parse_rl_candidate_group(
+    raw_group: Any,
+    *,
+    group_name: str,
+) -> list[dict[str, str]]:
+    entries = _as_list(raw_group)
+    if not entries:
+        raise ValueError(f"RL candidate group is empty: {group_name}")
+
+    parsed: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_entry in entries:
+        if isinstance(raw_entry, dict):
+            key_raw = raw_entry.get("key")
+            status_raw = raw_entry.get("status", "implemented")
+        else:
+            key_raw = raw_entry
+            status_raw = "implemented"
+        if key_raw is None:
+            raise ValueError(f"RL candidate entry missing key in group: {group_name}")
+
+        key = _normalize_algorithm_name(str(key_raw))
+        status = str(status_raw).strip().lower()
+        if not key:
+            raise ValueError(f"RL candidate key must be non-empty in group: {group_name}")
+        if not status:
+            raise ValueError(f"RL candidate status must be non-empty in group: {group_name}")
+        if key in seen:
+            continue
+        seen.add(key)
+        parsed.append({"key": key, "status": status})
+
+    if not parsed:
+        raise ValueError(f"No valid RL candidates parsed for group: {group_name}")
+    return parsed
+
+
+def _load_phase3_rl_candidates(auto_cfg: dict[str, Any]) -> dict[str, Any]:
+    candidate_config_path = str(auto_cfg.get("rl_candidates_path", "conf/exec/rl_candidates.yaml"))
+    candidate_cfg = _load_config(candidate_config_path)
+
+    diffusion_candidates = _parse_rl_candidate_group(
+        candidate_cfg.get("diffusion_candidates"),
+        group_name="diffusion_candidates",
+    )
+    non_diffusion_candidates = _parse_rl_candidate_group(
+        candidate_cfg.get("non_diffusion_candidates"),
+        group_name="non_diffusion_candidates",
+    )
+
+    enabled_statuses_raw = candidate_cfg.get("enabled_statuses", ["implemented"])
+    enabled_statuses = {
+        str(item).strip().lower()
+        for item in _as_list(enabled_statuses_raw)
+        if str(item).strip()
+    }
+    if not enabled_statuses:
+        raise ValueError("RL candidate config must define at least one enabled_statuses item.")
+
+    enabled_diffusion = [
+        item["key"] for item in diffusion_candidates if item["status"] in enabled_statuses
+    ]
+    enabled_non_diffusion = [
+        item["key"] for item in non_diffusion_candidates if item["status"] in enabled_statuses
+    ]
+    enabled_algorithms = enabled_diffusion + enabled_non_diffusion
+    if not enabled_algorithms:
+        raise RuntimeError(
+            "No Phase3 algorithms enabled by conf/exec/rl_candidates.yaml (check enabled_statuses).",
+        )
+
+    return {
+        "config_path": candidate_config_path,
+        "enabled_statuses": sorted(enabled_statuses),
+        "diffusion_candidates": diffusion_candidates,
+        "non_diffusion_candidates": non_diffusion_candidates,
+        "enabled_diffusion": enabled_diffusion,
+        "enabled_non_diffusion": enabled_non_diffusion,
+        "enabled_algorithms": enabled_algorithms,
+    }

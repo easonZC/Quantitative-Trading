@@ -14,18 +14,14 @@ REQUIRED_DIRS = [
     "src/models/fusion",
     "src/rl_agents",
     "src/backtest",
-    "src/utils",
     "conf",
     "conf/data",
     "conf/env",
     "conf/model",
     "conf/train",
-    "conf/bt",
     "conf/exec",
     "tests",
     "runs",
-    "runs/history",
-    "runs/loop_sessions",
 ]
 
 

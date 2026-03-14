@@ -4,12 +4,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-mkdir -p logs
+ACTIVE_LOG_DIR="runtime/logs/active"
+LEGACY_LOG_DIR="logs"
 
-PID_FILE="logs/phase3_final_optuna.pid"
-LOGPATH_FILE="logs/phase3_final_optuna.logpath"
+mkdir -p "$ACTIVE_LOG_DIR"
+
+PID_FILE="$ACTIVE_LOG_DIR/phase3_final_optuna.pid"
+LOGPATH_FILE="$ACTIVE_LOG_DIR/phase3_final_optuna.logpath"
 TIMESTAMP="$(date -u +%Y%m%d-%H%M%S)"
-LOG_PATH="logs/phase3_final_optuna_${TIMESTAMP}.log"
+LOG_PATH="$ACTIVE_LOG_DIR/phase3_final_optuna_${TIMESTAMP}.log"
 
 if [[ -f "$PID_FILE" ]]; then
   existing_pid="$(tr -d '[:space:]' < "$PID_FILE")"
@@ -31,5 +34,10 @@ worker_pid="$!"
 
 printf '%s\n' "$worker_pid" > "$PID_FILE"
 printf '%s\n' "$LOG_PATH" > "$LOGPATH_FILE"
+
+# Keep the old path family readable while maintenance scripts migrate.
+mkdir -p "$LEGACY_LOG_DIR"
+printf '%s\n' "$worker_pid" > "$LEGACY_LOG_DIR/phase3_final_optuna.pid"
+printf '%s\n' "$LOG_PATH" > "$LEGACY_LOG_DIR/phase3_final_optuna.logpath"
 
 printf 'PID=%s\nLOG=%s\n' "$worker_pid" "$LOG_PATH"

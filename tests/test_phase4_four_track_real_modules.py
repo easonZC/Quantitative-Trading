@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import src.train_impl as train_impl
 from src.pipeline.phase4_four_track_real_paths import (
     PHASE4_REAL_BLIND_END_DATE,
     PHASE4_REAL_BLIND_START_DATE,
+    PROJECT_ROOT,
     _canonicalize_model_ids,
     _sanitize_track_token,
 )
@@ -86,3 +88,7 @@ def test_phase4_result_types_construct() -> None:
 
     assert track.model_id == "m1"
     assert candidate.k_live == 8
+
+
+def test_phase4_four_track_paths_project_root_matches_repo_root() -> None:
+    assert PROJECT_ROOT == train_impl.PROJECT_ROOT

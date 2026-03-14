@@ -4,7 +4,7 @@
   "canonical_role": "phase4_paper_current",
   "canonical_layer": "artifacts/promoted",
   "canonical_layer_status": "canonical_metadata_live_legacy_payloads_retained",
-  "updated_at_utc": "2026-03-13T00:33:11.965225+00:00",
+  "updated_at_utc": "2026-03-14T00:45:32.193655+00:00",
   "canonical_pointer_path": "artifacts/promoted/phase4_paper/current/pointer_manifest.json",
   "canonical_report_path": "runs/paper_trading/20260312-182330/phase_b_paper_trading_report.json",
   "canonical_report_sha256": "24a830ba82a3a79d7ff49c7cdcd50213626181c7d7521fe3af3b45f4994becc9",
@@ -24,7 +24,7 @@
     "paper_track_report": "runs/paper_trading/20260312-182330/paper_track/track_report.json"
   },
   "notes": [
-    "Canonical metadata lives under artifacts/promoted/phase4_paper/current/.",
+    "Canonical metadata now lives under artifacts/promoted/phase4_paper/current/.",
     "The paper bundle remains under runs/paper_trading/ for compatibility."
   ]
 }

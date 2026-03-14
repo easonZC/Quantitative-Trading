@@ -130,7 +130,7 @@ This section records the additional REAL-mode performance changes made after the
   - Sets `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`.
   - Torch intra/inter-op thread cap is applied in subproc workers only.
   - Implementation: `src/train_impl.py` (`_configure_subproc_thread_cap`, `_build_sb3_vec_env`).
-  - Shell defaults were added in `scripts/run_real_pipeline.sh`.
+  - Shell defaults were added in `scripts/pipeline/run_real_pipeline.sh`.
 
 - Environment-side allocation pressure was reduced:
   - Reused buffers in action-to-target conversion path to avoid repeated temporary allocations each step.

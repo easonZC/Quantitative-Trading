@@ -32,6 +32,17 @@ venv.bak/
 backups/
 docs/Lean/
 
+# Non-canonical runtime state mirrors accidentally written under src/.
+/src/artifacts/promoted/
+/src/experiments/phase2/
+/src/experiments/phase3/
+/src/experiments/phase4/
+
+# Generated phase lineage history; CURRENT.json stays tracked.
+/experiments/phase2/runs/
+/experiments/phase3/runs/
+/experiments/phase4/runs/
+
 # Model / checkpoint artifacts
 *.pth
 *.pt

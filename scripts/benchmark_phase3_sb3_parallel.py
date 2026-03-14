@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+"""Compatibility wrapper. Prefer scripts/experiments/benchmark_phase3_sb3_parallel.py."""
+
 import runpy
 from pathlib import Path
 

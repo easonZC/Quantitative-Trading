@@ -56,6 +56,8 @@ These paths are easy to misuse during search or refactor work:
 - `runtime/state/phase3/baseline_report_active.json` is canonical live runtime state.
 - `conf/exec/baseline_report_phase3_active.json` remains a legacy compatibility copy.
 - `artifacts/promoted/` is canonical metadata.
+- top-level `experiments/phase*/` indices are canonical current-run metadata.
+- `src/artifacts/` and `src/experiments/` runtime mirrors are non-canonical generated noise and should not be treated as live state.
 - payload trees remain in `baseline_models/`, `best_models/`, and `runs/...` until a later migration wave.
 - top-level `scripts/*.py` and `scripts/*.sh` still work, but canonical implementations live under grouped `scripts/` subdirectories.
 

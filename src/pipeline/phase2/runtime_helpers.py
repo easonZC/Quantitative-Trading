@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from src.pipeline.common.kwargs_builders import _build_training_env_kwargs
 from src.pipeline.model_runtime_helpers import MatrixVariant
 from src.pipeline.phase4.runtime_helpers import (
     _build_env_kwargs,
@@ -46,8 +47,6 @@ def _build_phase2_trial_kwargs_bundle(
     tiny_paths: dict[str, Path],
     stage_name: str = "matrix_18_sac",
 ) -> Phase2TrialKwargsBundle:
-    from src import train_impl as _legacy
-
     topk = _resolve_execution_topk(variant.execution_mapping, env_cfg)
     fee_schedule = _build_fee_schedule_from_env_cfg(env_cfg)
     env_kwargs = _build_env_kwargs(
@@ -58,7 +57,7 @@ def _build_phase2_trial_kwargs_bundle(
         cash_scale=cash_scale,
         topk=topk,
     )
-    train_env_base_kwargs, random_reset_start, min_episode_steps = _legacy._build_training_env_kwargs(
+    train_env_base_kwargs, random_reset_start, min_episode_steps = _build_training_env_kwargs(
         env_kwargs=env_kwargs,
         rl_cfg=rl_cfg,
         stage_name=stage_name,

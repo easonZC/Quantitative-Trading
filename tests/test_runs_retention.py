@@ -101,3 +101,24 @@ def test_audit_run_retention_handles_flat_layout_and_interrupted_runs(tmp_path: 
     assert "runs/tmp" not in by_path
     assert by_path["runs/tmp/phase3_efficiency_20260308"].category == "disposable"
     assert by_path["runs/tmp/phase3_parallel_efficiency"].category == "disposable"
+
+
+def test_audit_run_retention_keeps_pinned_analysis_and_marks_disposable_roots(tmp_path: Path) -> None:
+    project_root = tmp_path
+
+    pinned_keep = project_root / "runs" / "analysis" / "paper_vs_truelean_20260312-185238"
+    pinned_keep.mkdir(parents=True, exist_ok=True)
+    (pinned_keep / "compare.json").write_text("{}", encoding="utf-8")
+
+    disposable_root_child = project_root / "runs" / "history" / "20260314-plain-history"
+    disposable_root_child.mkdir(parents=True, exist_ok=True)
+    (disposable_root_child / "run_manifest.json").write_text("{}", encoding="utf-8")
+
+    records = audit_run_retention(project_root)
+    by_path = {item.run_path: item for item in records}
+
+    assert by_path["runs/analysis/paper_vs_truelean_20260312-185238"].category == "baseline"
+    assert "pinned_keep" in by_path["runs/analysis/paper_vs_truelean_20260312-185238"].reason_flags
+
+    assert by_path["runs/history/20260314-plain-history"].category == "disposable"
+    assert "disposable_root" in by_path["runs/history/20260314-plain-history"].reason_flags

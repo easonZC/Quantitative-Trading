@@ -60,7 +60,7 @@ for ((i=1; i<=ITER_MAX; i++)); do
 
   # 3. 执行核心 (调用 autopush)
   set +e
-  ./scripts/codex_autopush.sh "$ENFORCED_TASK" 2>&1 | tee "${SESSION_DIR}/iter_${i}.log"
+  ./scripts/maintenance/codex_autopush.sh "$ENFORCED_TASK" 2>&1 | tee "${SESSION_DIR}/iter_${i}.log"
   rc=$?
   set -e
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+"""Compatibility wrapper. Prefer scripts/experiments/execution_tuning_true_lean_full.py."""
+
 import runpy
 from pathlib import Path
 

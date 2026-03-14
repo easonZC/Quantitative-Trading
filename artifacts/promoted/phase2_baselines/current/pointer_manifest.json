@@ -4,22 +4,22 @@
   "canonical_role": "phase2_baselines_current",
   "canonical_layer": "artifacts/promoted",
   "canonical_layer_status": "canonical_metadata_live_legacy_payloads_retained",
-  "updated_at_utc": "2026-03-13T20:12:08.425797+00:00",
+  "updated_at_utc": "2026-03-14T00:45:32.181644+00:00",
   "canonical_pointer_path": "artifacts/promoted/phase2_baselines/current/pointer_manifest.json",
-  "canonical_report_path": "/tmp/pytest-of-root/pytest-148/test_extract_baselines_archive0/baseline_models/baseline_report.json",
-  "canonical_report_sha256": "aee91cbac002bc8195d0a5754d687a9de6e25031cd459a668ab3e32f1c5b0e29",
+  "canonical_report_path": "baseline_models/baseline_report.json",
+  "canonical_report_sha256": "3189bb7713354051784ccf247ee041845e9f8b1af73a07a80791c771e4c68ce2",
   "canonical_metadata_path": "artifacts/promoted/phase2_baselines/current/metadata.json",
-  "legacy_payload_root": "/tmp/pytest-of-root/pytest-148/test_extract_baselines_archive0/baseline_models",
+  "legacy_payload_root": "baseline_models",
   "legacy_payload_authoritative": true,
   "payload_summary": {
-    "generated_at_utc": "2026-03-13T20:12:08.408179+00:00",
-    "manifest_run_id": "20260313-201208",
+    "generated_at_utc": "2026-03-05T11:53:02.497228+00:00",
+    "manifest_run_id": "20260305-115302",
     "manifest_model_signature": "phase3_extract_baseline_models",
     "manifest_run_mode": "REAL",
     "selected_models_count": 18
   },
   "source_lineage": {
-    "source_matrix_report": "/tmp/pytest-of-root/pytest-148/test_extract_baselines_archive0/runs/matrix/20260303-120000/matrix_report.json",
+    "source_matrix_report": "runs/matrix/20260305-084346/matrix_report.json",
     "phase3_active_state_path": "runtime/state/phase3/baseline_report_active.json"
   },
   "notes": [

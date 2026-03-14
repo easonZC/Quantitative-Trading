@@ -8,17 +8,35 @@ import json
 from pathlib import Path
 from typing import Any
 
+from src.artifact_resolver import resolve_phase3_active_baseline_report_path
 from src import train_impl as _legacy
 from src.canonical_layers import write_experiment_phase_index, write_experiment_run_metadata
 from src.metrics.scoring import RANKING_DIRECTION
-from src.pipeline.model_runtime_helpers import MatrixVariant
+from src.pipeline.config_loading_helpers import MODEL_ALIGNMENT_CONFIG_PATH
+from src.pipeline.model_runtime_helpers import (
+    MatrixVariant,
+    _is_diffusion_algorithm,
+    _normalize_algorithm_name,
+    _parse_variant_signature,
+)
 from src.pipeline.phase3.common_helpers import (
+    _as_list,
     _assert_real_k_train_locked_to_15,
+    _load_json_payload,
     _phase3_trial_spec_path,
     _phase3_trial_state_path,
     _resolve_validation_folds as _phase23_resolve_validation_folds,
+    _serialize_optional_path,
+    _to_optional_float,
+    _to_optional_int,
+    _to_optional_str,
 )
-from src.pipeline.phase3.promotion_helpers import _phase3_default_scale_center_payload
+from src.pipeline.phase3.config_builders import _build_phase3_trial_runtime_configs
+from src.pipeline.phase3.promotion_helpers import (
+    _load_phase3_rl_candidates,
+    _phase3_default_scale_center_payload,
+    _select_baselines_with_temporal_family_coverage,
+)
 from src.pipeline.phase3.report_payloads import (
     build_phase3_auto_iteration_best_overall_payload as _build_phase3_auto_iteration_best_overall_payload,
     build_phase3_auto_iteration_champion_row_payload as _build_phase3_auto_iteration_champion_row_payload,
@@ -30,6 +48,18 @@ from src.pipeline.phase3.scale_payloads import (
     _build_phase3_pinned_scale_summary,
     _build_phase3_scale_probe_summary,
 )
+from src.pipeline.phase3.structural_helpers import _phase3_format_patchtst_validation_message
+from src.pipeline.phase3.trial_state_helpers import (
+    _ensure_phase3_trial_state,
+    _load_phase3_trial_state_lookup,
+    _load_phase3_trial_summary,
+    _update_phase3_trial_state,
+)
+from src.pipeline.phase3.types import (
+    AutoIterationTrialResult,
+    Phase3TrialSummary,
+    STRUCTURAL_ALGORITHM_OFFSETS,
+)
 from src.pipeline.phase4.runtime_helpers import (
     _build_run_manifest,
     _resolve_bool_flag,
@@ -37,19 +67,15 @@ from src.pipeline.phase4.runtime_helpers import (
     _set_seed,
 )
 
-# Transitional dependency aliases: orchestration is canonical here, while many helper
-# utilities still live in `src.train_impl` and can migrate independently later.
-AutoIterationTrialResult = _legacy.AutoIterationTrialResult
-MODEL_ALIGNMENT_CONFIG_PATH = _legacy.MODEL_ALIGNMENT_CONFIG_PATH
+# Transitional dependency aliases: orchestration is canonical here, shared
+# types/constants now live in dedicated modules, while many helpers still live
+# in `src.train_impl` and can migrate independently later.
 PROJECT_ROOT = _legacy.PROJECT_ROOT
-Phase3TrialSummary = _legacy.Phase3TrialSummary
-STRUCTURAL_ALGORITHM_OFFSETS = _legacy.STRUCTURAL_ALGORITHM_OFFSETS
 _apply_phase3_diffusion_rl_repair_overrides = _legacy._apply_phase3_diffusion_rl_repair_overrides
 _apply_phase3_diffusion_schedule_state_to_trial_states = _legacy._apply_phase3_diffusion_schedule_state_to_trial_states
 _apply_phase3_stage1_diffusion_guard = _legacy._apply_phase3_stage1_diffusion_guard
 _apply_soft_scores_to_auto_iteration_trials = _legacy._apply_soft_scores_to_auto_iteration_trials
 _apply_structural_overrides = _legacy._apply_structural_overrides
-_as_list = _legacy._as_list
 _assert_execution_constraints_for_real_promotion = _legacy._assert_execution_constraints_for_real_promotion
 _assert_phase3_friction_search_disabled = _legacy._assert_phase3_friction_search_disabled
 _build_mixer_trial_space = _legacy._build_mixer_trial_space
@@ -59,29 +85,19 @@ _build_phase3_trial_key = _legacy._build_phase3_trial_key
 _build_report_runtime_metadata = _legacy._build_report_runtime_metadata
 _build_temporal_trial_space = _legacy._build_temporal_trial_space
 _enforce_phase3_alignment_gate = _legacy._enforce_phase3_alignment_gate
-_ensure_phase3_trial_state = _legacy._ensure_phase3_trial_state
 _execute_phase3_algorithm_group_calls = _legacy._execute_phase3_algorithm_group_calls
 _hard_filter_rule_payload = _legacy._hard_filter_rule_payload
 _infer_temporal_output_dim = _legacy._infer_temporal_output_dim
-_is_diffusion_algorithm = _legacy._is_diffusion_algorithm
-_load_json_payload = _legacy._load_json_payload
 _load_model_alignment_registry = _legacy._load_model_alignment_registry
 _load_or_create_phase3_stage1_structural_specs = _legacy._load_or_create_phase3_stage1_structural_specs
 _load_phase3_existing_diffusion_schedule_snapshot = _legacy._load_phase3_existing_diffusion_schedule_snapshot
-_load_phase3_rl_candidates = _legacy._load_phase3_rl_candidates
-_load_phase3_trial_state_lookup = _legacy._load_phase3_trial_state_lookup
-_load_phase3_trial_summary = _legacy._load_phase3_trial_summary
 _load_promotion_hard_filters = _legacy._load_promotion_hard_filters
 _log_phase3_pinned_scale = _legacy._log_phase3_pinned_scale
-_normalize_algorithm_name = _legacy._normalize_algorithm_name
-_parse_variant_signature = _legacy._parse_variant_signature
-_phase3_format_patchtst_validation_message = _legacy._phase3_format_patchtst_validation_message
 _phase3_repair_patchtst_trial_config = _legacy._phase3_repair_patchtst_trial_config
 _phase3_soft_score_payload = _legacy._phase3_soft_score_payload
 _phase3_trial_dir = _legacy._phase3_trial_dir
 _phase3_trial_sort_key = _legacy._phase3_trial_sort_key
 _prepare_phase3_diffusion_repair_resume = _legacy._prepare_phase3_diffusion_repair_resume
-_resolve_baseline_report_path = _legacy._resolve_baseline_report_path
 _resolve_phase3_diffusion_gpu_dispatch = _legacy._resolve_phase3_diffusion_gpu_dispatch
 _resolve_phase3_diffusion_progressive_spec_schedule = _legacy._resolve_phase3_diffusion_progressive_spec_schedule
 _resolve_phase3_diffusion_repair_config = _legacy._resolve_phase3_diffusion_repair_config
@@ -97,12 +113,6 @@ _resolve_phase3_top2_rule = _legacy._resolve_phase3_top2_rule
 _resolve_phase3_trial_artifact_policy = _legacy._resolve_phase3_trial_artifact_policy
 _resolve_phase3_trial_parallel = _legacy._resolve_phase3_trial_parallel
 _resolve_soft_score_weights = _legacy._resolve_soft_score_weights
-_select_baselines_with_temporal_family_coverage = _legacy._select_baselines_with_temporal_family_coverage
-_serialize_optional_path = _legacy._serialize_optional_path
-_to_optional_float = _legacy._to_optional_float
-_to_optional_int = _legacy._to_optional_int
-_to_optional_str = _legacy._to_optional_str
-_update_phase3_trial_state = _legacy._update_phase3_trial_state
 _validate_diffusion_algorithm_mode = _legacy._validate_diffusion_algorithm_mode
 _with_report_identity = _legacy._with_report_identity
 _write_json_atomic = _legacy._write_json_atomic
@@ -122,6 +132,13 @@ def _resolve_validation_folds(
         runtime_mode=runtime_mode,
         stage_name=stage_name,
         project_root=PROJECT_ROOT,
+    )
+
+
+def _resolve_baseline_report_path(auto_cfg: dict[str, Any]) -> Path:
+    return resolve_phase3_active_baseline_report_path(
+        PROJECT_ROOT,
+        auto_cfg.get("baseline_report_path"),
     )
 
 def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> None:
@@ -880,10 +897,8 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
             logit_scale = float(mapping_cfg["logit_scale"])
             cash_scale = float(mapping_cfg["cash_scale"])
             topk_value = _to_optional_int(mapping_cfg.get("topk"))
-            trial_env_cfg = copy.deepcopy(env_cfg)
             spec_env_cfg = dict(spec.get("env", {}))
             trial_lookback = int(spec_env_cfg.get("lookback", env_cfg.get("lookback", 8)))
-            trial_env_cfg["lookback"] = int(trial_lookback)
             baseline_index = int(spec.get("baseline_index", 0))
             baseline_payload = copy.deepcopy(selected_baseline_lookup.get(baseline_index, {}))
             base_temporal_override = copy.deepcopy(dict(spec["temporal"]))
@@ -933,11 +948,19 @@ def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> N
                     algorithm=str(algorithm),
                     repair_override=repair_override,
                 )
-                trial_model_cfg = _apply_structural_overrides(
-                    base_model_cfg=model_cfg,
+                trial_lookback_env_cfg = copy.deepcopy(env_cfg)
+                trial_lookback_env_cfg["lookback"] = int(trial_lookback)
+                trial_model_cfg, trial_env_cfg, effective_rl_cfg = _build_phase3_trial_runtime_configs(
                     variant=variant,
+                    algorithm=str(algorithm),
+                    base_env_cfg=trial_lookback_env_cfg,
+                    base_model_cfg=model_cfg,
+                    base_rl_cfg=effective_rl_cfg,
                     temporal_override=effective_temporal_override,
                     mixer_override=base_mixer_override,
+                    env_overrides=None,
+                    rl_overrides=None,
+                    apply_structural_overrides_fn=_apply_structural_overrides,
                 )
                 if (
                     algorithm_group == "diffusion"

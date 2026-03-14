@@ -58,6 +58,24 @@ Canonical script implementations now live under grouped paths:
 
 Top-level `scripts/*.py` and `scripts/*.sh` are compatibility wrappers. They still work, but they are no longer the preferred implementation location.
 
+For the current canonical mapping, see `scripts/README.md`.
+
+## Surface Boundaries
+
+Use this rule of thumb when navigating the repo:
+
+| Surface | Meaning |
+| --- | --- |
+| `src/runners/` | stable public runner names resolved by `src/train.py` |
+| `src/pipeline/` | reusable orchestration logic that runners call |
+| `scripts/pipeline/` | operator entry scripts for running or smoke-testing the pipeline |
+| `scripts/maintenance/` | audit, refresh, retention, and repair utilities |
+| `scripts/experiments/` | experiment-driving scripts and focused analysis helpers |
+| `experiments/phase*/` | small tracked lineage pointers and run indexes |
+| `runs/**` | large run payloads, reports, and historical outputs |
+| `artifacts/promoted/` | canonical promoted artifact metadata |
+| `runtime/state/phase3/` | canonical active Phase 3 runtime state |
+
 ## Canonical Metadata Sidecars
 
 The pipeline now writes lightweight semantic metadata alongside legacy payloads:
@@ -68,6 +86,13 @@ The pipeline now writes lightweight semantic metadata alongside legacy payloads:
 
 These canonical metadata layers do not replace legacy payload roots yet; they make lineage and promotion state explicit.
 
+## CURRENT.json Semantics
+
+- `experiments/phase2/CURRENT.json`, `experiments/phase3/CURRENT.json`, and `experiments/phase4/CURRENT.json` are tracked pointer files.
+- Their timestamps can move when the tracked live-state surface is refreshed from existing canonical payload roots.
+- A newer `updated_at_utc` in those files does not by itself mean Phase 2, 3, or 4 was rerun.
+- For review rules and refresh commands, see `docs/LIVE_STATE_GIT_POLICY.md`.
+
 ## Reading Order
 
 For a new engineer, read in this order:
@@ -77,3 +102,5 @@ For a new engineer, read in this order:
 3. `ARTIFACTS.md`
 4. `ARCHITECTURE.md`
 5. `docs/LEAN_GUIDE.md` if the task involves LEAN integration
+
+Point-in-time audits and migration/status snapshots are archived under `docs/archive/status/`.

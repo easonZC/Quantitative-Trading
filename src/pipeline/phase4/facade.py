@@ -39,10 +39,10 @@ from src.pipeline.phase4.friction_payloads import (
     build_phase4_friction_real_report_payload as _payload_build_phase4_friction_real_report_payload,
     build_phase4_friction_report_payload as _payload_build_phase4_friction_report_payload,
 )
-from src.pipeline.phase4.payloads import (
-    build_phase4_paper_instructions as _payload_build_phase4_paper_instructions,
-    build_phase4_paper_lean_runtime_payload as _payload_build_phase4_paper_lean_runtime_payload,
-    build_phase4_paper_report_payload as _payload_build_phase4_paper_report_payload,
+from src.pipeline.phase4.paper_trading import (
+    build_phase4_paper_instructions as _paper_build_phase4_paper_instructions,
+    build_phase4_paper_lean_runtime_payload as _paper_build_phase4_paper_lean_runtime_payload,
+    build_phase4_paper_report_payload as _paper_build_phase4_paper_report_payload,
 )
 from src.pipeline.phase4.paths import (
     canonicalize_model_ids as _phase4_canonicalize_model_ids,
@@ -89,7 +89,7 @@ from src.pipeline.phase4.tracking_payloads import (
     build_phase4_track_report_payload as _payload_build_phase4_track_report_payload,
 )
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 def _resolve_friction_report_path(input_cfg: dict[str, Any]) -> Path:
     return _phase4_resolve_friction_report_path(PROJECT_ROOT, input_cfg)
@@ -161,7 +161,7 @@ def _build_phase4_paper_lean_runtime_payload(
     execution_mode: str,
     exec_mode: str,
 ) -> dict[str, Any]:
-    return _payload_build_phase4_paper_lean_runtime_payload(
+    return _paper_build_phase4_paper_lean_runtime_payload(
         lean_root=lean_root,
         launcher_config=launcher_config,
         launcher_config_exists=launcher_config_exists,
@@ -188,7 +188,7 @@ def _build_phase4_paper_report_payload(
     track_report_path: str,
     lean_runtime: dict[str, Any],
 ) -> dict[str, Any]:
-    return _payload_build_phase4_paper_report_payload(
+    return _paper_build_phase4_paper_report_payload(
         manifest=manifest,
         dry_run=dry_run,
         phase_b_price_table=phase_b_price_table,
@@ -211,7 +211,7 @@ def _build_phase4_paper_instructions(
     model_id: str,
     k_live: int,
 ) -> str:
-    return _payload_build_phase4_paper_instructions(
+    return _paper_build_phase4_paper_instructions(
         execution_mode=execution_mode,
         lean_exec_mode=lean_exec_mode,
         model_id=model_id,

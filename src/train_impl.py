@@ -90,7 +90,7 @@ from src.pipeline.phase4.facade import (
     build_period_return_comparison,
     parse_lean_chart_series,
 )
-from src.pipeline.phase4.four_track_real_paths import (
+from src.pipeline.phase4.four_track_final_real import (
     PHASE4_REAL_BLIND_END_DATE,
     PHASE4_REAL_BLIND_START_DATE,
     _canonicalize_model_ids,
@@ -100,7 +100,7 @@ from src.pipeline.phase4.four_track_real_paths import (
     _resolve_friction_report_path,
     _sanitize_track_token,
 )
-from src.pipeline.phase4.four_track_real_reporting import (
+from src.pipeline.phase4.four_track_final_real import (
     _build_phase4_final_lock_payload,
     _build_phase4_four_track_blind_artifacts,
     _build_phase4_four_track_real_rank_rows,
@@ -152,6 +152,7 @@ from src.pipeline.phase2.trial_tasks import (
     _log_matrix_trial_done as _phase2_log_matrix_trial_done,
     _run_matrix_trial_tasks as _phase2_run_matrix_trial_tasks,
 )
+from src.pipeline.config_loading_helpers import MODEL_ALIGNMENT_CONFIG_PATH
 from src.pipeline.phase3.common_helpers import (
     _build_metrics_payload_from_folds,
     _resolve_validation_folds as _phase23_resolve_validation_folds,
@@ -169,6 +170,30 @@ from src.pipeline.phase3.report_payloads import (
     build_phase3_final_optuna_finalist_row_payload as _build_phase3_final_optuna_finalist_row_payload,
     build_phase3_final_optuna_report_payload as _build_phase3_final_optuna_report_payload,
     build_phase3_final_optuna_trial_row_payload as _build_phase3_final_optuna_trial_row_payload,
+)
+from src.pipeline.phase3.final_optuna_failure_helpers import (
+    _classify_phase3_failure as _classify_phase3_failure_impl,
+    _phase3_build_final_optuna_failure_record as _phase3_build_final_optuna_failure_record_impl,
+)
+from src.pipeline.phase3.final_optuna_state_helpers import (
+    _normalize_final_optuna_trial_summary_payload,
+)
+from src.pipeline.phase3.trial_state_helpers import (
+    _ensure_phase3_trial_state,
+    _load_phase3_trial_state_lookup,
+    _load_phase3_trial_summary,
+    _update_phase3_trial_state,
+)
+from src.pipeline.phase3.types import (
+    AutoIterationTrialResult,
+    FinalOptunaTrialResult,
+    FinalistCandidate,
+    PHASE3_FINAL_OPTUNA_HARD_FILTER_OBJECTIVE_PENALTY,
+    PHASE3_FINAL_OPTUNA_LEGACY_STUDY_NAMESPACE,
+    PHASE3_FINAL_OPTUNA_MIN_PRUNE_FOLDS,
+    PHASE3_FINAL_OPTUNA_STUDY_NAMESPACE,
+    Phase3TrialSummary,
+    STRUCTURAL_ALGORITHM_OFFSETS,
 )
 from src.pipeline.promotion_payloads import (
     build_phase2_baseline_promotion_record as _build_phase2_baseline_promotion_record,
@@ -234,16 +259,6 @@ RL_AGENT_REGISTRY: dict[str, str] = {
     "diffusion_bc_proxy": "diffusion_bc_proxy",
 }
 
-STRUCTURAL_ALGORITHM_OFFSETS: dict[str, int] = {
-    "sac": 1,
-    "ppo": 2,
-    "diffusion_ql": 3,
-    "dtql": 4,
-    "idql": 5,
-    "diffusion_bc_proxy": 6,
-    "idql_mid": 7,
-}
-
 DIFFUSION_ALGORITHM_KEYS: set[str] = {
     "diffusion_q1",
     "diffusion_ql",
@@ -264,11 +279,6 @@ SMOKE_ONLY_DIFFUSION_ALGORITHM_KEYS: set[str] = {
 PHASE3_TOP_K_DIFFUSION = 2
 PHASE3_TOP_K_NON_DIFFUSION = 2
 PHASE3_MIN_DIFFUSION = 1
-PHASE3_FINAL_OPTUNA_MIN_PRUNE_FOLDS = 2
-PHASE3_FINAL_OPTUNA_HARD_FILTER_OBJECTIVE_PENALTY = 1_000_000.0
-PHASE3_FINAL_OPTUNA_STUDY_NAMESPACE = "static_search_space_v2"
-PHASE3_FINAL_OPTUNA_LEGACY_STUDY_NAMESPACE = "dynamic_search_space_v1"
-MODEL_ALIGNMENT_CONFIG_PATH = PROJECT_ROOT / "conf/model_alignment.yaml"
 DEFAULT_DATA_MODE = "rollout_dataset"
 DEFAULT_EVAL_PROTOCOL_ID = "v1"
 
@@ -596,17 +606,6 @@ def _serialize_optional_path(path_like: Path | str | None) -> str | None:
     return str(path_like)
 
 
-def _resolve_optional_existing_path(path_like: Any, *, base_dir: Path) -> Path | None:
-    if path_like in {None, ""}:
-        return None
-    path = Path(str(path_like))
-    if not path.is_absolute():
-        path = base_dir / path
-    if not path.exists():
-        return None
-    return path
-
-
 def _resolve_phase3_trial_artifact_policy(auto_cfg: dict[str, Any]) -> dict[str, Any]:
     stage_name = "Phase3 structural_auto_iteration"
     artifact_cfg = dict(auto_cfg.get("trial_artifacts", {}) or {})
@@ -641,161 +640,6 @@ def _resolve_phase3_trial_artifact_policy(auto_cfg: dict[str, Any]) -> dict[str,
     }
 
 
-def _phase3_trial_state_template(
-    *,
-    stage_name: str,
-    trial_key: str,
-    variant: MatrixVariant,
-    algorithm: str,
-    seed: int,
-    structural_id: int,
-    logit_scale: float,
-    cash_scale: float,
-    topk: int | None,
-    validation_folds: list[dict[str, str]],
-    run_dir: Path,
-    trial_spec_path: Path | None,
-    artifact_policy: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    resolved_artifact_policy = dict(artifact_policy or {})
-    deploy_after_trial = bool(resolved_artifact_policy.get("deploy_after_trial", True))
-    folds_payload = {
-        str(fold["fold_id"]): {
-            "fold_id": str(fold["fold_id"]),
-            "status": "pending",
-            "summary_path": str(_phase3_fold_summary_path(run_dir, str(fold["fold_id"]))),
-        }
-        for fold in validation_folds
-    }
-    return {
-        "manifest_version": 1,
-        "stage_name": str(stage_name),
-        "trial_key": str(trial_key),
-        "variant": variant.signature,
-        "algorithm": _normalize_algorithm_name(algorithm),
-        "group_key": f"{variant.signature}::{_normalize_algorithm_name(algorithm)}",
-        "seed": int(seed),
-        "structural_id": int(structural_id),
-        "logit_scale": float(logit_scale),
-        "cash_scale": float(cash_scale),
-        "topk": None if topk is None else int(topk),
-        "trial_dir": str(run_dir),
-        "trial_spec_path": None if trial_spec_path is None else str(trial_spec_path),
-        "trial_summary_path": str(_phase3_trial_summary_path(run_dir)),
-        "checkpoint_path": None,
-        "status": "pending",
-        "status_semantic": "pending",
-        "last_error": None,
-        "failure_type": None,
-        "failure_stage": None,
-        "failure_context": None,
-        "folds": folds_payload,
-        "artifact_policy": {
-            "mode": "deploy_after_trial" if deploy_after_trial else "screening_only",
-            "deploy_after_trial": bool(deploy_after_trial),
-            "checkpoint_expected": bool(deploy_after_trial),
-            "checkpoint_generated": False,
-        },
-        "deploy": {
-            "status": "pending" if deploy_after_trial else "skipped",
-            "required": bool(deploy_after_trial),
-            "checkpoint_path": None,
-        },
-        "progressive_schedule": {
-            "disposition": None,
-            "reason": None,
-            "status_semantic": "pending",
-            "group_key": f"{variant.signature}::{_normalize_algorithm_name(algorithm)}",
-            "stage_candidate": None,
-            "retryable_failure": False,
-        },
-        "retry": {
-            "max_auto_retries": 0,
-            "retry_count": 0,
-            "remaining_auto_retries": 0,
-            "last_attempt_index": 0,
-        },
-        "oom_fallback": {
-            "eligible": False,
-            "scope": None,
-            "applied": False,
-            "fallback_level": 0,
-            "max_auto_retries": 0,
-            "original_config": None,
-            "resolved_config": None,
-            "levels": [],
-            "history": [],
-        },
-        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
-    }
-
-
-def _ensure_phase3_trial_state(
-    *,
-    stage_name: str,
-    trial_key: str,
-    variant: MatrixVariant,
-    algorithm: str,
-    seed: int,
-    structural_id: int,
-    logit_scale: float,
-    cash_scale: float,
-    topk: int | None,
-    validation_folds: list[dict[str, str]],
-    run_dir: Path,
-    trial_spec_path: Path | None,
-    artifact_policy: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    path = _phase3_trial_state_path(run_dir)
-    template = _phase3_trial_state_template(
-        stage_name=stage_name,
-        trial_key=trial_key,
-        variant=variant,
-        algorithm=algorithm,
-        seed=seed,
-        structural_id=structural_id,
-        logit_scale=logit_scale,
-        cash_scale=cash_scale,
-        topk=topk,
-        validation_folds=validation_folds,
-        run_dir=run_dir,
-        trial_spec_path=trial_spec_path,
-        artifact_policy=artifact_policy,
-    )
-    existing = _load_json_payload(path)
-    if not isinstance(existing, dict):
-        _write_json_atomic(path, template)
-        return template
-
-    merged = dict(template)
-    merged.update(existing)
-    merged_folds = dict(template["folds"])
-    for fold_id, fold_payload in dict(existing.get("folds", {})).items():
-        if fold_id in merged_folds and isinstance(fold_payload, dict):
-            current = dict(merged_folds[fold_id])
-            current.update(fold_payload)
-            merged_folds[fold_id] = current
-    merged["folds"] = merged_folds
-    merged["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
-    _write_json_atomic(path, merged)
-    return merged
-
-
-def _update_phase3_trial_state(
-    run_dir: Path,
-    mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
-) -> dict[str, Any]:
-    path = _phase3_trial_state_path(run_dir)
-    existing = _load_json_payload(path)
-    state = dict(existing) if isinstance(existing, dict) else {}
-    updated = mutator(state)
-    if updated is None:
-        updated = state
-    updated["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
-    _write_json_atomic(path, updated)
-    return updated
-
-
 _PHASE3_TERMINAL_TRIAL_STATUSES: set[str] = {"done", "failed", "pruned"}
 
 
@@ -822,146 +666,16 @@ def _phase3_progressive_stage_name_for_structural_id(structural_id: Any) -> str 
     return None
 
 
-def _iter_exception_chain(exc: BaseException | None) -> list[BaseException]:
-    chain: list[BaseException] = []
-    seen: set[int] = set()
-    cursor = exc
-    while cursor is not None and id(cursor) not in seen:
-        seen.add(id(cursor))
-        chain.append(cursor)
-        cursor = cursor.__cause__ if cursor.__cause__ is not None else cursor.__context__
-    return chain
-
-
 def _classify_phase3_failure(
     *,
     exc: BaseException | None = None,
     error_text: str | None = None,
 ) -> dict[str, Any]:
-    exception_class = type(exc).__name__ if exc is not None else "RuntimeError"
-    exception_message = str(exc) if exc is not None else str(error_text or "")
-    failure_type = "exception"
-    for item in _iter_exception_chain(exc):
-        message = str(item)
-        message_lower = message.lower()
-        if "cuda out of memory" in message_lower or "cuda error: out of memory" in message_lower:
-            return {
-                "failure_type": "cuda_oom",
-                "exception_class": type(item).__name__,
-                "exception_message": message,
-            }
-        if "cuda" in message_lower and "invalid configuration argument" in message_lower:
-            return {
-                "failure_type": "cuda_invalid_config",
-                "exception_class": type(item).__name__,
-                "exception_message": message,
-            }
-        if isinstance(item, _Phase3FoldPruned):
-            return {
-                "failure_type": "phase3_fold_pruned",
-                "exception_class": type(item).__name__,
-                "exception_message": message,
-            }
-    message_lower = exception_message.lower()
-    if "cuda out of memory" in message_lower or "cuda error: out of memory" in message_lower:
-        failure_type = "cuda_oom"
-    elif "cuda" in message_lower and "invalid configuration argument" in message_lower:
-        failure_type = "cuda_invalid_config"
-    elif "phase3_fold_pruned" in message_lower:
-        failure_type = "phase3_fold_pruned"
-    return {
-        "failure_type": failure_type,
-        "exception_class": str(exception_class),
-        "exception_message": str(exception_message),
-    }
-
-
-def _phase3_fold_sort_key(fold_id: Any) -> tuple[int, str]:
-    text = str(fold_id)
-    digits = "".join(ch for ch in text if ch.isdigit())
-    if digits:
-        return int(digits), text
-    return sys.maxsize, text
-
-
-def _summarize_phase3_fold_progress(
-    *,
-    state_payload: dict[str, Any] | None,
-) -> dict[str, Any]:
-    folds_payload = (
-        copy.deepcopy(dict(state_payload.get("folds", {})))
-        if isinstance(state_payload, dict)
-        else {}
+    return _classify_phase3_failure_impl(
+        exc=exc,
+        error_text=error_text,
+        phase3_fold_pruned_type=_Phase3FoldPruned,
     )
-    counts = {
-        "pending": 0,
-        "running": 0,
-        "done": 0,
-        "failed": 0,
-        "pruned": 0,
-        "skipped": 0,
-    }
-    current_fold_id: str | None = None
-    current_fold_status: str | None = None
-    completed_fold_ids: list[str] = []
-    last_seen_fold_id: str | None = None
-    last_seen_fold_status: str | None = None
-    for fold_id, fold_payload_raw in sorted(folds_payload.items(), key=lambda item: _phase3_fold_sort_key(item[0])):
-        fold_payload = dict(fold_payload_raw) if isinstance(fold_payload_raw, dict) else {}
-        fold_status = _normalize_phase3_trial_status(fold_payload.get("status"))
-        counts.setdefault(fold_status, 0)
-        counts[fold_status] = int(counts.get(fold_status, 0)) + 1
-        if fold_status == "done":
-            completed_fold_ids.append(str(fold_id))
-        if fold_status == "running":
-            current_fold_id = str(fold_id)
-            current_fold_status = str(fold_status)
-        elif fold_status in {"done", "failed", "pruned", "skipped"}:
-            last_seen_fold_id = str(fold_id)
-            last_seen_fold_status = str(fold_status)
-    if current_fold_id is None:
-        current_fold_id = last_seen_fold_id
-        current_fold_status = last_seen_fold_status
-    return {
-        "total_folds": int(len(folds_payload)),
-        "counts": counts,
-        "completed_fold_ids": completed_fold_ids,
-        "current_fold_id": current_fold_id,
-        "current_fold_status": current_fold_status,
-    }
-
-
-def _phase3_final_optuna_resource_config(
-    *,
-    algorithm: str,
-    trial_rl_cfg: dict[str, Any],
-) -> dict[str, Any]:
-    normalized_algorithm = _normalize_algorithm_name(algorithm)
-    algo_cfg = dict(trial_rl_cfg.get(normalized_algorithm, {}))
-    payload: dict[str, Any] = {
-        "algorithm": str(normalized_algorithm),
-    }
-    resource_keys = (
-        "batch_size",
-        "epochs",
-        "hidden_dim",
-        "diffusion_steps",
-        "buffer_size",
-        "learning_starts",
-        "n_steps",
-        "train_freq",
-        "gradient_steps",
-        "utd_ratio",
-    )
-    for key in resource_keys:
-        value = algo_cfg.get(key)
-        if value is None:
-            continue
-        if isinstance(value, (bool, int, float, str)):
-            payload[str(key)] = value
-        else:
-            payload[str(key)] = str(value)
-    return payload
 
 
 def _phase3_build_final_optuna_failure_record(
@@ -988,85 +702,30 @@ def _phase3_build_final_optuna_failure_record(
     run_structural_id: int | None = None,
     seed_dir: Path | None = None,
 ) -> dict[str, Any]:
-    failure_payload = _classify_phase3_failure(exc=exc)
-    seed_state_payload = (
-        _load_json_payload(_phase3_trial_state_path(seed_dir))
-        if seed_dir is not None
-        else None
-    )
-    seed_state = dict(seed_state_payload) if isinstance(seed_state_payload, dict) else {}
-    fold_progress = _summarize_phase3_fold_progress(state_payload=seed_state)
-    resource_config = _phase3_final_optuna_resource_config(
-        algorithm=finalist.algorithm,
+    return _phase3_build_final_optuna_failure_record_impl(
+        finalist=finalist,
+        run_id=run_id,
+        trial_id=trial_id,
+        optuna_trial_number=optuna_trial_number,
+        trial_dir=trial_dir,
+        logit_scale=logit_scale,
+        cash_scale=cash_scale,
+        topk=topk,
+        lookback=lookback,
+        rl_override=rl_override,
+        temporal_override=temporal_override,
+        mixer_override=mixer_override,
         trial_rl_cfg=trial_rl_cfg,
+        scale_source=scale_source,
+        default_logit_scale=default_logit_scale,
+        default_cash_scale=default_cash_scale,
+        exc=exc,
+        seed_index=seed_index,
+        run_seed=run_seed,
+        run_structural_id=run_structural_id,
+        seed_dir=seed_dir,
+        phase3_fold_pruned_type=_Phase3FoldPruned,
     )
-    failure_stage = _to_optional_str(seed_state.get("failure_stage")) or "final_optuna_objective"
-    seed_progress = {
-        "seed_index": None if seed_index is None else int(seed_index),
-        "seed": None if run_seed is None else int(run_seed),
-        "structural_id": None if run_structural_id is None else int(run_structural_id),
-        "trial_dir": None if seed_dir is None else str(seed_dir),
-        "trial_status": _normalize_phase3_trial_status(seed_state.get("status")),
-        "fold_progress": fold_progress,
-    }
-    failure_context = {
-        "stage": str(failure_stage),
-        "group": str(finalist.group),
-        "finalist_id": str(finalist.finalist_id),
-        "algorithm": str(finalist.algorithm),
-        "variant": str(finalist.variant.signature),
-        "trial_id": int(trial_id),
-        "optuna_trial_number": int(optuna_trial_number),
-        "exception_class": str(failure_payload["exception_class"]),
-        "exception_message": str(failure_payload["exception_message"]),
-        "seed_progress": seed_progress,
-        "resource_config": copy.deepcopy(resource_config),
-    }
-    nested_failure_context = copy.deepcopy(dict(seed_state.get("failure_context", {}) or {}))
-    if nested_failure_context:
-        failure_context["seed_failure_context"] = nested_failure_context
-    terminal_reason = _phase3_final_optuna_terminal_reason_label(
-        failure_payload["failure_type"],
-    )
-    return {
-        "manifest_version": 1,
-        "stage_name": "Phase3 final_optuna_tuning",
-        "run_id": str(run_id),
-        "finalist_id": str(finalist.finalist_id),
-        "group": str(finalist.group),
-        "group_rank": int(finalist.rank),
-        "trial_id": int(trial_id),
-        "optuna_trial_number": int(optuna_trial_number),
-        "variant": str(finalist.variant.signature),
-        "algorithm": str(finalist.algorithm),
-        "logit_scale": float(logit_scale),
-        "cash_scale": float(cash_scale),
-        "topk": None if topk is None else int(topk),
-        "lookback": int(lookback),
-        "sharpe": None,
-        "turnover": None,
-        "max_drawdown": None,
-        "avg_cash_weight": None,
-        "avg_net_stock_exposure": None,
-        "avg_gross_stock_exposure": None,
-        "avg_invested_ratio": None,
-        "scale_source": None if scale_source is None else str(scale_source),
-        "default_scale_center": _phase3_default_scale_center_payload(
-            logit_scale=default_logit_scale,
-            cash_scale=default_cash_scale,
-        ),
-        "rl_overrides": copy.deepcopy(dict(rl_override)),
-        "temporal_override": copy.deepcopy(dict(temporal_override)),
-        "mixer_override": copy.deepcopy(dict(mixer_override)),
-        "status": "failed",
-        "failure_type": str(failure_payload["failure_type"]),
-        "terminal_reason": str(terminal_reason),
-        "failure_stage": str(failure_stage),
-        "last_error": f"{failure_payload['exception_class']}: {failure_payload['exception_message']}",
-        "failure_context": failure_context,
-        "resource_config": resource_config,
-        "seed_progress": seed_progress,
-    }
 
 
 def _maybe_release_cuda_cache(device: Any | None = None) -> None:
@@ -1475,37 +1134,6 @@ def _record_phase3_trial_failure(
     )
 
 
-def _load_phase3_trial_summary(
-    run_dir: Path,
-) -> Phase3TrialSummary | None:
-    payload = _load_json_payload(_phase3_trial_summary_path(run_dir))
-    if not isinstance(payload, dict):
-        return None
-    artifact_policy = dict(payload.get("artifact_policy", {}) or {})
-    checkpoint_value = payload.get("checkpoint_path")
-    checkpoint_expected = bool(
-        artifact_policy.get(
-            "checkpoint_expected",
-            checkpoint_value not in {None, ""},
-        ),
-    )
-    checkpoint_path = _resolve_optional_existing_path(checkpoint_value, base_dir=run_dir)
-    if checkpoint_value not in {None, ""} and checkpoint_path is None and checkpoint_expected:
-        return None
-    if checkpoint_value in {None, ""} and checkpoint_expected:
-        return None
-    metrics_by_fold = list(payload.get("metrics_by_fold", []))
-    metrics_agg = dict(payload.get("metrics_agg", {}))
-    return (
-        float(payload.get("val_sharpe", 0.0)),
-        float(payload.get("total_return", 0.0)),
-        checkpoint_path,
-        metrics_by_fold,
-        metrics_agg,
-        float(payload.get("val_score", 0.0)),
-    )
-
-
 def _resolve_phase3_trial_scale_metadata(
     *,
     run_dir: Path,
@@ -1522,40 +1150,6 @@ def _resolve_phase3_trial_scale_metadata(
         _resolve_first_numeric(default_scale_center.get("logit_scale"), fallback_logit_scale),
         _resolve_first_numeric(default_scale_center.get("cash_scale"), fallback_cash_scale),
     )
-
-
-def _normalize_final_optuna_trial_summary_payload(
-    *,
-    trial_dir: Path,
-    payload: dict[str, Any],
-) -> dict[str, Any] | None:
-    raw_status = payload.get("status")
-    if raw_status not in {None, ""}:
-        normalized_status = _normalize_phase3_trial_status(raw_status)
-        if normalized_status != "done":
-            return None
-    artifact_policy = dict(payload.get("artifact_policy", {}) or {})
-    checkpoint_value = payload.get("checkpoint_path")
-    checkpoint_expected = bool(
-        artifact_policy.get(
-            "checkpoint_expected",
-            checkpoint_value not in {None, ""},
-        ),
-    )
-    checkpoint_path = _resolve_optional_existing_path(checkpoint_value, base_dir=trial_dir)
-    if checkpoint_value not in {None, ""} and checkpoint_path is None and checkpoint_expected:
-        return None
-    if checkpoint_value in {None, ""} and checkpoint_expected:
-        return None
-    objective_payload = dict(payload.get("objective", {}) or {})
-    resolved_score = _to_optional_float(payload.get("val_score"))
-    if resolved_score is None:
-        resolved_score = _to_optional_float(objective_payload.get("score"))
-    if resolved_score is None and _to_optional_float(payload.get("val_sharpe")) is None:
-        return None
-    normalized = dict(payload)
-    normalized["checkpoint_path"] = _serialize_optional_path(checkpoint_path)
-    return normalized
 
 
 def _write_phase3_fold_summary(
@@ -1788,72 +1382,6 @@ def _enforce_phase3_alignment_gate(
     return entry
 
 
-@dataclass
-class AutoIterationTrialResult:
-    variant: MatrixVariant
-    algorithm: str
-    seed: int
-    structural_id: int
-    logit_scale: float
-    cash_scale: float
-    topk: int | None
-    val_sharpe: float
-    total_return: float
-    model_overrides: dict[str, Any]
-    checkpoint_path: Path | None
-    metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
-    metrics_agg: dict[str, Any] = field(default_factory=dict)
-    val_score: float = 0.0
-
-
-@dataclass
-class FinalistCandidate:
-    group: str
-    rank: int
-    variant: MatrixVariant
-    algorithm: str
-    seed: int
-    structural_id: int
-    logit_scale: float
-    cash_scale: float
-    topk: int | None
-    val_sharpe: float
-    total_return: float
-    model_overrides: dict[str, Any]
-    checkpoint_path: Path | None
-    metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
-    metrics_agg: dict[str, Any] = field(default_factory=dict)
-    val_score: float = 0.0
-
-    @property
-    def finalist_id(self) -> str:
-        return f"{self.group}_r{self.rank}_{self.variant.signature}_{self.algorithm}"
-
-
-@dataclass
-class FinalOptunaTrialResult:
-    finalist: FinalistCandidate
-    trial_id: int
-    seed: int
-    logit_scale: float
-    cash_scale: float
-    topk: int | None
-    lookback: int
-    band_weight: float
-    band_notional: float
-    min_trade_notional: float
-    min_weight: float
-    rl_overrides: dict[str, Any]
-    temporal_override: dict[str, Any]
-    mixer_override: dict[str, Any]
-    val_sharpe: float
-    total_return: float
-    checkpoint_path: Path | None
-    metrics_by_fold: list[dict[str, Any]] = field(default_factory=list)
-    metrics_agg: dict[str, Any] = field(default_factory=dict)
-    val_score: float = 0.0
-
-
 class _Phase3FoldPruned(RuntimeError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -1862,16 +1390,6 @@ class _Phase3FoldPruned(RuntimeError):
 
 class _Phase3FinalOptunaCudaOOM(RuntimeError):
     """Internal Optuna catch wrapper for CUDA OOM final-tuning failures."""
-
-
-Phase3TrialSummary = tuple[
-    float,
-    float,
-    Path | None,
-    list[dict[str, Any]],
-    dict[str, Any],
-    float,
-]
 
 
 @dataclass(frozen=True)
@@ -2166,15 +1684,18 @@ def _resolve_optional_positive_int(
     stage_name: str,
     field_name: str,
 ) -> int | None:
-    if raw is None:
-        return None
-    try:
-        value = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{stage_name} field '{field_name}' expects integer, got {raw!r}") from exc
-    if value < 1:
-        raise ValueError(f"{stage_name} field '{field_name}' expects >= 1, got {value}")
-    return value
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/common/kwargs_builders.py
+    from src.pipeline.common.kwargs_builders import (
+        _resolve_optional_positive_int as _canonical_resolve_optional_positive_int,
+    )
+
+    return _canonical_resolve_optional_positive_int(
+        raw,
+        stage_name=stage_name,
+        field_name=field_name,
+    )
 
 
 def _build_training_env_kwargs(
@@ -2183,35 +1704,18 @@ def _build_training_env_kwargs(
     rl_cfg: dict[str, Any],
     stage_name: str,
 ) -> tuple[dict[str, Any], bool, int | None]:
-    training_kwargs = dict(env_kwargs)
-    training_kwargs["rich_info"] = _resolve_bool_flag(
-        rl_cfg.get("rich_info", False),
-        stage_name=stage_name,
-        field_name="rich_info",
-        default=False,
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/common/kwargs_builders.py
+    from src.pipeline.common.kwargs_builders import (
+        _build_training_env_kwargs as _canonical_build_training_env_kwargs,
     )
-    training_kwargs["emit_step_info"] = _resolve_bool_flag(
-        rl_cfg.get("train_emit_step_info", True),
+
+    return _canonical_build_training_env_kwargs(
+        env_kwargs=env_kwargs,
+        rl_cfg=rl_cfg,
         stage_name=stage_name,
-        field_name="train_emit_step_info",
-        default=True,
     )
-    random_reset_start = _resolve_bool_flag(
-        rl_cfg.get("random_reset_start", False),
-        stage_name=stage_name,
-        field_name="random_reset_start",
-        default=False,
-    )
-    min_episode_steps = _resolve_optional_positive_int(
-        rl_cfg.get("min_episode_steps"),
-        stage_name=stage_name,
-        field_name="min_episode_steps",
-    )
-    if random_reset_start:
-        training_kwargs["random_reset_start"] = True
-        if min_episode_steps is not None:
-            training_kwargs["min_episode_steps"] = int(min_episode_steps)
-    return training_kwargs, random_reset_start, min_episode_steps
 
 
 def _deep_merge_mappings(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -2955,8 +2459,8 @@ def extract_locked_friction_candidate(report_payload: dict[str, Any]) -> dict[st
 def validate_phase_b_price_table(price_cfg: dict[str, Any]) -> dict[str, str]:
     # Compatibility wrapper.
     # Canonical implementation lives in:
-    # src/pipeline/phase4/paper_helpers.py
-    from src.pipeline.phase4.paper_helpers import (
+    # src/pipeline/phase4/paper_trading.py
+    from src.pipeline.phase4.paper_trading import (
         validate_phase_b_price_table as _validate_phase_b_price_table_impl,
     )
 
@@ -2966,8 +2470,8 @@ def validate_phase_b_price_table(price_cfg: dict[str, Any]) -> dict[str, str]:
 def resolve_phase_b_execution_mode(mode: Any) -> str:
     # Compatibility wrapper.
     # Canonical implementation lives in:
-    # src/pipeline/phase4/paper_helpers.py
-    from src.pipeline.phase4.paper_helpers import (
+    # src/pipeline/phase4/paper_trading.py
+    from src.pipeline.phase4.paper_trading import (
         resolve_phase_b_execution_mode as _resolve_phase_b_execution_mode_impl,
     )
 
@@ -2977,8 +2481,8 @@ def resolve_phase_b_execution_mode(mode: Any) -> str:
 def extract_phase_b_paper_profile(report_payload: dict[str, Any]) -> dict[str, Any]:
     # Compatibility wrapper.
     # Canonical implementation lives in:
-    # src/pipeline/phase4/paper_helpers.py
-    from src.pipeline.phase4.paper_helpers import (
+    # src/pipeline/phase4/paper_trading.py
+    from src.pipeline.phase4.paper_trading import (
         extract_phase_b_paper_profile as _extract_phase_b_paper_profile_impl,
     )
 
@@ -3016,8 +2520,8 @@ def _build_calibration_action(
 ) -> np.ndarray:
     # Compatibility wrapper.
     # Canonical implementation lives in:
-    # src/pipeline/phase4/calibration_action.py
-    from src.pipeline.phase4.calibration_action import (
+    # src/pipeline/phase4/trial_runners.py
+    from src.pipeline.phase4.trial_runners import (
         _build_calibration_action as _build_calibration_action_impl,
     )
 
@@ -3045,7 +2549,7 @@ def _hydrate_phase_b_profile_paths(
     *,
     report_base_dir: Path,
 ) -> dict[str, Any]:
-    from src.pipeline.phase4.paper_helpers import (
+    from src.pipeline.phase4.paper_trading import (
         _hydrate_phase_b_profile_paths as _hydrate_phase_b_profile_paths_impl,
     )
 
@@ -4065,83 +3569,25 @@ def _parse_rl_candidate_group(
     *,
     group_name: str,
 ) -> list[dict[str, str]]:
-    entries = _as_list(raw_group)
-    if not entries:
-        raise ValueError(f"RL candidate group is empty: {group_name}")
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/promotion_helpers.py
+    from src.pipeline.phase3.promotion_helpers import (
+        _parse_rl_candidate_group as _parse_rl_candidate_group_impl,
+    )
 
-    parsed: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for raw_entry in entries:
-        if isinstance(raw_entry, dict):
-            key_raw = raw_entry.get("key")
-            status_raw = raw_entry.get("status", "implemented")
-        else:
-            key_raw = raw_entry
-            status_raw = "implemented"
-        if key_raw is None:
-            raise ValueError(f"RL candidate entry missing key in group: {group_name}")
-
-        key = _normalize_algorithm_name(str(key_raw))
-        status = str(status_raw).strip().lower()
-        if not key:
-            raise ValueError(f"RL candidate key must be non-empty in group: {group_name}")
-        if not status:
-            raise ValueError(f"RL candidate status must be non-empty in group: {group_name}")
-        if key in seen:
-            continue
-        seen.add(key)
-        parsed.append({"key": key, "status": status})
-
-    if not parsed:
-        raise ValueError(f"No valid RL candidates parsed for group: {group_name}")
-    return parsed
+    return _parse_rl_candidate_group_impl(raw_group, group_name=group_name)
 
 
 def _load_phase3_rl_candidates(auto_cfg: dict[str, Any]) -> dict[str, Any]:
-    candidate_config_path = _resolve_project_path(
-        str(auto_cfg.get("rl_candidates_path", "conf/exec/rl_candidates.yaml")),
-    )
-    candidate_cfg = _load_config(candidate_config_path)
-
-    diffusion_candidates = _parse_rl_candidate_group(
-        candidate_cfg.get("diffusion_candidates"),
-        group_name="diffusion_candidates",
-    )
-    non_diffusion_candidates = _parse_rl_candidate_group(
-        candidate_cfg.get("non_diffusion_candidates"),
-        group_name="non_diffusion_candidates",
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/promotion_helpers.py
+    from src.pipeline.phase3.promotion_helpers import (
+        _load_phase3_rl_candidates as _load_phase3_rl_candidates_impl,
     )
 
-    enabled_statuses_raw = candidate_cfg.get("enabled_statuses", ["implemented"])
-    enabled_statuses = {
-        str(item).strip().lower()
-        for item in _as_list(enabled_statuses_raw)
-        if str(item).strip()
-    }
-    if not enabled_statuses:
-        raise ValueError("RL candidate config must define at least one enabled_statuses item.")
-
-    enabled_diffusion = [
-        item["key"] for item in diffusion_candidates if item["status"] in enabled_statuses
-    ]
-    enabled_non_diffusion = [
-        item["key"] for item in non_diffusion_candidates if item["status"] in enabled_statuses
-    ]
-    enabled_algorithms = enabled_diffusion + enabled_non_diffusion
-    if not enabled_algorithms:
-        raise RuntimeError(
-            "No Phase3 algorithms enabled by conf/exec/rl_candidates.yaml (check enabled_statuses).",
-        )
-
-    return {
-        "config_path": str(candidate_config_path),
-        "enabled_statuses": sorted(enabled_statuses),
-        "diffusion_candidates": diffusion_candidates,
-        "non_diffusion_candidates": non_diffusion_candidates,
-        "enabled_diffusion": enabled_diffusion,
-        "enabled_non_diffusion": enabled_non_diffusion,
-        "enabled_algorithms": enabled_algorithms,
-    }
+    return _load_phase3_rl_candidates_impl(auto_cfg)
 
 
 def _normalize_algorithm_name(name: str) -> str:
@@ -5504,21 +4950,6 @@ def _resolve_phase3_diffusion_resume_action(
         "reset_running_state": bool(normalized_status == "running"),
         "retry": retry_state,
     }
-
-
-def _load_phase3_trial_state_lookup(
-    *,
-    planned_trials: list[dict[str, Any]],
-) -> dict[str, dict[str, Any]]:
-    lookup: dict[str, dict[str, Any]] = {}
-    for item in planned_trials:
-        trial_dir_raw = item.get("trial_dir")
-        if trial_dir_raw in {None, ""}:
-            continue
-        state_payload = _load_json_payload(_phase3_trial_state_path(Path(str(trial_dir_raw))))
-        if isinstance(state_payload, dict):
-            lookup[str(item["trial_key"])] = dict(state_payload)
-    return lookup
 
 
 PHASE3_LEADERBOARD_COLUMNS: tuple[str, ...] = (
@@ -8627,9 +8058,17 @@ def _resolve_phase3_final_optuna_max_trials_per_model(
     search_cfg: dict[str, Any],
     dry_run: bool,
 ) -> int:
-    max_key = "dry_run_max_trials_per_model" if dry_run else "max_trials_per_model"
-    max_trials = int(search_cfg.get(max_key, 1 if dry_run else 6))
-    return max(1, max_trials)
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/config_builders.py
+    from src.pipeline.phase3.config_builders import (
+        _resolve_phase3_final_optuna_max_trials_per_model as _canonical_resolve_phase3_final_optuna_max_trials_per_model,
+    )
+
+    return _canonical_resolve_phase3_final_optuna_max_trials_per_model(
+        search_cfg=search_cfg,
+        dry_run=dry_run,
+    )
 
 
 def build_final_optuna_trial_specs(
@@ -8642,253 +8081,22 @@ def build_final_optuna_trial_specs(
     dry_run: bool,
     seed: int,
 ) -> list[dict[str, Any]]:
-    frontend_cfg = search_cfg.get("frontend")
-    if isinstance(frontend_cfg, dict) and frontend_cfg:
-        structural_cfg = dict(frontend_cfg)
-    else:
-        structural_cfg = search_cfg
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/config_builders.py
+    from src.pipeline.phase3.config_builders import (
+        build_final_optuna_trial_specs as _canonical_build_final_optuna_trial_specs,
+    )
 
-    structural_candidates = build_structural_trial_specs(
-        finalist.variant,
+    return _canonical_build_final_optuna_trial_specs(
+        finalist,
         model_cfg=model_cfg,
-        search_cfg=structural_cfg,
+        env_cfg=env_cfg,
+        rl_cfg=rl_cfg,
+        search_cfg=search_cfg,
         dry_run=dry_run,
         seed=seed,
     )
-    default_structural = copy.deepcopy(structural_candidates[0])
-    base_temporal = dict(finalist.model_overrides.get("temporal", {}))
-    base_mixer = dict(finalist.model_overrides.get("mixer", {}))
-
-    if not base_temporal:
-        base_temporal = copy.deepcopy(default_structural["temporal"])
-    if finalist.variant.mixer == "None":
-        base_mixer = {}
-    elif not base_mixer:
-        base_mixer = copy.deepcopy(default_structural["mixer"])
-
-    base_mapping = {
-        "logit_scale": finalist.logit_scale,
-        "cash_scale": finalist.cash_scale,
-        "topk": finalist.topk,
-    }
-    env_search = dict(search_cfg.get("env", {}))
-    lookback_choices = [int(v) for v in _as_list(env_search.get("lookback"))] or [int(env_cfg.get("lookback", 12))]
-    base_lookback = int(env_cfg.get("lookback", lookback_choices[0]))
-    if lookback_choices and base_lookback not in lookback_choices:
-        base_lookback = int(lookback_choices[0])
-    base_env = {
-        "lookback": int(base_lookback),
-        "band_weight": float(env_cfg.get("band_weight", 0.0)),
-        "band_notional": float(env_cfg.get("band_notional", 0.0)),
-        "min_trade_notional": float(env_cfg.get("min_trade_notional", 0.0)),
-        "min_weight": float(env_cfg.get("min_weight", 0.0)),
-    }
-
-    algo_cfg = dict(rl_cfg.get(finalist.algorithm, {}))
-    base_rl: dict[str, Any] = {}
-    if finalist.algorithm == "sac":
-        for key in ("learning_rate", "batch_size", "gamma", "tau", "train_freq", "gradient_steps"):
-            if key in algo_cfg:
-                base_rl[key] = algo_cfg[key]
-    elif finalist.algorithm == "ppo":
-        for key in (
-            "learning_rate",
-            "n_steps",
-            "batch_size",
-            "n_epochs",
-            "gae_lambda",
-            "ent_coef",
-            "clip_range",
-            "gamma",
-        ):
-            if key in algo_cfg:
-                base_rl[key] = algo_cfg[key]
-    elif finalist.algorithm in {"diffusion_ql", "dtql", "idql", "idql_mid", "diffusion_bc_proxy"}:
-        for key in (
-            "learning_rate",
-            "batch_size",
-            "hidden_dim",
-            "diffusion_steps",
-            "reward_weight",
-            "weight_decay",
-        ):
-            if key in algo_cfg:
-                base_rl[key] = algo_cfg[key]
-        if finalist.algorithm in {"diffusion_ql", "dtql", "idql", "idql_mid"}:
-            for key in ("gamma", "tau", "q_weight", "bc_weight"):
-                if key in algo_cfg:
-                    base_rl[key] = algo_cfg[key]
-        if finalist.algorithm == "idql":
-            for key in (
-                "expectile",
-                "temperature",
-                "beta",
-                "weight_clip_enabled",
-                "weight_clip_max",
-                "utd_ratio",
-                "policy_lr",
-                "critic_lr",
-                "value_lr",
-                "awr_temperature",
-                "max_adv_weight",
-            ):
-                if key in algo_cfg:
-                    base_rl[key] = algo_cfg[key]
-        if finalist.algorithm == "idql_mid":
-            for key in ("expectile", "awr_temperature", "max_adv_weight"):
-                if key in algo_cfg:
-                    base_rl[key] = algo_cfg[key]
-        if finalist.algorithm == "dtql":
-            for key in ("trust_region_weight", "trust_noise_std"):
-                if key in algo_cfg:
-                    base_rl[key] = algo_cfg[key]
-
-    band_weight_choices = [float(v) for v in _as_list(env_search.get("band_weight"))] or [base_env["band_weight"]]
-    band_notional_choices = [float(v) for v in _as_list(env_search.get("band_notional"))] or [
-        base_env["band_notional"]
-    ]
-    min_trade_notional_choices = [
-        float(v) for v in _as_list(env_search.get("min_trade_notional"))
-    ] or [base_env["min_trade_notional"]]
-    min_weight_choices = [float(v) for v in _as_list(env_search.get("min_weight"))] or [
-        base_env["min_weight"]
-    ]
-
-    algo_search = dict(dict(search_cfg.get("rl", {})).get(finalist.algorithm, {}))
-    rl_choices: dict[str, list[Any]] = {}
-    for key, value in algo_search.items():
-        values = _as_list(value)
-        if values:
-            rl_choices[key] = values
-
-    max_trials = _resolve_phase3_final_optuna_max_trials_per_model(
-        search_cfg=search_cfg,
-        dry_run=dry_run,
-    )
-
-    specs: list[dict[str, Any]] = []
-    seen: set[str] = set()
-
-    def add_spec(spec: dict[str, Any]) -> None:
-        serialized = json.dumps(spec, sort_keys=True, ensure_ascii=True)
-        if serialized in seen:
-            return
-        seen.add(serialized)
-        specs.append(spec)
-
-    def maybe_add_spec(spec: dict[str, Any], *, source: str) -> None:
-        if finalist.variant.temporal == "PatchTST":
-            valid, reason, details = _phase3_validate_patchtst_trial_config(
-                lookback=int(dict(spec.get("env", {})).get("lookback", base_env["lookback"])),
-                temporal_cfg=dict(spec.get("temporal", {})),
-            )
-            if not valid and reason is not None:
-                message = _phase3_format_patchtst_validation_message(
-                    reason=reason,
-                    details=details,
-                )
-                print(
-                    "FINAL_OPTUNA_INVALID_PATCH_CONFIG "
-                    f"finalist={finalist.finalist_id} "
-                    f"source={source} "
-                    f"{message}",
-                    flush=True,
-                )
-                return
-            if not bool(details.get("preferred", False)):
-                message = _phase3_format_patchtst_validation_message(
-                    reason="patch_tokens_borderline_preferred_lt_3",
-                    details=details,
-                )
-                print(
-                    "FINAL_OPTUNA_BORDERLINE_PATCH_CONFIG "
-                    f"finalist={finalist.finalist_id} "
-                    f"source={source} "
-                    f"{message}",
-                    flush=True,
-                )
-        add_spec(spec)
-
-    maybe_add_spec(
-        {
-            "temporal": copy.deepcopy(base_temporal),
-            "mixer": copy.deepcopy(base_mixer),
-            "mapping": copy.deepcopy(base_mapping),
-            "env": copy.deepcopy(base_env),
-            "rl": copy.deepcopy(base_rl),
-        },
-        source="base",
-    )
-
-    rng = random.Random(seed)
-    max_attempts = max_trials * 60
-    attempts = 0
-    while len(specs) < max_trials and attempts < max_attempts:
-        attempts += 1
-        env_override = {
-            "lookback": int(rng.choice(lookback_choices)),
-            "band_weight": float(rng.choice(band_weight_choices)),
-            "band_notional": float(rng.choice(band_notional_choices)),
-            "min_trade_notional": float(rng.choice(min_trade_notional_choices)),
-            "min_weight": float(rng.choice(min_weight_choices)),
-        }
-        candidate_pool = list(structural_candidates)
-        if finalist.variant.temporal == "PatchTST":
-            preferred_candidates: list[dict[str, Any]] = []
-            legal_candidates: list[dict[str, Any]] = []
-            for candidate in structural_candidates:
-                valid, _, details = _phase3_validate_patchtst_trial_config(
-                    lookback=int(env_override["lookback"]),
-                    temporal_cfg=dict(candidate.get("temporal", {})),
-                )
-                if not valid:
-                    continue
-                legal_candidates.append(candidate)
-                if bool(details.get("preferred", False)):
-                    preferred_candidates.append(candidate)
-            candidate_pool = preferred_candidates if preferred_candidates else legal_candidates
-            if not candidate_pool:
-                continue
-
-        structural = copy.deepcopy(rng.choice(candidate_pool))
-        mapping = dict(structural.get("mapping", {}))
-        mapping.setdefault("logit_scale", base_mapping["logit_scale"])
-        mapping.setdefault("cash_scale", base_mapping["cash_scale"])
-        mapping.setdefault("topk", base_mapping["topk"])
-
-        rl_override = copy.deepcopy(base_rl)
-        for key, candidates in rl_choices.items():
-            value = rng.choice(candidates)
-            if key in {
-                "batch_size",
-                "n_steps",
-                "n_epochs",
-                "train_freq",
-                "gradient_steps",
-                "hidden_dim",
-                "diffusion_steps",
-            }:
-                rl_override[key] = int(value)
-            else:
-                rl_override[key] = float(value)
-
-        maybe_add_spec(
-            {
-                "temporal": copy.deepcopy(structural.get("temporal", base_temporal)),
-                "mixer": copy.deepcopy(structural.get("mixer", base_mixer)),
-                "mapping": mapping,
-                "env": env_override,
-                "rl": rl_override,
-            },
-            source="sampled",
-        )
-
-    if not specs:
-        raise RuntimeError(
-            "No valid final_optuna trial specs remain after PatchTST legality checks "
-            f"for finalist={finalist.finalist_id}.",
-        )
-    return specs[:max_trials]
 
 
 def _load_optuna_module() -> Any:
@@ -9038,28 +8246,17 @@ def _phase3_format_patchtst_validation_message(
     reason: str,
     details: dict[str, Any],
 ) -> str:
-    fields: list[str] = []
-    for key in (
-        "lookback",
-        "patch_len",
-        "stride",
-        "stride_ratio",
-        "patch_tokens",
-        "preferred",
-        "d_model",
-        "n_heads",
-        "allowed_n_heads",
-    ):
-        value = details.get(key)
-        if value is None:
-            continue
-        if isinstance(value, float):
-            fields.append(f"{key}={value:.6f}")
-        else:
-            fields.append(f"{key}={value}")
-    if fields:
-        return f"{reason} " + " ".join(fields)
-    return str(reason)
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/structural_helpers.py
+    from src.pipeline.phase3.structural_helpers import (
+        _phase3_format_patchtst_validation_message as _canonical_phase3_format_patchtst_validation_message,
+    )
+
+    return _canonical_phase3_format_patchtst_validation_message(
+        reason=reason,
+        details=details,
+    )
 
 
 def _phase3_resolve_patchtst_legal_sampling_space(
@@ -9533,16 +8730,19 @@ def _resolve_phase3_final_optuna_sampler_and_pruner(
     finalist_index: int,
     pruner_name: str,
 ) -> tuple[Any, Any]:
-    sampler = optuna.samplers.TPESampler(
-        multivariate=True,
-        group=True,
-        seed=int(sampler_seed + finalist_index),
+    # Compatibility wrapper.
+    # Canonical implementation lives in:
+    # src/pipeline/phase3/config_builders.py
+    from src.pipeline.phase3.config_builders import (
+        _resolve_phase3_final_optuna_sampler_and_pruner as _canonical_resolve_phase3_final_optuna_sampler_and_pruner,
     )
-    if str(pruner_name).strip().lower() in {"successivehalving", "successive_halving", "sha"}:
-        pruner = optuna.pruners.SuccessiveHalvingPruner()
-    else:
-        pruner = optuna.pruners.HyperbandPruner()
-    return sampler, pruner
+
+    return _canonical_resolve_phase3_final_optuna_sampler_and_pruner(
+        optuna=optuna,
+        sampler_seed=sampler_seed,
+        finalist_index=finalist_index,
+        pruner_name=pruner_name,
+    )
 
 
 def _phase3_sample_mixer_override(
@@ -9691,13 +8891,6 @@ def _phase3_fold_prune_bucket(reason: str) -> str:
     if text.startswith("gap_rule"):
         return "gap_rule"
     return "other"
-
-
-def _phase3_final_optuna_terminal_reason_label(failure_type: Any) -> str:
-    normalized = str(failure_type).strip().lower()
-    if normalized == "cuda_oom":
-        return "oom"
-    return "runtime_error"
 
 
 def _suggest_trial_value(

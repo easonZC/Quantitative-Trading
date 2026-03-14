@@ -19,6 +19,18 @@ DEFAULT_REFERENCE_GLOBS: tuple[str, ...] = (
     "artifacts/promoted/*/current/*.json",
     "runtime/state/phase3/*.json",
 )
+DEFAULT_KEEP_RUN_PATHS: tuple[str, ...] = (
+    "runs/analysis/delta_exec_phase_b_20260312-185138",
+    "runs/analysis/paper_vs_truelean_20260312-185238",
+    "runs/sensitivity/exec_tuning_grid_20260312-051335",
+    "runs/sensitivity/force_exposure_20260312-045032",
+    "runs/sensitivity/exec_limits_20260312-041403_lean",
+)
+DEFAULT_DISPOSABLE_ROOTS: tuple[str, ...] = (
+    "runs/history",
+    "runs/loop_sessions",
+    "runs/alignment_validate",
+)
 RUN_CATEGORY_SKIP: tuple[str, ...] = ("cache", "logs", "launcher_logs")
 DISPOSABLE_NAME_TOKENS: tuple[str, ...] = (
     "debug",
@@ -173,6 +185,18 @@ def _is_under(parent: Path, child: Path) -> bool:
         return False
 
 
+def _matches_any_relative_path(
+    project_root: Path,
+    run_dir: Path,
+    relative_paths: tuple[str, ...] | list[str],
+) -> bool:
+    for raw_path in relative_paths:
+        candidate = _resolve_project_path(project_root, raw_path)
+        if run_dir == candidate or _is_under(candidate, run_dir):
+            return True
+    return False
+
+
 def _summarize_files(run_dir: Path) -> tuple[list[Path], bool, bool, bool]:
     files = sorted(path for path in run_dir.rglob("*") if path.is_file())
     has_report = any(
@@ -190,6 +214,8 @@ def classify_run_dir(
     run_dir: Path,
     *,
     reference_map: dict[Path, list[str]],
+    keep_run_paths: tuple[str, ...] | list[str] = DEFAULT_KEEP_RUN_PATHS,
+    disposable_roots: tuple[str, ...] | list[str] = DEFAULT_DISPOSABLE_ROOTS,
 ) -> RunRetentionRecord:
     files, has_report, has_manifest, has_checkpoint = _summarize_files(run_dir)
     referenced_by: set[str] = set()
@@ -199,9 +225,15 @@ def classify_run_dir(
 
     reason_flags: list[str] = []
     path_text = str(run_dir.relative_to(project_root)).lower()
+    is_pinned_keep = _matches_any_relative_path(project_root, run_dir, keep_run_paths)
+    is_disposable_root = _matches_any_relative_path(project_root, run_dir, disposable_roots)
     for token in DISPOSABLE_NAME_TOKENS:
         if token in path_text:
             reason_flags.append(f"name_token:{token}")
+    if is_pinned_keep:
+        reason_flags.append("pinned_keep")
+    if is_disposable_root:
+        reason_flags.append("disposable_root")
 
     if files and all(path.name in LAUNCH_ARTIFACT_NAMES for path in files):
         reason_flags.append("launch_artifacts_only")
@@ -214,9 +246,11 @@ def classify_run_dir(
     if has_checkpoint:
         reason_flags.append("has_checkpoint")
 
-    if referenced_by:
+    if referenced_by or is_pinned_keep:
         category = "baseline"
     elif (
+        is_disposable_root
+        or
         any(flag.startswith("name_token:") for flag in reason_flags)
         or "launch_artifacts_only" in reason_flags
         or "empty_directory" in reason_flags
@@ -247,6 +281,8 @@ def audit_run_retention(
     *,
     runs_root: str = "runs",
     extra_reference_files: list[str] | None = None,
+    keep_run_paths: tuple[str, ...] | list[str] = DEFAULT_KEEP_RUN_PATHS,
+    disposable_roots: tuple[str, ...] | list[str] = DEFAULT_DISPOSABLE_ROOTS,
 ) -> list[RunRetentionRecord]:
     reference_map = collect_run_references(
         project_root,
@@ -254,7 +290,13 @@ def audit_run_retention(
     )
     run_dirs = discover_run_dirs(project_root, runs_root=runs_root)
     return [
-        classify_run_dir(project_root, run_dir, reference_map=reference_map)
+        classify_run_dir(
+            project_root,
+            run_dir,
+            reference_map=reference_map,
+            keep_run_paths=keep_run_paths,
+            disposable_roots=disposable_roots,
+        )
         for run_dir in run_dirs
     ]
 
@@ -272,6 +314,8 @@ def summarize_run_retention(records: list[RunRetentionRecord]) -> dict[str, Any]
 
 
 __all__ = [
+    "DEFAULT_DISPOSABLE_ROOTS",
+    "DEFAULT_KEEP_RUN_PATHS",
     "RunRetentionRecord",
     "audit_run_retention",
     "classify_run_dir",

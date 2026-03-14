@@ -386,6 +386,35 @@ def _phase3_validate_patchtst_trial_config(
     return True, None, details
 
 
+def _phase3_format_patchtst_validation_message(
+    *,
+    reason: str,
+    details: dict[str, Any],
+) -> str:
+    fields: list[str] = []
+    for key in (
+        "lookback",
+        "patch_len",
+        "stride",
+        "stride_ratio",
+        "patch_tokens",
+        "preferred",
+        "d_model",
+        "n_heads",
+        "allowed_n_heads",
+    ):
+        value = details.get(key)
+        if value is None:
+            continue
+        if isinstance(value, float):
+            fields.append(f"{key}={value:.6f}")
+        else:
+            fields.append(f"{key}={value}")
+    if fields:
+        return f"{reason} " + " ".join(fields)
+    return str(reason)
+
+
 def _phase3_repair_patchtst_trial_config(
     *,
     lookback: int,

@@ -151,9 +151,9 @@ echo "Wrote $OUT"
 
 ---
 
-## 4. Codex 自动改代码并推送：`scripts/codex_autopush.sh`
+## 4. Codex 自动改代码并推送：`scripts/maintenance/codex_autopush.sh`
 
-如果你还没有，建议放到 `scripts/codex_autopush.sh`：
+如果你还没有，建议把主实现放到 `scripts/maintenance/codex_autopush.sh`。顶层 `scripts/codex_autopush.sh` 可以保留成兼容包装器：
 
 ```bash
 #!/usr/bin/env bash
@@ -228,7 +228,7 @@ for ((i=1; i<=ITER_MAX; i++)); do
 
   echo "Task: $TASK_LINE"
   set +e
-  ./scripts/codex_autopush.sh "$TASK_LINE" 2>&1 | tee "runs/loop_iter_${i}.log"
+  ./scripts/maintenance/codex_autopush.sh "$TASK_LINE" 2>&1 | tee "runs/loop_iter_${i}.log"
   rc=$?
   set -e
 
@@ -293,14 +293,14 @@ ITER_MAX=15 SLEEP_SEC=20 tools/run_agent_loop.sh
 1) 在 repo 新增：
 - `AGENT_STATE.md`
 - `tools/make_context_pack.sh`
-- `scripts/codex_autopush.sh`
+- `scripts/maintenance/codex_autopush.sh`
 - `tools/run_agent_loop.sh`
 
-2) `chmod +x tools/*.sh scripts/*.sh`
+2) `chmod +x tools/*.sh scripts/*.sh scripts/pipeline/*.sh scripts/maintenance/*.sh`
 
 3) 先跑一轮单步：
 ```bash
-./scripts/codex_autopush.sh "Your small task here"
+./scripts/maintenance/codex_autopush.sh "Your small task here"
 ```
 
 4) 再跑 loop：

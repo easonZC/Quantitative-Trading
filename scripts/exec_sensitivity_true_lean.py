@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+"""Compatibility wrapper. Prefer scripts/experiments/exec_sensitivity_true_lean.py."""
+
 import runpy
 from pathlib import Path
 

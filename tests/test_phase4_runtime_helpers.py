@@ -4,7 +4,9 @@ from pathlib import Path
 
 import pandas as pd
 
+import src.train_impl as train_impl
 from src.pipeline.phase4_runtime_helpers import (
+    PROJECT_ROOT,
     _build_env_kwargs,
     _build_run_manifest,
     _resolve_eval_window_indices,
@@ -63,3 +65,7 @@ def test_build_env_kwargs_and_eval_window_smoke() -> None:
         end_date=pd.Timestamp("2024-01-03"),
     )
     assert (start_idx, end_idx) == (0, 1)
+
+
+def test_phase4_runtime_helpers_project_root_matches_repo_root() -> None:
+    assert PROJECT_ROOT == train_impl.PROJECT_ROOT

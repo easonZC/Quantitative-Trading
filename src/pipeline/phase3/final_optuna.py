@@ -9,7 +9,7 @@ import threading
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -21,17 +21,80 @@ from src.canonical_layers import (
     write_experiment_run_metadata,
 )
 from src.metrics.scoring import RANKING_DIRECTION
-from src.pipeline.phase3.common_helpers import (
-    _assert_real_k_train_locked_to_15,
-    _resolve_validation_folds as _phase23_resolve_validation_folds,
+from src.pipeline.config_loading_helpers import MODEL_ALIGNMENT_CONFIG_PATH
+from src.pipeline.model_runtime_helpers import (
+    _is_diffusion_algorithm,
+    _normalize_algorithm_name,
 )
-from src.pipeline.phase3.promotion_helpers import _phase3_default_scale_center_payload
+from src.pipeline.phase3.common_helpers import (
+    _as_list,
+    _assert_real_k_train_locked_to_15,
+    _load_json_payload,
+    _phase3_trial_state_path,
+    _phase3_trial_summary_path,
+    _resolve_validation_folds as _phase23_resolve_validation_folds,
+    _serialize_optional_path,
+    _to_optional_float,
+    _to_optional_int,
+    _to_optional_str,
+)
+from src.pipeline.phase3.config_builders import (
+    _build_phase3_final_optuna_fold_prune_hook,
+    _build_phase3_trial_runtime_configs,
+    _resolve_phase3_final_optuna_max_trials_per_model,
+    _resolve_phase3_final_optuna_sampler_and_pruner,
+    build_final_optuna_trial_specs,
+)
+from src.pipeline.phase3.final_optuna_failure_helpers import (
+    _phase3_build_final_optuna_failure_record,
+)
+from src.pipeline.phase3.final_optuna_payload_helpers import (
+    _build_final_optuna_best_trial_deploy_artifact_policy,
+    _build_final_optuna_deploy_artifact_payload,
+    _build_final_optuna_resume_artifact_policy,
+    _build_final_optuna_screening_artifact_policy,
+    _build_final_optuna_stale_deploy_artifact_payload,
+    _build_final_optuna_trial_registry_payload,
+    _build_final_optuna_trial_registry_record,
+    _resolve_final_optuna_deploy_artifact_stale_reason,
+)
+from src.pipeline.phase3.final_optuna_state_helpers import (
+    _ensure_finalist_trial_state,
+    _finalist_run_dir,
+    _finalist_trial_dir,
+    _finalist_trial_spec_path,
+    _finalist_trial_state_path,
+    _finalist_trial_summary_path,
+    _load_finalist_trial_summary_payload,
+    _update_finalist_trial_state,
+    _write_finalist_trial_spec_if_missing,
+)
+from src.pipeline.phase3.promotion_helpers import (
+    _load_phase3_rl_candidates,
+    _passes_promotion_hard_filters,
+    _phase3_default_scale_center_payload,
+)
 from src.pipeline.phase3.report_payloads import (
     build_phase3_final_optuna_best_overall_payload as _build_phase3_final_optuna_best_overall_payload,
     build_phase3_final_optuna_finalist_row_payload as _build_phase3_final_optuna_finalist_row_payload,
     build_phase3_final_optuna_report_payload as _build_phase3_final_optuna_report_payload,
     build_phase3_final_optuna_trial_row_payload as _build_phase3_final_optuna_trial_row_payload,
 )
+from src.pipeline.phase3.structural_helpers import (
+    _phase3_format_patchtst_validation_message,
+    build_structural_trial_specs,
+)
+from src.pipeline.phase3.types import (
+    FinalOptunaTrialResult,
+    FinalistCandidate,
+    PHASE3_FINAL_OPTUNA_HARD_FILTER_OBJECTIVE_PENALTY,
+    PHASE3_FINAL_OPTUNA_LEGACY_STUDY_NAMESPACE,
+    PHASE3_FINAL_OPTUNA_MIN_PRUNE_FOLDS,
+    PHASE3_FINAL_OPTUNA_STUDY_NAMESPACE,
+    STRUCTURAL_ALGORITHM_OFFSETS,
+)
+from src.pipeline.phase4.four_track_final_real import PHASE4_REAL_BLIND_START_DATE
+from src.pipeline.phase4.paths import resolve_auto_iteration_report_path as _canonical_resolve_auto_iteration_report_path
 from src.pipeline.phase4.runtime_helpers import (
     _build_env_kwargs,
     _build_fee_schedule_from_env_cfg,
@@ -45,22 +108,13 @@ from src.pipeline.promotion_payloads import (
     build_phase3_best_models_report as _build_phase3_best_models_report,
 )
 
-# Transitional dependency aliases: canonical orchestration lives here, while
-# many fine-grained Phase 3 helpers still remain in `src.train_impl`.
-FinalOptunaTrialResult = _legacy.FinalOptunaTrialResult
-FinalistCandidate = _legacy.FinalistCandidate
-MODEL_ALIGNMENT_CONFIG_PATH = _legacy.MODEL_ALIGNMENT_CONFIG_PATH
-PHASE3_FINAL_OPTUNA_HARD_FILTER_OBJECTIVE_PENALTY = _legacy.PHASE3_FINAL_OPTUNA_HARD_FILTER_OBJECTIVE_PENALTY
-PHASE3_FINAL_OPTUNA_LEGACY_STUDY_NAMESPACE = _legacy.PHASE3_FINAL_OPTUNA_LEGACY_STUDY_NAMESPACE
-PHASE3_FINAL_OPTUNA_MIN_PRUNE_FOLDS = _legacy.PHASE3_FINAL_OPTUNA_MIN_PRUNE_FOLDS
-PHASE3_FINAL_OPTUNA_STUDY_NAMESPACE = _legacy.PHASE3_FINAL_OPTUNA_STUDY_NAMESPACE
-PHASE4_REAL_BLIND_START_DATE = _legacy.PHASE4_REAL_BLIND_START_DATE
+# Transitional dependency aliases: canonical orchestration lives here, shared
+# types/constants now live in dedicated modules, while many fine-grained
+# helpers still remain in `src.train_impl`.
 PROJECT_ROOT = _legacy.PROJECT_ROOT
-STRUCTURAL_ALGORITHM_OFFSETS = _legacy.STRUCTURAL_ALGORITHM_OFFSETS
 _Phase3FinalOptunaCudaOOM = _legacy._Phase3FinalOptunaCudaOOM
 _Phase3FoldPruned = _legacy._Phase3FoldPruned
 _apply_structural_overrides = _legacy._apply_structural_overrides
-_as_list = _legacy._as_list
 _assert_best_models_dir_integrity = _legacy._assert_best_models_dir_integrity
 _assert_execution_constraints_for_real_promotion = _legacy._assert_execution_constraints_for_real_promotion
 _assert_finalists_use_phase3_roster = _legacy._assert_finalists_use_phase3_roster
@@ -70,23 +124,15 @@ _build_report_runtime_metadata = _legacy._build_report_runtime_metadata
 _clear_existing_best_model_artifacts = _legacy._clear_existing_best_model_artifacts
 _enforce_phase3_alignment_gate = _legacy._enforce_phase3_alignment_gate
 _hard_filter_rule_payload = _legacy._hard_filter_rule_payload
-_is_diffusion_algorithm = _legacy._is_diffusion_algorithm
-_load_json_payload = _legacy._load_json_payload
 _load_model_alignment_registry = _legacy._load_model_alignment_registry
 _load_optuna_module = _legacy._load_optuna_module
-_load_phase3_rl_candidates = _legacy._load_phase3_rl_candidates
 _load_promotion_hard_filters = _legacy._load_promotion_hard_filters
 _log_phase3_pinned_scale = _legacy._log_phase3_pinned_scale
-_normalize_algorithm_name = _legacy._normalize_algorithm_name
-_normalize_final_optuna_trial_summary_payload = _legacy._normalize_final_optuna_trial_summary_payload
-_passes_promotion_hard_filters = _legacy._passes_promotion_hard_filters
-_phase3_build_final_optuna_failure_record = _legacy._phase3_build_final_optuna_failure_record
 _phase3_fail_safe_cuda_cleanup = _legacy._phase3_fail_safe_cuda_cleanup
 _phase3_final_optuna_fold_prune_decision = _legacy._phase3_final_optuna_fold_prune_decision
 _phase3_final_optuna_objective_formula = _legacy._phase3_final_optuna_objective_formula
 _phase3_final_optuna_score_payload = _legacy._phase3_final_optuna_score_payload
 _phase3_fold_prune_bucket = _legacy._phase3_fold_prune_bucket
-_phase3_format_patchtst_validation_message = _legacy._phase3_format_patchtst_validation_message
 _phase3_optuna_categorical = _legacy._phase3_optuna_categorical
 _phase3_patchtst_stride = _legacy._phase3_patchtst_stride
 _phase3_resolve_patchtst_static_sampling_space = _legacy._phase3_resolve_patchtst_static_sampling_space
@@ -97,13 +143,8 @@ _phase3_soft_score_payload = _legacy._phase3_soft_score_payload
 _phase3_summary_metric_fields = _legacy._phase3_summary_metric_fields
 _phase3_summary_scale_fields = _legacy._phase3_summary_scale_fields
 _phase3_trial_sort_key = _legacy._phase3_trial_sort_key
-_phase3_trial_state_path = _legacy._phase3_trial_state_path
-_phase3_trial_summary_path = _legacy._phase3_trial_summary_path
 _phase3_validate_patchtst_optuna_sample = _legacy._phase3_validate_patchtst_optuna_sample
-_resolve_auto_iteration_report_path = _legacy._resolve_auto_iteration_report_path
 _resolve_loguniform_bounds = _legacy._resolve_loguniform_bounds
-_resolve_phase3_final_optuna_max_trials_per_model = _legacy._resolve_phase3_final_optuna_max_trials_per_model
-_resolve_phase3_final_optuna_sampler_and_pruner = _legacy._resolve_phase3_final_optuna_sampler_and_pruner
 _resolve_phase3_mode_flags = _legacy._resolve_phase3_mode_flags
 _resolve_phase3_pinned_default_scale = _legacy._resolve_phase3_pinned_default_scale
 _resolve_phase3_run_dir = _legacy._resolve_phase3_run_dir
@@ -113,14 +154,8 @@ _resolve_soft_score_weights = _legacy._resolve_soft_score_weights
 _run_single_diffusion_trial = _legacy._run_single_diffusion_trial
 _run_single_structural_sb3_trial = _legacy._run_single_structural_sb3_trial
 _safe_slug = _legacy._safe_slug
-_serialize_optional_path = _legacy._serialize_optional_path
-_to_optional_float = _legacy._to_optional_float
-_to_optional_int = _legacy._to_optional_int
-_to_optional_str = _legacy._to_optional_str
 _with_report_identity = _legacy._with_report_identity
 _write_json_atomic = _legacy._write_json_atomic
-build_final_optuna_trial_specs = _legacy.build_final_optuna_trial_specs
-build_structural_trial_specs = _legacy.build_structural_trial_specs
 select_final_optuna_finalists = _legacy.select_final_optuna_finalists
 
 
@@ -136,6 +171,10 @@ def _resolve_validation_folds(
         stage_name=stage_name,
         project_root=PROJECT_ROOT,
     )
+
+
+def _resolve_auto_iteration_report_path(final_cfg: dict[str, Any]) -> Path:
+    return _canonical_resolve_auto_iteration_report_path(PROJECT_ROOT, final_cfg)
 
 def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     seed = int(config.get("seed", 20260303))
@@ -411,101 +450,6 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     results_by_key: dict[tuple[str, int], FinalOptunaTrialResult] = {}
     results_lock = threading.Lock()
 
-    def _finalist_run_dir(finalist: FinalistCandidate) -> Path:
-        return run_dir / "finalists" / _safe_slug(finalist.finalist_id)
-
-    def _finalist_trial_dir(finalist: FinalistCandidate, trial_id: int) -> Path:
-        return _finalist_run_dir(finalist) / "trials" / f"trial_{int(trial_id):03d}"
-
-    def _finalist_trial_spec_path(trial_dir: Path) -> Path:
-        return trial_dir / "trial_spec.json"
-
-    def _finalist_trial_state_path(trial_dir: Path) -> Path:
-        return trial_dir / "trial_state.json"
-
-    def _finalist_trial_summary_path(trial_dir: Path) -> Path:
-        return trial_dir / "trial_summary.json"
-
-    def _write_finalist_trial_spec_if_missing(
-        *,
-        trial_dir: Path,
-        payload: dict[str, Any],
-    ) -> Path:
-        path = _finalist_trial_spec_path(trial_dir)
-        existing = _load_json_payload(path)
-        if not isinstance(existing, dict):
-            _write_json_atomic(path, payload)
-        return path
-
-    def _ensure_finalist_trial_state(
-        *,
-        finalist: FinalistCandidate,
-        trial_id: int,
-        trial_dir: Path,
-        trial_spec_path: Path,
-    ) -> dict[str, Any]:
-        path = _finalist_trial_state_path(trial_dir)
-        template = {
-            "manifest_version": 1,
-            "stage_name": "Phase3 final_optuna_tuning",
-            "finalist_id": finalist.finalist_id,
-            "group": finalist.group,
-            "group_rank": int(finalist.rank),
-            "variant": finalist.variant.signature,
-            "algorithm": finalist.algorithm,
-            "trial_id": int(trial_id),
-            "trial_dir": str(trial_dir),
-            "trial_spec_path": str(trial_spec_path),
-            "trial_summary_path": str(_finalist_trial_summary_path(trial_dir)),
-            "status": "pending",
-            "checkpoint_path": None,
-            "last_error": None,
-            "failure_type": None,
-            "failure_stage": None,
-            "failure_context": None,
-            "artifact_policy": {
-                "mode": "screening_only",
-                "deploy_after_trial": False,
-                "checkpoint_expected": False,
-                "checkpoint_generated": False,
-            },
-            "seed_runs": {},
-            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
-        }
-        existing = _load_json_payload(path)
-        if not isinstance(existing, dict):
-            _write_json_atomic(path, template)
-            return template
-        merged = dict(template)
-        merged.update(existing)
-        merged["seed_runs"] = dict(template["seed_runs"]) | dict(existing.get("seed_runs", {}))
-        merged["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
-        _write_json_atomic(path, merged)
-        return merged
-
-    def _update_finalist_trial_state(
-        trial_dir: Path,
-        mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
-    ) -> dict[str, Any]:
-        path = _finalist_trial_state_path(trial_dir)
-        existing = _load_json_payload(path)
-        state = dict(existing) if isinstance(existing, dict) else {}
-        updated = mutator(state)
-        if updated is None:
-            updated = state
-        updated["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
-        _write_json_atomic(path, updated)
-        return updated
-
-    def _load_finalist_trial_summary_payload(trial_dir: Path) -> dict[str, Any] | None:
-        payload = _load_json_payload(_finalist_trial_summary_path(trial_dir))
-        if not isinstance(payload, dict):
-            return None
-        return _normalize_final_optuna_trial_summary_payload(
-            trial_dir=trial_dir,
-            payload=payload,
-        )
-
     def _result_from_finalist_trial_summary(
         *,
         finalist: FinalistCandidate,
@@ -584,100 +528,35 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     def _write_final_optuna_trial_registry() -> Path:
         records: list[dict[str, Any]] = []
         for finalist in finalists:
-            trials_root = _finalist_run_dir(finalist) / "trials"
+            trials_root = _finalist_run_dir(run_dir, finalist) / "trials"
             if not trials_root.exists():
                 continue
             for trial_dir in sorted(path for path in trials_root.iterdir() if path.is_dir()):
                 spec_payload = _load_json_payload(_finalist_trial_spec_path(trial_dir))
                 state_payload = _load_json_payload(_finalist_trial_state_path(trial_dir))
                 summary_payload = _load_json_payload(_finalist_trial_summary_path(trial_dir))
-                state_dict = dict(state_payload) if isinstance(state_payload, dict) else {}
-                summary_dict = dict(summary_payload) if isinstance(summary_payload, dict) else {}
-                spec_dict = dict(spec_payload) if isinstance(spec_payload, dict) else {}
                 records.append(
-                    {
-                        "finalist_id": finalist.finalist_id,
-                        "baseline_variant": finalist.variant.signature,
-                        "algorithm": finalist.algorithm,
-                        "trial_id": int(state_dict.get("trial_id", spec_dict.get("trial_id", 0))),
-                        "status": str(state_dict.get("status", "pending")),
-                        "trial_dir": str(trial_dir),
-                        "trial_spec_path": str(_finalist_trial_spec_path(trial_dir)),
-                        "trial_state_path": str(_finalist_trial_state_path(trial_dir)),
-                        "trial_summary_path": str(_finalist_trial_summary_path(trial_dir)),
-                        "checkpoint_path": state_dict.get("checkpoint_path"),
-                        "last_error": state_dict.get("last_error"),
-                        "failure_type": state_dict.get("failure_type", summary_dict.get("failure_type")),
-                        "failure_stage": state_dict.get("failure_stage", summary_dict.get("failure_stage")),
-                        "failure_context": copy.deepcopy(
-                            dict(
-                                state_dict.get(
-                                    "failure_context",
-                                    summary_dict.get("failure_context", {}),
-                                )
-                                or {},
-                            ),
-                        ),
-                        "lookback": spec_dict.get("env", {}).get("lookback")
-                        if isinstance(spec_dict.get("env"), dict)
-                        else None,
-                        "logit_scale": spec_dict.get("mapping", {}).get("logit_scale")
-                        if isinstance(spec_dict.get("mapping"), dict)
-                        else None,
-                        "cash_scale": spec_dict.get("mapping", {}).get("cash_scale")
-                        if isinstance(spec_dict.get("mapping"), dict)
-                        else None,
-                        "topk": spec_dict.get("mapping", {}).get("topk")
-                        if isinstance(spec_dict.get("mapping"), dict)
-                        else None,
-                        "scale_source": spec_dict.get("scale_source", summary_dict.get("scale_source")),
-                        "default_scale_center": copy.deepcopy(
-                            dict(
-                                spec_dict.get(
-                                    "default_scale_center",
-                                    summary_dict.get("default_scale_center", {}),
-                                )
-                                or {},
-                            ),
-                        ),
-                        "temporal": copy.deepcopy(dict(spec_dict.get("temporal", {}))),
-                        "mixer": copy.deepcopy(dict(spec_dict.get("mixer", {}))),
-                        "mapping": copy.deepcopy(dict(spec_dict.get("mapping", {}))),
-                        "env": copy.deepcopy(dict(spec_dict.get("env", {}))),
-                        "rl": copy.deepcopy(dict(spec_dict.get("rl", {}))),
-                        "seed_runs": copy.deepcopy(dict(state_dict.get("seed_runs", {}))),
-                        "artifact_policy": copy.deepcopy(
-                            dict(
-                                state_dict.get(
-                                    "artifact_policy",
-                                    summary_dict.get("artifact_policy", {}),
-                                )
-                                or {},
-                            ),
-                        ),
-                        "metrics_agg": copy.deepcopy(dict(summary_dict.get("metrics_agg", {}))),
-                        "val_score": summary_dict.get("val_score"),
-                        "objective": copy.deepcopy(dict(summary_dict.get("objective", {})))
-                        if isinstance(summary_dict.get("objective"), dict)
-                        else {},
-                    },
+                    _build_final_optuna_trial_registry_record(
+                        finalist=finalist,
+                        trial_dir=trial_dir,
+                        spec_payload=spec_payload if isinstance(spec_payload, dict) else None,
+                        state_payload=state_payload if isinstance(state_payload, dict) else None,
+                        summary_payload=summary_payload if isinstance(summary_payload, dict) else None,
+                    ),
                 )
-        payload = {
-            "manifest_version": 1,
-            "run_id": str(run_id),
-            "stage_name": "Phase3 final_optuna_tuning",
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "trial_parallel": {
+        payload = _build_final_optuna_trial_registry_payload(
+            run_id=str(run_id),
+            trial_parallel={
                 "sb3": int(trial_parallel["sb3"]),
                 "diffusion": int(trial_parallel["diffusion"]),
             },
-            "scale_source": str(pinned_scale_cfg["scale_source"]),
-            "default_scale_center": _phase3_default_scale_center_payload(
+            scale_source=str(pinned_scale_cfg["scale_source"]),
+            default_scale_center=_phase3_default_scale_center_payload(
                 logit_scale=pinned_scale_cfg["logit_scale"],
                 cash_scale=pinned_scale_cfg["cash_scale"],
             ),
-            "records": records,
-        }
+            records=records,
+        )
         path = run_dir / "trial_registry.json"
         _write_json_atomic(path, payload)
         return path
@@ -692,13 +571,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     def _load_abandoned_legacy_trial0(finalist: FinalistCandidate) -> dict[str, Any] | None:
         if abandoned_legacy_run_dir is None:
             return None
-        trial_dir = (
-            abandoned_legacy_run_dir
-            / "finalists"
-            / _safe_slug(finalist.finalist_id)
-            / "trials"
-            / "trial_001"
-        )
+        trial_dir = _finalist_trial_dir(abandoned_legacy_run_dir, finalist, 1)
         if not trial_dir.exists():
             return None
         spec_payload = _load_json_payload(_finalist_trial_spec_path(trial_dir))
@@ -765,7 +638,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
 
     def _load_existing_finalist_results(finalist: FinalistCandidate) -> list[FinalOptunaTrialResult]:
         items: list[FinalOptunaTrialResult] = []
-        trials_root = _finalist_run_dir(finalist) / "trials"
+        trials_root = _finalist_run_dir(run_dir, finalist) / "trials"
         if not trials_root.exists():
             return items
         for trial_dir in sorted(path for path in trials_root.iterdir() if path.is_dir()):
@@ -790,7 +663,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         return items
 
     def _finalist_best_trial_deploy_dir(finalist: FinalistCandidate, trial_id: int) -> Path:
-        return _finalist_trial_dir(finalist, trial_id) / "best_trial_deploy"
+        return _finalist_trial_dir(run_dir, finalist, trial_id) / "best_trial_deploy"
 
     def _resolve_best_trial_deploy_window(
         *,
@@ -833,35 +706,10 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             probe_env.close()
         return deploy_start, deploy_end
 
-    def _resolve_deploy_artifact_stale_reason(
-        *,
-        deploy_artifact: dict[str, Any],
-        expected_start: str | None,
-        expected_end: str,
-    ) -> str | None:
-        existing_end = _to_optional_str(
-            deploy_artifact.get("deploy_window_end_date", deploy_artifact.get("deploy_end_date")),
-        )
-        existing_start = _to_optional_str(
-            deploy_artifact.get("deploy_window_start_date", deploy_artifact.get("deploy_start_date")),
-        )
-        if not existing_end:
-            return "missing_deploy_window_end"
-        try:
-            if pd.Timestamp(existing_end) >= pd.Timestamp(PHASE4_REAL_BLIND_START_DATE):
-                return "deploy_end_ge_blind_start"
-        except Exception:
-            return "invalid_deploy_window_end"
-        if existing_end != expected_end:
-            return "deploy_window_end_mismatch"
-        if expected_start is not None and existing_start not in {None, expected_start}:
-            return "deploy_window_start_mismatch"
-        return None
-
     def _materialize_final_optuna_best_trial_checkpoint(
         result: FinalOptunaTrialResult,
     ) -> FinalOptunaTrialResult:
-        trial_dir = _finalist_trial_dir(result.finalist, result.trial_id)
+        trial_dir = _finalist_trial_dir(run_dir, result.finalist, result.trial_id)
         deploy_run_dir = _finalist_best_trial_deploy_dir(result.finalist, result.trial_id)
         summary_payload = _load_json_payload(_finalist_trial_summary_path(trial_dir))
         summary_dict = dict(summary_payload) if isinstance(summary_payload, dict) else {}
@@ -890,20 +738,19 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
             existing_deploy_artifact = dict(summary_dict.get("deploy_artifact", {}) or {})
             stale_reason = None
             if result.checkpoint_path is not None and result.checkpoint_path.exists():
-                stale_reason = _resolve_deploy_artifact_stale_reason(
+                stale_reason = _resolve_final_optuna_deploy_artifact_stale_reason(
                     deploy_artifact=existing_deploy_artifact,
                     expected_start=deploy_window_start,
                     expected_end=deploy_window_end,
+                    blind_start_date=PHASE4_REAL_BLIND_START_DATE,
                 )
                 if stale_reason is None:
                     return result
             if stale_reason is not None:
-                stale_payload = {
-                    **existing_deploy_artifact,
-                    "status": "stale_full_calendar",
-                    "stale_reason": stale_reason,
-                    "stale_at_utc": datetime.now(timezone.utc).isoformat(),
-                }
+                stale_payload = _build_final_optuna_stale_deploy_artifact_payload(
+                    deploy_artifact=existing_deploy_artifact,
+                    stale_reason=stale_reason,
+                )
                 summary_dict["deploy_artifact"] = stale_payload
                 _write_json_atomic(_finalist_trial_summary_path(trial_dir), summary_dict)
                 _update_finalist_trial_state(
@@ -915,31 +762,27 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 )
                 if deploy_run_dir.exists():
                     shutil.rmtree(deploy_run_dir)
-            trial_model_cfg = _apply_structural_overrides(
-                base_model_cfg=model_cfg,
+            trial_model_cfg, trial_env_cfg, trial_rl_cfg = _build_phase3_trial_runtime_configs(
                 variant=result.finalist.variant,
-                temporal_override=copy.deepcopy(dict(result.temporal_override)),
-                mixer_override=copy.deepcopy(dict(result.mixer_override)),
-            )
-            trial_env_cfg = copy.deepcopy(env_cfg)
-            trial_env_cfg.update(
-                {
+                algorithm=result.finalist.algorithm,
+                base_env_cfg=env_cfg,
+                base_model_cfg=model_cfg,
+                base_rl_cfg=rl_cfg,
+                temporal_override=dict(result.temporal_override),
+                mixer_override=dict(result.mixer_override),
+                env_overrides={
                     "lookback": int(result.lookback),
                     "band_weight": float(result.band_weight),
                     "band_notional": float(result.band_notional),
                     "min_trade_notional": float(result.min_trade_notional),
                     "min_weight": float(result.min_weight),
                 },
+                rl_overrides=dict(result.rl_overrides),
+                apply_structural_overrides_fn=_apply_structural_overrides,
+                tiny_days=int(deploy_env_cfg["tiny_days"]),
+                episode_start_date=deploy_window_start,
+                episode_end_date=deploy_window_end,
             )
-            trial_env_cfg["episode_end_date"] = deploy_window_end
-            if deploy_window_start is not None:
-                trial_env_cfg["episode_start_date"] = deploy_window_start
-            if bool(trial_env_cfg.get("use_tiny_data", True)):
-                trial_env_cfg["tiny_days"] = int(deploy_env_cfg["tiny_days"])
-            trial_rl_cfg = copy.deepcopy(rl_cfg)
-            algo_cfg = dict(trial_rl_cfg.get(result.finalist.algorithm, {}))
-            algo_cfg.update(dict(result.rl_overrides))
-            trial_rl_cfg[result.finalist.algorithm] = algo_cfg
             print(
                 "FINAL_OPTUNA_BEST_TRIAL_DEPLOY_START "
                 f"finalist={result.finalist.finalist_id} "
@@ -1008,19 +851,14 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 f"finalist={result.finalist.finalist_id} trial_id={int(result.trial_id)}",
             )
 
-        deploy_artifact = {
-            "status": "done",
-            "checkpoint_path": str(checkpoint_path),
-            "run_dir": str(deploy_run_dir),
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "deploy_window_start_date": deploy_window_start,
-            "deploy_window_end_date": deploy_window_end,
-            "deploy_window_source": {
-                "cv_folds_path": cv_folds_path,
-                "fold_id": validation_folds[-1]["fold_id"] if validation_folds else None,
-                "policy": "phase3_train_plus_val",
-            },
-        }
+        deploy_artifact = _build_final_optuna_deploy_artifact_payload(
+            checkpoint_path=checkpoint_path,
+            deploy_run_dir=deploy_run_dir,
+            deploy_window_start=deploy_window_start,
+            deploy_window_end=deploy_window_end,
+            cv_folds_path=cv_folds_path,
+            last_validation_fold_id=validation_folds[-1]["fold_id"] if validation_folds else None,
+        )
         deploy_summary_path = deploy_run_dir / "trial_summary.json"
         deploy_summary_payload = _load_json_payload(deploy_summary_path)
         if isinstance(deploy_summary_payload, dict):
@@ -1035,12 +873,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         summary_dict.update(
             {
                 "checkpoint_path": str(checkpoint_path),
-                "artifact_policy": {
-                    "mode": "best_trial_deploy",
-                    "deploy_after_trial": False,
-                    "checkpoint_expected": True,
-                    "checkpoint_generated": True,
-                },
+                "artifact_policy": _build_final_optuna_best_trial_deploy_artifact_policy(),
                 "deploy_artifact": copy.deepcopy(deploy_artifact),
             },
         )
@@ -1055,13 +888,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                 "failure_type": None,
                 "failure_stage": None,
                 "failure_context": None,
-                "artifact_policy": {
-                    **dict(state.get("artifact_policy", {})),
-                    "mode": "best_trial_deploy",
-                    "deploy_after_trial": False,
-                    "checkpoint_expected": True,
-                    "checkpoint_generated": True,
-                },
+                "artifact_policy": _build_final_optuna_best_trial_deploy_artifact_policy(
+                    base_policy=dict(state.get("artifact_policy", {})),
+                ),
                 "deploy_artifact": copy.deepcopy(deploy_artifact),
             },
         )
@@ -1348,7 +1177,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         search_cfg=search_cfg,
                         learning_rate=learning_rate,
                     )
-                    trial_dir = _finalist_trial_dir(finalist, trial_id)
+                    trial_dir = _finalist_trial_dir(run_dir, finalist, trial_id)
                     trial_spec_payload = {
                         "manifest_version": 1,
                         "stage_name": "Phase3 final_optuna_tuning",
@@ -1471,25 +1300,10 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                                 "failure_type": None,
                                 "failure_stage": None,
                                 "failure_context": None,
-                                "artifact_policy": {
-                                    **dict(state.get("artifact_policy", {})),
-                                    "mode": str(
-                                        dict(state.get("artifact_policy", {})).get(
-                                            "mode",
-                                            "best_trial_deploy"
-                                            if cached_result.checkpoint_path is not None
-                                            else "screening_only",
-                                        ),
-                                    ),
-                                    "deploy_after_trial": bool(
-                                        dict(state.get("artifact_policy", {})).get(
-                                            "deploy_after_trial",
-                                            False,
-                                        ),
-                                    ),
-                                    "checkpoint_expected": bool(cached_result.checkpoint_path is not None),
-                                    "checkpoint_generated": bool(cached_result.checkpoint_path is not None),
-                                },
+                                "artifact_policy": _build_final_optuna_resume_artifact_policy(
+                                    base_policy=dict(state.get("artifact_policy", {})),
+                                    checkpoint_path=cached_result.checkpoint_path,
+                                ),
                             },
                         )
                         _refresh_final_optuna_trial_registry()
@@ -1506,28 +1320,25 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         )
                         return float(cached_result.val_score)
 
-                    trial_model_cfg = _apply_structural_overrides(
-                        base_model_cfg=model_cfg,
+                    trial_model_cfg, trial_env_cfg, trial_rl_cfg = _build_phase3_trial_runtime_configs(
                         variant=finalist.variant,
+                        algorithm=finalist.algorithm,
+                        base_env_cfg=env_cfg,
+                        base_model_cfg=model_cfg,
+                        base_rl_cfg=rl_cfg,
                         temporal_override=temporal_override,
                         mixer_override=mixer_override,
-                    )
-                    trial_env_cfg = copy.deepcopy(env_cfg)
-                    trial_env_cfg.update(
-                        {
+                        env_overrides={
                             "lookback": int(lookback),
                             "band_weight": float(base_env["band_weight"]),
                             "band_notional": float(base_env["band_notional"]),
                             "min_trade_notional": float(base_env["min_trade_notional"]),
                             "min_weight": float(base_env["min_weight"]),
                         },
+                        rl_overrides=dict(rl_override),
+                        apply_structural_overrides_fn=_apply_structural_overrides,
+                        tiny_days=int(env_cfg_for_dataset["tiny_days"]),
                     )
-                    if bool(trial_env_cfg.get("use_tiny_data", True)):
-                        trial_env_cfg["tiny_days"] = int(env_cfg_for_dataset["tiny_days"])
-                    trial_rl_cfg = copy.deepcopy(rl_cfg)
-                    algo_cfg_local = dict(trial_rl_cfg.get(finalist.algorithm, {}))
-                    algo_cfg_local.update(dict(rl_override))
-                    trial_rl_cfg[finalist.algorithm] = algo_cfg_local
                     _update_finalist_trial_state(
                         trial_dir,
                         lambda state: {
@@ -1540,16 +1351,13 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         },
                     )
 
-                    def _fold_prune_hook(payload: dict[str, Any]) -> tuple[bool, str | None]:
-                        return _phase3_final_optuna_fold_prune_decision(
-                            trial=trial,
-                            fold_index=int(payload.get("fold_index", 0)),
-                            fold_metrics=dict(payload.get("fold_metrics", {})),
-                            metrics_by_fold=list(payload.get("metrics_by_fold", [])),
-                            hard_filters=hard_filters,
-                            best_median_sharpe_so_far=float(best_median_sharpe_ref["value"]),
-                            min_completed_folds_before_prune=int(min_prune_folds),
-                        )
+                    _fold_prune_hook = _build_phase3_final_optuna_fold_prune_hook(
+                        trial=trial,
+                        hard_filters=hard_filters,
+                        best_median_sharpe_ref=best_median_sharpe_ref,
+                        min_completed_folds_before_prune=int(min_prune_folds),
+                        fold_prune_decision_fn=_phase3_final_optuna_fold_prune_decision,
+                    )
 
                     current_seed_index: int | None = None
                     current_run_seed: int | None = None
@@ -1854,12 +1662,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             ),
                             "seed_runs": copy.deepcopy(seed_run_payloads),
                             "objective": copy.deepcopy(objective_payload),
-                            "artifact_policy": {
-                                "mode": "screening_only",
-                                "deploy_after_trial": False,
-                                "checkpoint_expected": False,
-                                "checkpoint_generated": False,
-                            },
+                            "artifact_policy": _build_final_optuna_screening_artifact_policy(),
                         }
                         _write_json_atomic(_finalist_trial_summary_path(trial_dir), summary_payload)
                         _update_finalist_trial_state(
@@ -1872,13 +1675,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                                 "failure_type": None,
                                 "failure_stage": None,
                                 "failure_context": None,
-                                "artifact_policy": {
-                                    **dict(state.get("artifact_policy", {})),
-                                    "mode": "screening_only",
-                                    "deploy_after_trial": False,
-                                    "checkpoint_expected": False,
-                                    "checkpoint_generated": False,
-                                },
+                                "artifact_policy": _build_final_optuna_screening_artifact_policy(
+                                    base_policy=dict(state.get("artifact_policy", {})),
+                                ),
                             },
                         )
                         _store_final_result(result)
@@ -2311,7 +2110,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     + trial_id * 131
                     + algo_offset.get(finalist.algorithm, 19)
                 )
-                trial_dir = _finalist_trial_dir(finalist, trial_id)
+                trial_dir = _finalist_trial_dir(run_dir, finalist, trial_id)
                 trial_spec_payload = {
                     "manifest_version": 1,
                     "stage_name": "Phase3 final_optuna_tuning",
@@ -2359,25 +2158,10 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                             "status": "done",
                             "checkpoint_path": ckpt,
                             "last_error": None,
-                            "artifact_policy": {
-                                **dict(state.get("artifact_policy", {})),
-                                "mode": str(
-                                    dict(state.get("artifact_policy", {})).get(
-                                        "mode",
-                                        "best_trial_deploy"
-                                        if cached_result.checkpoint_path is not None
-                                        else "screening_only",
-                                    ),
-                                ),
-                                "deploy_after_trial": bool(
-                                    dict(state.get("artifact_policy", {})).get(
-                                        "deploy_after_trial",
-                                        False,
-                                    ),
-                                ),
-                                "checkpoint_expected": bool(cached_result.checkpoint_path is not None),
-                                "checkpoint_generated": bool(cached_result.checkpoint_path is not None),
-                            },
+                            "artifact_policy": _build_final_optuna_resume_artifact_policy(
+                                base_policy=dict(state.get("artifact_policy", {})),
+                                checkpoint_path=cached_result.checkpoint_path,
+                            ),
                         },
                     )
                     trial_registry_path = _refresh_final_optuna_trial_registry()
@@ -2390,32 +2174,29 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                     )
                     continue
 
-                trial_model_cfg = _apply_structural_overrides(
-                    base_model_cfg=model_cfg,
-                    variant=finalist.variant,
-                    temporal_override=dict(spec["temporal"]),
-                    mixer_override=dict(spec["mixer"]),
-                )
                 mapping_cfg = dict(spec["mapping"])
                 logit_scale = float(mapping_cfg["logit_scale"])
                 cash_scale = float(mapping_cfg["cash_scale"])
                 topk = _to_optional_int(mapping_cfg.get("topk"))
-                trial_env_cfg = copy.deepcopy(env_cfg)
-                trial_env_cfg.update(
-                    {
+                trial_model_cfg, trial_env_cfg, trial_rl_cfg = _build_phase3_trial_runtime_configs(
+                    variant=finalist.variant,
+                    algorithm=finalist.algorithm,
+                    base_env_cfg=env_cfg,
+                    base_model_cfg=model_cfg,
+                    base_rl_cfg=rl_cfg,
+                    temporal_override=dict(spec["temporal"]),
+                    mixer_override=dict(spec["mixer"]),
+                    env_overrides={
                         "lookback": int(spec["env"]["lookback"]),
                         "band_weight": float(spec["env"]["band_weight"]),
                         "band_notional": float(spec["env"]["band_notional"]),
                         "min_trade_notional": float(spec["env"]["min_trade_notional"]),
                         "min_weight": float(spec["env"]["min_weight"]),
                     },
+                    rl_overrides=dict(spec["rl"]),
+                    apply_structural_overrides_fn=_apply_structural_overrides,
+                    tiny_days=int(env_cfg_for_dataset["tiny_days"]),
                 )
-                if bool(trial_env_cfg.get("use_tiny_data", True)):
-                    trial_env_cfg["tiny_days"] = int(env_cfg_for_dataset["tiny_days"])
-                trial_rl_cfg = copy.deepcopy(rl_cfg)
-                algo_cfg = dict(trial_rl_cfg.get(finalist.algorithm, {}))
-                algo_cfg.update(dict(spec["rl"]))
-                trial_rl_cfg[finalist.algorithm] = algo_cfg
                 seed_dir = trial_dir / f"seed_1_{trial_seed}"
                 _update_finalist_trial_state(
                     trial_dir,
@@ -2578,12 +2359,7 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         },
                     ],
                     "objective": copy.deepcopy(objective_payload),
-                    "artifact_policy": {
-                        "mode": "screening_only",
-                        "deploy_after_trial": False,
-                        "checkpoint_expected": False,
-                        "checkpoint_generated": False,
-                    },
+                    "artifact_policy": _build_final_optuna_screening_artifact_policy(),
                 }
                 _write_json_atomic(_finalist_trial_summary_path(trial_dir), summary_payload)
                 _update_finalist_trial_state(
@@ -2593,13 +2369,9 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
                         "status": "done",
                         "checkpoint_path": _serialize_optional_path(checkpoint_path),
                         "last_error": None,
-                        "artifact_policy": {
-                            **dict(state.get("artifact_policy", {})),
-                            "mode": "screening_only",
-                            "deploy_after_trial": False,
-                            "checkpoint_expected": False,
-                            "checkpoint_generated": False,
-                        },
+                        "artifact_policy": _build_final_optuna_screening_artifact_policy(
+                            base_policy=dict(state.get("artifact_policy", {})),
+                        ),
                         "seed_runs": {
                             **dict(state.get("seed_runs", {})),
                             "seed_1": _build_final_seed_run_payload(
