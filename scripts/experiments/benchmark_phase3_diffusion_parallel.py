@@ -2,21 +2,28 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-
-@dataclass
-class TrialHandle:
-    trial_id: int
-    run_dir: Path
-    log_path: Path
-    process: subprocess.Popen[str]
+try:
+    from scripts.experiments.phase3_benchmark_common import (
+        PROJECT_ROOT,
+        TrialHandle,
+        build_trial_process_env,
+        query_gpu_metrics,
+        read_json_dict,
+    )
+except ModuleNotFoundError:
+    from phase3_benchmark_common import (
+        PROJECT_ROOT,
+        TrialHandle,
+        build_trial_process_env,
+        query_gpu_metrics,
+        read_json_dict,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -55,30 +62,6 @@ def _resolve_output_root(args: argparse.Namespace) -> Path:
     return Path("experiments/phase3/benchmarks/parallel_diffusion") / f"{case_name}_{stamp}"
 
 
-def _query_gpu_metrics() -> dict[str, float | None]:
-    try:
-        line = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=utilization.gpu,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            text=True,
-        ).strip().splitlines()[0]
-        gpu_util, mem_used, mem_total = [float(item.strip()) for item in line.split(",")[:3]]
-        return {
-            "gpu_util_pct": gpu_util,
-            "gpu_mem_used_mb": mem_used,
-            "gpu_mem_total_mb": mem_total,
-        }
-    except Exception:
-        return {
-            "gpu_util_pct": None,
-            "gpu_mem_used_mb": None,
-            "gpu_mem_total_mb": None,
-        }
-
-
 def _launch_trial(
     *,
     args: argparse.Namespace,
@@ -88,14 +71,10 @@ def _launch_trial(
     run_dir = group_dir / f"trial_{trial_id:03d}"
     log_path = group_dir / f"trial_{trial_id:03d}.log"
     run_dir.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    env["MKL_NUM_THREADS"] = "1"
-    env["PYTHONUNBUFFERED"] = "1"
-    env["PYTHONPATH"] = "."
+    env = build_trial_process_env()
     command = [
         sys.executable,
-        str(ROOT / "scripts/experiments/benchmark_phase3_diffusion_efficiency.py"),
+        str(Path(__file__).resolve().parent / "benchmark_phase3_diffusion_efficiency.py"),
         "--config",
         str(args.config),
         "--variant",
@@ -132,7 +111,7 @@ def _launch_trial(
     log_fp = log_path.open("w", encoding="utf-8")
     process = subprocess.Popen(
         command,
-        cwd=Path.cwd(),
+        cwd=PROJECT_ROOT,
         env=env,
         stdout=log_fp,
         stderr=subprocess.STDOUT,
@@ -144,11 +123,6 @@ def _launch_trial(
         log_path=log_path,
         process=process,
     )
-
-
-def _read_summary(summary_path: Path) -> dict[str, Any]:
-    payload = json.loads(summary_path.read_text(encoding="utf-8"))
-    return payload if isinstance(payload, dict) else {}
 
 
 def _run_group(args: argparse.Namespace, output_root: Path, concurrency: int) -> dict[str, Any]:
@@ -170,7 +144,7 @@ def _run_group(args: argparse.Namespace, output_root: Path, concurrency: int) ->
             handle = _launch_trial(args=args, group_dir=group_dir, trial_id=launched)
             active.append(handle)
 
-        gpu_samples.append(_query_gpu_metrics())
+        gpu_samples.append(query_gpu_metrics())
         time.sleep(sample_interval)
 
         still_active: list[TrialHandle] = []
@@ -184,7 +158,7 @@ def _run_group(args: argparse.Namespace, output_root: Path, concurrency: int) ->
             summary_path = handle.run_dir / "benchmark_summary.json"
             if not summary_path.exists():
                 raise RuntimeError(f"Trial {handle.trial_id} missing summary file: {summary_path}")
-            trial_summaries.append(_read_summary(summary_path))
+            trial_summaries.append(read_json_dict(summary_path))
             completed += 1
         active = still_active
 

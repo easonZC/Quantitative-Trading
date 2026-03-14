@@ -2,21 +2,28 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-
-@dataclass
-class TrialHandle:
-    trial_id: int
-    run_dir: Path
-    log_path: Path
-    process: subprocess.Popen[str]
+try:
+    from scripts.experiments.phase3_benchmark_common import (
+        PROJECT_ROOT,
+        TrialHandle,
+        build_trial_process_env,
+        query_gpu_metrics,
+        read_json_dict,
+    )
+except ModuleNotFoundError:
+    from phase3_benchmark_common import (
+        PROJECT_ROOT,
+        TrialHandle,
+        build_trial_process_env,
+        query_gpu_metrics,
+        read_json_dict,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -48,30 +55,6 @@ def _resolve_output_root(args: argparse.Namespace) -> Path:
     return Path("experiments/phase3/benchmarks/parallel_sb3") / stamp
 
 
-def _query_gpu_metrics() -> dict[str, float | None]:
-    try:
-        line = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=utilization.gpu,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            text=True,
-        ).strip().splitlines()[0]
-        gpu_util, mem_used, mem_total = [float(item.strip()) for item in line.split(",")[:3]]
-        return {
-            "gpu_util_pct": gpu_util,
-            "gpu_mem_used_mb": mem_used,
-            "gpu_mem_total_mb": mem_total,
-        }
-    except Exception:
-        return {
-            "gpu_util_pct": None,
-            "gpu_mem_used_mb": None,
-            "gpu_mem_total_mb": None,
-        }
-
-
 def _launch_trial(
     *,
     args: argparse.Namespace,
@@ -81,11 +64,7 @@ def _launch_trial(
     run_dir = group_dir / f"trial_{trial_id:03d}"
     log_path = group_dir / f"trial_{trial_id:03d}.log"
     run_dir.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    env["MKL_NUM_THREADS"] = "1"
-    env["PYTHONUNBUFFERED"] = "1"
-    env["PYTHONPATH"] = "."
+    env = build_trial_process_env()
     command = [
         sys.executable,
         str(Path(__file__).resolve().parent / "benchmark_phase3_sb3_efficiency.py"),
@@ -121,6 +100,7 @@ def _launch_trial(
     fp = log_path.open("w", encoding="utf-8")
     process = subprocess.Popen(
         command,
+        cwd=PROJECT_ROOT,
         stdout=fp,
         stderr=subprocess.STDOUT,
         text=True,
@@ -140,8 +120,7 @@ def _collect_trial_summary(handle: TrialHandle) -> dict[str, Any]:
         raise RuntimeError(
             f"Trial {handle.trial_id} did not produce benchmark_summary.json. See log: {handle.log_path}"
         )
-    with summary_path.open("r", encoding="utf-8") as fp:
-        return json.load(fp) or {}
+    return read_json_dict(summary_path)
 
 
 def _run_group(
@@ -169,7 +148,7 @@ def _run_group(
             active.append(handle)
             next_trial_id += 1
 
-        gpu_samples.append(_query_gpu_metrics())
+        gpu_samples.append(query_gpu_metrics())
         time.sleep(float(args.sample_interval))
 
         still_active: list[TrialHandle] = []

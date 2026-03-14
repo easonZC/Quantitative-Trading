@@ -3,33 +3,25 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+
+try:
+    from scripts.experiments.phase3_benchmark_common import (
+        load_baseline_variant,
+        sanitize_thread_env,
+    )
+except ModuleNotFoundError:
+    from phase3_benchmark_common import load_baseline_variant, sanitize_thread_env
 
 
-def _sanitize_thread_env() -> None:
-    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
-        current = os.environ.get(key, "").strip()
-        try:
-            parsed = int(current)
-        except Exception:
-            parsed = None
-        if parsed is None or parsed <= 0:
-            os.environ[key] = "1"
-
-
-_sanitize_thread_env()
+sanitize_thread_env()
 
 from src.train_impl import (
     STRUCTURAL_ALGORITHM_OFFSETS,
-    MatrixVariant,
     _apply_structural_overrides,
     _load_config,
-    _parse_variant_signature,
-    _resolve_baseline_report_path,
     _resolve_dataset_paths,
     _resolve_phase3_mode_flags,
     _resolve_validation_folds,
@@ -135,29 +127,6 @@ def _resolve_run_dir(args: argparse.Namespace) -> Path:
     return Path("experiments/phase3/benchmarks/sb3_efficiency") / stamp / case_name
 
 
-def _load_baseline_variant(auto_cfg: dict[str, Any], variant_name: str) -> MatrixVariant:
-    report_path = _resolve_baseline_report_path(auto_cfg)
-    with report_path.open("r", encoding="utf-8") as fp:
-        payload = json.load(fp) or {}
-    selected_models = list(payload.get("selected_models", []))
-    if not selected_models:
-        raise RuntimeError(f"Baseline report has no selected models: {report_path}")
-
-    available = {str(item.get("variant", "")): item for item in selected_models}
-    if variant_name not in available:
-        raise RuntimeError(
-            f"Variant {variant_name!r} is not present in baseline report {report_path}. "
-            f"Available: {sorted(available)}",
-        )
-
-    temporal, mixer, execution_mapping = _parse_variant_signature(variant_name)
-    return MatrixVariant(
-        temporal=temporal,
-        mixer=mixer,
-        execution_mapping=execution_mapping,
-    )
-
-
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
@@ -170,7 +139,7 @@ def main() -> None:
     auto_cfg = dict(config.get("auto_iteration", {}))
     seed = int(config.get("seed", 20260303))
 
-    variant = _load_baseline_variant(auto_cfg, args.variant)
+    variant = load_baseline_variant(auto_cfg, args.variant)
 
     search_cfg_local = copy.deepcopy(search_cfg)
     search_cfg_local["logit_scales"] = [float(args.logit_scale)]
