@@ -24,12 +24,65 @@ Use this directory with the following rule:
 - if a rule is still active, it should eventually be absorbed back into the
   canonical docs
 - if a note only records process/history/evidence, it should stay archived here
+- if the active home is already clear from the absorption map below, prefer the
+  current doc and use the archived file only for rationale or evidence
 
 Current consolidation index:
 
 - `DOCS_ABSORPTION_AND_ROOT_SURFACE_PLAN_20260315.md`
 - `LEAN_ROOT_AND_INTERNAL_SURFACE_AUDIT_20260315.md`
 - `ROOT_SURFACE_MIGRATION_CHECKLIST_20260315.md`
+
+## Absorption Map
+
+Use this map before reopening an old dated override as if it were still the live contract.
+
+### `PHASE2_STRUCTURE_OVERRIDE_20260304.md`
+
+Current active home:
+
+- `../PIPELINE.md`
+  - Phase 2 order, official config, and two-stage reduction summary
+- `../ARCHITECTURE.md`
+  - long-lived design rationale and system boundary
+
+Archive doc role now:
+
+- detailed migration log
+- performance / acceleration history
+- historical rationale for the reduction path
+
+### `PHASE3_OVERRIDE_20260305.md`
+
+Current active home:
+
+- `../PIPELINE.md`
+  - active Phase 3 / Phase 4 order and current stage rules
+- `../MODEL_ZOO.md`
+  - registry, roster, implementation status
+- `../ALIGNMENT.md`
+  - admission boundary, smoke / banned rules, metadata requirements
+
+Archive doc role now:
+
+- detailed rollout log
+- implementation change evidence
+- historical rationale for roster and Optuna transition
+
+### `MODEL_ZOO_ALIGNMENT_AUDIT_20260305.md`
+
+Current active home:
+
+- `../MODEL_ZOO.md`
+  - registry and implementation-status surface
+- `../ALIGNMENT.md`
+  - alignment-tier and admission-rule surface
+
+Archive doc role now:
+
+- audit evidence
+- reasoning trace
+- external-anchor comparison notes
 
 Recently absorbed root-level dated docs now archived here:
 

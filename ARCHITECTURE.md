@@ -37,13 +37,23 @@
 > - `docs/REPO_GLOSSARY.md`：当前术语与目录语义词汇表。
 > - `docs/MODEL_ZOO.md` + `docs/ALIGNMENT.md`：模型 registry、Phase 3 候选算法口径、对齐分层与准入规则。
 > - `docs/CROSS_ASSET_MIXER.md`：当前 `Cross-Asset Mixer` 的补充实现说明，重点覆盖 mask 契约、已实现 mixer 家族与推荐但未默认落地的 late-fusion 方案。
+> - `docs/OPERATOR_RUNBOOK.md`：当前日常 inspection / audit / promoted-model / retention-review 手册。
 > - `docs/PHASE4_CALIBRATION_PLAYBOOK.md`：当前 Phase 4 friction calibration 的详细执行手册。
 > - `docs/archive/status/PHASE2_STRUCTURE_OVERRIDE_20260304.md` 与 `docs/archive/status/PHASE3_OVERRIDE_20260305.md` 保留为详细迁移说明与设计理由；若与当前合同冲突，应优先以 `PIPELINE.md`、`ARTIFACTS.md`、`docs/CURRENT_CONTRACT.md`、`docs/REPO_GLOSSARY.md`、`docs/MODEL_ZOO.md`、`docs/ALIGNMENT.md` 为准。
 
 > **📐 本文档当前角色（2026-03-15）**：
 > - `ARCHITECTURE.md` 优先承载长期稳定的系统原则、研究边界、模块责任与高层设计 rationale。
 > - “现在该怎么跑、当前哪些 state/pointer 才是有效控制面、目录名在当前 repo 中分别表示什么”，优先看 `PIPELINE.md`、`ARTIFACTS.md`、`docs/CURRENT_CONTRACT.md`、`docs/REPO_GLOSSARY.md`。
+> - “当前哪几个 promoted model 正在生效、preflight / retention / promotion-chain 该怎么查”，优先看 `docs/OPERATOR_RUNBOOK.md`。
 > - 带日期的 override / audit 文档主要保留为迁移理由与历史证据，不再充当第一读取入口。
+
+> **🧭 历史 override 吸收状态（2026-03-16）**：
+> - `PHASE2_STRUCTURE_OVERRIDE_20260304.md` 的当前生效高层合同，已吸收到 `PIPELINE.md` 中关于 Phase 2 two-stage reduction 的说明；旧文档现在主要保留性能演进与迁移理由。
+> - `PHASE3_OVERRIDE_20260305.md` 的当前生效高层合同，已分别吸收到：
+>   - `PIPELINE.md`：active Phase 3 / Phase 4 流程与默认 stage 规则
+>   - `docs/MODEL_ZOO.md`：registry、roster 与实现状态
+>   - `docs/ALIGNMENT.md`：formal admission boundary
+> - `MODEL_ZOO_ALIGNMENT_AUDIT_20260305.md` 的当前生效结论，已沉淀到 `docs/MODEL_ZOO.md` 与 `docs/ALIGNMENT.md`；旧文档现在主要保留审计证据与推理过程。
 
 ---
 
