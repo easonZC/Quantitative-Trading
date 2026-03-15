@@ -825,8 +825,8 @@ dotnet build QuantConnect.Lean.sln -c Release
 - `docs/PREFLIGHT_REPAIR_PLAYBOOK.md`：preflight repair 说明
 - `docs/LEAN_GUIDE.md`：LEAN / Phase 4 细则
 - `docs/CODEX_AUTOPILOT_RUNBOOK.md`：无人值守 Codex loop 手册
-- `docs/archive/repo_cleanup/`：结构清理规划历史
-- `docs/archive/status/`：阶段性状态、override、迁移快照
+- `docs/archive/repo_cleanup/README.md`：结构清理规划历史索引
+- `docs/archive/status/README.md`：阶段性状态、override、迁移快照索引
 
 ---
 
@@ -1605,5 +1605,5 @@ Do not reverse that order.
 - `docs/PREFLIGHT_REPAIR_PLAYBOOK.md`: preflight repair guidance
 - `docs/LEAN_GUIDE.md`: LEAN and Phase 4 details
 - `docs/CODEX_AUTOPILOT_RUNBOOK.md`: unattended Codex loop handbook
-- `docs/archive/repo_cleanup/`: historical cleanup planning
-- `docs/archive/status/`: point-in-time status, overrides, and migration snapshots
+- `docs/archive/repo_cleanup/README.md`: index for historical cleanup planning
+- `docs/archive/status/README.md`: index for point-in-time status, overrides, and migration snapshots

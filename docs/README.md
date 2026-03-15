@@ -78,19 +78,10 @@ Dated override / status docs that were absorbed out of the active surface now
 live under:
 
 - `archive/status/`
-
-Important examples:
-
-- `archive/status/PHASE2_STRUCTURE_OVERRIDE_20260304.md`
-- `archive/status/PHASE3_OVERRIDE_20260305.md`
-- `archive/status/MODEL_ZOO_ALIGNMENT_AUDIT_20260305.md`
-- `archive/status/PHASE3_STATUS_20260308.md`
-- `archive/status/PHASE3_ARCHIVE_AND_SB3_LEADERBOARD_20260309.md`
-- `archive/status/PHASE3_DIFFUSION_PROGRESSIVE_SCHEDULE_20260309.md`
-
-For the absorption plan and rationale, see:
-
-- `archive/status/DOCS_ABSORPTION_AND_ROOT_SURFACE_PLAN_20260315.md`
+- start from `archive/status/README.md` before opening a dated note directly
+- use `archive/repo_cleanup/README.md` for older structure-cleanup planning
+- use `archive/status/DOCS_ABSORPTION_AND_ROOT_SURFACE_PLAN_20260315.md` only
+  when you specifically need the larger absorption rationale trail
 
 Practical rule:
 
@@ -148,10 +139,12 @@ Use these only when the task actually needs them:
 Historical cleanup planning remains under:
 
 - `archive/repo_cleanup/`
+- `archive/repo_cleanup/README.md` is the index for that planning layer
 
 Point-in-time migration, audit, and status snapshots now live under:
 
 - `archive/status/`
+- `archive/status/README.md` is the index for that status layer
 
 Practical rule:
 

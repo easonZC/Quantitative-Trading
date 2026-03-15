@@ -40,6 +40,7 @@
 > - `docs/OPERATOR_RUNBOOK.md`：当前日常 inspection / audit / promoted-model / retention-review 手册。
 > - `docs/PHASE4_CALIBRATION_PLAYBOOK.md`：当前 Phase 4 friction calibration 的详细执行手册。
 > - `docs/archive/status/PHASE2_STRUCTURE_OVERRIDE_20260304.md` 与 `docs/archive/status/PHASE3_OVERRIDE_20260305.md` 保留为详细迁移说明与设计理由；若与当前合同冲突，应优先以 `PIPELINE.md`、`ARTIFACTS.md`、`docs/CURRENT_CONTRACT.md`、`docs/REPO_GLOSSARY.md`、`docs/MODEL_ZOO.md`、`docs/ALIGNMENT.md` 为准。
+> - 若要浏览更广泛的历史迁移说明，先看 `docs/archive/status/README.md` 与 `docs/archive/repo_cleanup/README.md`，再决定是否下钻到具体 dated note。
 
 > **📐 本文档当前角色（2026-03-15）**：
 > - `ARCHITECTURE.md` 优先承载长期稳定的系统原则、研究边界、模块责任与高层设计 rationale。
