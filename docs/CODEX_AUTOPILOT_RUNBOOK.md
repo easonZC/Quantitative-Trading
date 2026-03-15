@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `tools/make_context_pack.sh` | context pack 生成器 | 收集最小必要上下文，供 Codex 执行前读取 |
 | `scripts/maintenance/codex_autopush.sh` | 单轮自动执行器 | 新建分支、生成 pack、调用 Codex、跑 `pytest -q`、有改动则提交并 push |
-| `tools/run_agent_loop.sh` | 无人值守循环器 | 从 `TODO.md` 提取未完成任务，多轮调用 `codex_autopush.sh` |
+| `tools/run_agent_loop.sh` | 无人值守循环器 | 从 `TODO.md` 或 `TODO_FILE` 指向的文件提取未完成任务，多轮调用 `codex_autopush.sh` |
 | `tools/README.md` | 工具目录索引 | 说明 `tools/` 的职责边界 |
 
 配套文档：
@@ -45,6 +45,7 @@
 - 如果你要跑 loop，根目录需要有 `TODO.md`
 - loop 会读取第一条 `- [ ] ...` 任务
 - 任务完成后，外层 prompt 会要求 Codex 把该项改成 `- [x]`
+- 如果不想用默认文件名，可通过 `TODO_FILE=/path/to/file.md` 覆盖
 
 最小示例：
 
@@ -62,6 +63,7 @@
 - `tools/make_context_pack.sh` 会在文件存在时自动收录
 - `codex_autopush.sh` 不依赖它才能运行
 - 适合记录：当前阶段、下一步、最近失败原因、人工决策备注
+- 如果需要别名路径，可通过 `AGENT_STATE_FILE=/path/to/file.md` 覆盖
 
 建议内容：
 
@@ -93,8 +95,8 @@
 5. `ARCHITECTURE.md`、`docs/MODEL_ZOO.md`、`docs/LEAN_GUIDE.md`、`docs/CROSS_ASSET_MIXER.md` 的关键摘录
 6. 固定的收尾要求：
    - 通过 `pytest -q`
-   - 勾掉 `TODO.md` 当前任务
-   - 更新 `AGENT_STATE.md`
+   - 如果存在 TODO 文件且任务来自其中，勾掉当前任务
+   - 如果存在 `AGENT_STATE` 文件，写入简短 checkpoint
    - 提交并 push
 
 典型调用：
@@ -138,11 +140,12 @@ tools/make_context_pack.sh runs/_context_pack.txt
 
 当前行为和约束：
 
-- 从 `TODO.md` 读取第一条未完成任务
+- 从 `TODO.md` 或 `TODO_FILE` 读取第一条未完成任务
 - 为任务追加一段固定护栏 prompt
 - 调用 `./scripts/maintenance/codex_autopush.sh`
 - 日志写到 `runs/loop_sessions/<session_id>/`
 - 连续失败达到 5 次时自动创建 `STOP`
+- 如果没有 TODO 文件，会直接报错退出，而不是隐式创建
 
 典型调用：
 
@@ -212,6 +215,12 @@ Update docs/README links if needed.
 
 ```bash
 ITER_MAX=10 SLEEP_SEC=20 tools/run_agent_loop.sh
+```
+
+如果你想覆盖默认路径：
+
+```bash
+TODO_FILE=runtime/agent/TODO.md AGENT_STATE_FILE=runtime/agent/AGENT_STATE.md tools/run_agent_loop.sh
 ```
 
 如果某些 shell 文件执行位在迁移后丢失，再补一次：

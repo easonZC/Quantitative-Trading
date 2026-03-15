@@ -6,8 +6,10 @@ Current contents:
 
 - `make_context_pack.sh`
   - builds a compact context pack for unattended Codex/agent loops
+  - reads `AGENT_STATE.md` / `TODO.md` by default and supports `AGENT_STATE_FILE` / `TODO_FILE` overrides
 - `run_agent_loop.sh`
   - runs a guarded unattended task loop around TODO-driven agent execution
+  - requires a TODO file with `- [ ] ...` items and treats `AGENT_STATE` as optional state notes
 
 Use this directory when the task is:
 

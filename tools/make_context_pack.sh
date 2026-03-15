@@ -6,13 +6,15 @@ need_cmd rg
 need_cmd git
 
 OUT=${1:-runs/_context_pack.txt}
+STATE_FILE=${AGENT_STATE_FILE:-AGENT_STATE.md}
+TODO_FILE=${TODO_FILE:-TODO.md}
 mkdir -p "$(dirname "$OUT")"
 
 echo "### 0) AGENT_STATE" > "$OUT"
-test -f AGENT_STATE.md && sed -n '1,220p' AGENT_STATE.md >> "$OUT" || echo "(missing AGENT_STATE.md)" >> "$OUT"
+test -f "$STATE_FILE" && sed -n '1,220p' "$STATE_FILE" >> "$OUT" || echo "(missing ${STATE_FILE})" >> "$OUT"
 
 echo -e "\n### 0.5) TODO.md (Roadmap)" >> "$OUT"
-test -f TODO.md && cat TODO.md >> "$OUT" || echo "(missing TODO.md)" >> "$OUT"
+test -f "$TODO_FILE" && cat "$TODO_FILE" >> "$OUT" || echo "(missing ${TODO_FILE})" >> "$OUT"
 
 echo -e "\n### 1) git status (porcelain)" >> "$OUT"
 git status --porcelain=v1 >> "$OUT" || true
@@ -33,8 +35,21 @@ cat <<'REQ' >> "$OUT"
 - Must run and pass: pytest -q
 - If training is involved, also run: python -m src.train --config <...> --dry-run (or a fast smoke run)
 - After success:
-  1) Check off your task in TODO.md by changing [ ] to [x]
-  2) Update AGENT_STATE.md (write short record under Checkpoints)
+REQ
+
+if [[ -f "$TODO_FILE" ]]; then
+  printf '  1) If this task came from %s, check it off by changing [ ] to [x]\n' "$TODO_FILE" >> "$OUT"
+else
+  printf '  1) No TODO file is present; do not create one unless the task explicitly asks for it\n' >> "$OUT"
+fi
+
+if [[ -f "$STATE_FILE" ]]; then
+  printf '  2) Update %s with a short checkpoint note if the task changes repo state\n' "$STATE_FILE" >> "$OUT"
+else
+  printf '  2) No AGENT_STATE file is present; do not create one unless the task explicitly asks for it\n' >> "$OUT"
+fi
+
+cat <<'REQ' >> "$OUT"
   3) git add -A && git commit -m "<capsule>" && git push
 REQ
 

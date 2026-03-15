@@ -10,11 +10,14 @@ ITER_MAX=${ITER_MAX:-100}
 SLEEP_SEC=${SLEEP_SEC:-60}
 FAIL_THRESHOLD=5  # 连续失败 5 次就开启熔断
 fail_count=0
+TODO_FILE=${TODO_FILE:-TODO.md}
+STATE_FILE=${AGENT_STATE_FILE:-AGENT_STATE.md}
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || { echo "Missing dependency: $1"; exit 2; }; }
 need_cmd rg
 need_cmd git
 need_cmd tee
+need_cmd date
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
@@ -27,6 +30,13 @@ SESSION_ID="$(date +%Y%m%d-%H%M%S)"
 SESSION_DIR="runs/loop_sessions/${SESSION_ID}"
 mkdir -p "$SESSION_DIR"
 echo "Starting new Agent Loop Session: ${SESSION_ID}"
+printf "todo_file=%s\nagent_state_file=%s\n" "$TODO_FILE" "$STATE_FILE" > "${SESSION_DIR}/session_inputs.txt"
+
+if [[ ! -f "$TODO_FILE" ]]; then
+  echo "Missing TODO file: ${TODO_FILE}"
+  echo "Create it with one or more '- [ ] ...' tasks before starting the loop."
+  exit 2
+fi
 
 for ((i=1; i<=ITER_MAX; i++)); do
   echo "=== Iteration $i/$ITER_MAX ==="
@@ -41,10 +51,10 @@ for ((i=1; i<=ITER_MAX; i++)); do
 
   # 2. 任务提取 (这是 Agent 的灵魂)
   # 2. 从 TODO.md 提取第一项未完成的任务
-  TASK_LINE=$(rg -n "^- \[ \] " TODO.md | head -n 1 | sed 's/^[0-9]*:- \[ \] *//')
+  TASK_LINE=$(rg -n "^- \[ \] " "$TODO_FILE" | head -n 1 | sed 's/^[0-9]*:- \[ \] *//')
   
   if [[ -z "${TASK_LINE}" ]]; then
-    echo "🎉 没有发现未完成的 [ ] 任务。TODO.md 已全部完成！安全停机。"
+    echo "No unfinished '- [ ]' tasks found in ${TODO_FILE}. Exiting cleanly."
     exit 0
   fi
   
@@ -54,8 +64,8 @@ for ((i=1; i<=ITER_MAX; i++)); do
 【系统级终极指令】：
 1. 你的核心任务是完成上面这句话描述的业务逻辑。严禁为了 1% 的边缘用例（比如配置文件别名冲突）去写几十个无用的单元测试！写完主链路能跑通即可。
 2. 当你认为代码修改完毕并通过测试后：
-   a) 你必须打开项目根目录的 TODO.md 文件，找到你刚才执行的这个任务，将开头的 '- [ ]' 修改为 '- [x]'。
-   b) 你必须打开项目根目录的 AGENT_STATE.md 文件，将你的执行记录简要更新至该文件。
+   a) 你必须打开项目根目录的 ${TODO_FILE} 文件，找到你刚才执行的这个任务，将开头的 '- [ ]' 修改为 '- [x]'。
+   b) 如果项目根目录存在 ${STATE_FILE}，将你的执行记录简要更新至该文件；如果它不存在，不要仅为了这一步额外创建新文件。
 3. 如果上下文中存在 runs/_last_pytest.log 且内容为报错，你的【首要任务】是先查明并修复该报错（往往发生在上一次循环中），修复后再次确保核心逻辑跑通。所有代码和文档修改将被外层脚本自动 commit，你无需手动执行 git 操作！"
 
   # 3. 执行核心 (调用 autopush)
