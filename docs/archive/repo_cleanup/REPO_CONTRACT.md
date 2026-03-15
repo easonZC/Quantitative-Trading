@@ -1,11 +1,20 @@
 # Repository Contract
 
-This file defines the current semantic contract of the repository.
+This file defines a cleanup-era snapshot of the semantic contract of the
+repository.
 It is documentation only. It does not change runtime behavior.
+
+Execution addendum:
+- later cleanup waves removed the temporary `repo_catalog/` root surface
+- later cleanup waves replaced the old root config namespace with:
+  - `conf/release/phase3/`
+  - `archive/conf/recovery/phase3/`
+- later cleanup waves removed the former `docs/Lean/` duplicate mirror
 
 ## Search Policy
 - High-priority search targets: `src/`, `conf/`, `runtime/state/`, `artifacts/promoted/`, `tests/`, top-level docs.
-- Low-priority search targets: `runs/`, `logs/`, `data/backups/`, `docs/Lean/`, local env/cache/noise paths.
+- Low-priority search targets: `runs/`, `logs/`, `data/backups/`, historical
+  mentions of the former duplicate LEAN mirror, local env/cache/noise paths.
 - Rule of thumb: search code/config first; search `runs/` only when the task is about historical artifacts, reports, or provenance.
 
 ## 1. Canonical Source
@@ -77,7 +86,8 @@ It is documentation only. It does not change runtime behavior.
   - `runs/tmp/`
   - `runs/history/`
   - `runs/loop_sessions/`
-  - future-only current-phase indexes under `experiments/phase2/`, `experiments/phase3/`, `experiments/phase4/`
+  - current tracked phase indexes under `experiments/phase2/`,
+    `experiments/phase3/`, `experiments/phase4/`
 - Search priority: low by default.
 - Notes:
   - `runs/` is not source code.
@@ -89,7 +99,7 @@ It is documentation only. It does not change runtime behavior.
 - Current paths:
   - `runs/analysis/`
   - `runs/sensitivity/`
-  - future-only analysis outputs under `analysis/`
+  - current preferred home for newer small analysis outputs under `analysis/`
 - Search priority:
   - medium for historical/result questions
   - low for code changes
@@ -116,7 +126,8 @@ It is documentation only. It does not change runtime behavior.
 - Search priority: low unless the task is specifically about LEAN integration.
 - Notes:
   - `Lean/` is the intended canonical LEAN tree.
-  - `docs/Lean/` is not the preferred vendor root.
+  - the former `docs/Lean/` duplicate mirror was removed later and should only
+    be interpreted as historical context if it appears in archive docs.
 
 ## 9. Local Workspace Noise
 - Purpose: local environment, caches, editor metadata, and compiled leftovers.
@@ -135,18 +146,24 @@ It is documentation only. It does not change runtime behavior.
   - `runs/matrix/20260305-084346/`
   - promoted into `baseline_models/`
 - Phase 3 winner source:
-  - `runs/auto_iteration/20260308-120421/`
+  - `archive/legacy_runs/runs/auto_iteration/20260308-120421/`
   - `runs/final_optuna/20260311-040209/`
   - promoted into `best_models/`
-  - canonical metadata indexed under `artifacts/promoted/phase3_winners/current/`
+  - canonical metadata indexed under
+    `artifacts/promoted/phase3_winners/current/pointer_manifest.json`
 - Phase 4 current result chain:
   - `runs/friction_calibration/20260312-021636/`
   - `runs/reports/20260312-025222/`
   - `runs/reports/20260312-033116/`
   - `runs/paper_trading/20260312-182330/`
-  - canonical metadata indexed under `artifacts/promoted/phase4_locked/current/`, `artifacts/promoted/phase4_production/current/`, and `artifacts/promoted/phase4_paper/current/`
+  - canonical metadata indexed under
+    `artifacts/promoted/phase4_locked/current/pointer_manifest.json`,
+    `artifacts/promoted/phase4_production/current/pointer_manifest.json`, and
+    `artifacts/promoted/phase4_paper/current/pointer_manifest.json`
 
 ## 11. Practical Rule For Future Cleanup
 - Treat `src/`, `conf/`, `tests/`, promoted artifacts, and canonical data as protected.
 - Treat `runtime/state/`, `artifacts/promoted/`, and `experiments/` as the new semantic layers to extend.
-- Treat `runs/`, `logs/`, `data/backups/`, and duplicate vendor trees as documentation- or migration-managed areas, not primary implementation targets.
+- Treat `runs/`, `logs/`, `data/backups/`, and former duplicate-vendor history
+  described in archive docs as documentation- or migration-managed areas, not
+  primary implementation targets.

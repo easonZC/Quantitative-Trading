@@ -1,7 +1,17 @@
 # Wave 2 Implementation Slice
 
+Execution addendum:
+- this file captures the proposed first Wave 2 slice before execution
+- later cleanup waves have already completed much of the metadata/state root
+  work described here:
+  - canonical promoted pointer surfaces under `artifacts/promoted/`
+  - canonical active Phase 3 runtime pointer under `runtime/state/phase3/`
+  - release configs moved to `conf/release/phase3/`
+  - historical recovery configs moved to `archive/conf/recovery/phase3/`
+  - the former `docs/Lean/` duplicate mirror was removed in a separate cleanup
+
 ## Proposed Next Slice
-The next smallest practical implementation slice should be:
+At proposal time, the next smallest practical implementation slice was:
 - introduce a canonical promoted-artifact metadata root under `artifacts/promoted/`
 - introduce a canonical mutable-state root under `runtime/state/phase3/`
 - keep all existing payloads and historical directories in place

@@ -3,6 +3,15 @@
 This matrix is planning only.
 It describes the safest semantic target for important path families without moving anything yet.
 
+Execution addendum:
+
+- on `2026-03-15`, the release-config surface discussed elsewhere in this
+  cleanup wave was moved to `conf/release/phase3/`
+- on `2026-03-15`, the historical recovery-config surface discussed elsewhere in
+  this cleanup wave was moved to `archive/conf/recovery/phase3/`
+- on `2026-03-15`, the former `docs/Lean/` duplicate mirror was removed from
+  the working tree
+
 | Current Path | Current Semantic Role | Future Target Semantic Role | Proposed Future Location | Migrate Now? | Compatibility Needed? | Compatibility Mechanism | Risk | Notes |
 |---|---|---|---|---|---|---|---|---|
 | `baseline_models/` | Phase 2 promoted checkpoints + baseline manifest | Canonical promoted Phase 2 bundle | `artifacts/promoted/phase2_baselines/current/` | future only | yes | pointer manifest first; later optional dual-write of small metadata | medium | Keep legacy root live until all readers stop assuming `baseline_models/`. |
@@ -22,5 +31,5 @@ It describes the safest semantic target for important path families without movi
 | `backups/` | Top-level tarballs / backup manifests | Canonical archive root | `archive/backups/` | later | no | leave as-is | low | Not part of active pipeline. |
 | `data/backups/` | Archived-in-place data/scripts/docs inside canonical data namespace | Canonical archive root | `archive/legacy_data_backups/` | later | no | leave as-is | medium | Pollutes `data/`; not worth touching before archive pass. |
 | `Lean/` | Likely live vendor / external engine tree | Canonical vendor root | `vendor/lean/` | later | yes | explicit canonical selection in docs first; path shim only if code depends on current root | high | Do not move in Wave 2. |
-| `docs/Lean/` | Duplicate LEAN-like tree, not preferred source of truth | Legacy/archive vendor duplicate | `archive/vendor_docs_lean/` or leave archived in place | never in Wave 2 | no | leave as-is with legacy marker | medium | Do not delete or rename yet. |
-| `conf/exec/baseline_report_phase3_active.json` | Mutable Phase 3 baseline-selection state stored under config | Canonical runtime state | `runtime/state/phase3/baseline_report_active.json` | yes, metadata/state only | yes | dual-write first; later config fallback/read-prefer-new | medium | Highest-value state/config separation target. |
+| former `docs/Lean/` | Duplicate LEAN-like tree, not preferred source of truth at audit time | Legacy/archive vendor duplicate | `archive/vendor_docs_lean/` or remove after explicit audit | executed later | no | explicit exact-path deletion after audit | medium | Removed on `2026-03-15`; keep this row only as planning history. |
+| `conf/exec/baseline_report_phase3_active.json` | Mutable Phase 3 baseline-selection state stored under config | Canonical runtime state | `runtime/state/phase3/baseline_report_active.json` | yes, metadata/state only | yes | dual-write first; later config fallback/read-prefer-new | medium | Canonical active pointer now exists at `runtime/state/phase3/baseline_report_active.pointer.json`. |

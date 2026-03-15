@@ -39,6 +39,10 @@ Phase2/Phase3/Phase4 关键报告条目统一写入：
 ## 6. 变更原则
 - 任何影响历史可比性的实现变更，必须 bump `impl_mode_version`。
 - 新增算法 key 必须先登记到 `conf/model_alignment.yaml`，再接入训练流水线。
+- 对齐准入与当前 roster 是两个独立概念：
+  - `conf/model_alignment.yaml` 定义“能否进入正式比较”的语义边界
+  - `conf/exec/rl_candidates.yaml` 定义“当前 Phase 3 默认实际会调度哪些 key”
+  - 因此一个 key 可以保持已实现且对齐可接受，但仍然不在当前默认 roster 中
 
 ## 7. 最小验证脚本
 - 脚本：`scripts/experiments/validate_alignment_patchtst_diffusion.py`

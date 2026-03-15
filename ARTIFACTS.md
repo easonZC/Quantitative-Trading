@@ -2,6 +2,11 @@
 
 This file defines the current artifact model: canonical metadata/state layers, legacy payload roots, and the active lineage chain.
 
+Read this together with:
+
+- `docs/CURRENT_CONTRACT.md` for the compact active workflow / control-plane summary
+- `docs/REPO_GLOSSARY.md` for similarly named directory and metadata terms
+
 ## Canonical Metadata And State Layers
 
 | Layer | Role | Canonical Path |
@@ -18,6 +23,8 @@ Runtime log note:
 - new operator-facing pid/logpath/current-process logs should go under `runtime/logs/active/`
 - maintenance, audits, and cleanup outputs should go under `runtime/logs/maintenance/`
 - `logs/`, `runs/logs/`, and `runs/launcher_logs/` remain historical compatibility areas only
+- `scripts/maintenance/audit_log_surface.py` is the non-destructive check for
+  active-code drift back into those legacy roots
 
 ## Legacy Payload Roots That Still Matter
 
@@ -26,7 +33,6 @@ These remain operationally important and should not be deleted or casually moved
 - `baseline_models/`
 - `best_models/`
 - `runs/matrix/`
-- `runs/auto_iteration/`
 - `runs/final_optuna/`
 - `runs/friction_calibration/`
 - `runs/reports/`
@@ -35,20 +41,38 @@ These remain operationally important and should not be deleted or casually moved
 Compatibility rule:
 - readers should prefer the canonical metadata/state layers when available
 - large payloads and checkpoints still live in legacy roots
+- some lineage-critical historical runs now live under `archive/legacy_runs/` rather
+  than remaining in the live `runs/` tree
+- promoted checkpoint roots now also carry colocated `*.spec.json` sidecars so
+  architecture / hyperparameter context is not only recoverable from `runs/`
+  - `baseline_models/*.spec.json`
+  - `best_models/*.spec.json`
 
 ## Current Active Lineage Snapshot
 
 ### Phase 2
 - source matrix run: `runs/matrix/20260305-084346/`
 - promoted baseline payload: `baseline_models/baseline_report.json`
-- canonical metadata: `artifacts/promoted/phase2_baselines/current/`
-- canonical active Phase 3 runtime state: `runtime/state/phase3/baseline_report_active.json`
+- canonical metadata: `artifacts/promoted/phase2_baselines/current/pointer_manifest.json`
+- canonical active Phase 3 runtime pointer: `runtime/state/phase3/baseline_report_active.pointer.json`
+- compatibility state copy: `runtime/state/phase3/baseline_report_active.json`
 
 ### Phase 3
-- source auto-iteration run: `runs/auto_iteration/20260308-120421/`
+- latest structural handoff preserved in archive:
+  `archive/legacy_runs/runs/auto_iteration/20260308-120421/`
 - source final Optuna run: `runs/final_optuna/20260311-040209/`
 - promoted winner payload: `best_models/best_models_report.json`
-- canonical metadata: `artifacts/promoted/phase3_winners/current/`
+- canonical metadata: `artifacts/promoted/phase3_winners/current/pointer_manifest.json`
+- protected promoted assets consumed by Phase 4:
+  - `best_models/PatchTST_Attn_EntmaxHard_diffusion_ql_final.pth`
+  - `best_models/Mamba_DeepSets_EntmaxHard_diffusion_ql_final.pth`
+  - `best_models/Mamba_DeepSets_EntmaxHard_sac_final.pth`
+  - `best_models/PatchTST_Attn_EntmaxHard_sac_final.pth`
+  - `best_models/phase3_2_deploy_window.json`
+  - `runs/final_optuna/20260311-040209/finalists/`
+- deploy-window tracking artifact:
+  - `best_models/phase3_2_deploy_window.json`
+  - current recorded window: `2011-01-03` -> `2023-12-29`
 
 ### Phase 4
 - friction calibration: `runs/friction_calibration/20260312-021636/`
@@ -56,9 +80,9 @@ Compatibility rule:
 - production report: `runs/reports/20260312-033116/`
 - paper report: `runs/paper_trading/20260312-182330/`
 - canonical metadata:
-  - `artifacts/promoted/phase4_locked/current/`
-  - `artifacts/promoted/phase4_production/current/`
-  - `artifacts/promoted/phase4_paper/current/`
+  - `artifacts/promoted/phase4_locked/current/pointer_manifest.json`
+  - `artifacts/promoted/phase4_production/current/pointer_manifest.json`
+  - `artifacts/promoted/phase4_paper/current/pointer_manifest.json`
 
 ## Current Phase Index Files
 
@@ -106,5 +130,8 @@ Legacy but still active:
 - `baseline_models/`
 - `best_models/`
 - current `runs/...` report bundles
+
+Current lineage evidence that should still be preserved even if archived:
+- `archive/legacy_runs/runs/auto_iteration/20260308-120421/`
 
 If a cleanup task needs stronger guardrails, see `docs/internal/REFACTOR_GUARDRAILS.md`.

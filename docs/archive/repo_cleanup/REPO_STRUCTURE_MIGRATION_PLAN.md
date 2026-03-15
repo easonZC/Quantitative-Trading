@@ -3,6 +3,14 @@
 - It does not execute any refactor.
 - It is designed to reduce repository chaos without breaking the current Phase2 / Phase3 / Phase4 pipeline.
 
+**Execution addendum**
+- later cleanup waves completed several root-surface actions that were still
+  pending at planning time:
+  - `conf/release/phase3/` replaced the old release-config root
+  - `archive/conf/recovery/phase3/` replaced the old recovery-config root
+  - the former `docs/Lean/` duplicate mirror was removed
+  - `repo_catalog/` was removed
+
 **Read-Only Intent**
 - The analysis behind this plan is read-only with respect to source, configs, artifacts, and manifests.
 - The only action taken for this request is writing this report file for copy/use.
@@ -208,7 +216,7 @@ repo/
   - ephemeral experiment paths
   - archive-only paths
 - Mark dangerous directories for agents:
-  - `docs/Lean/`
+  - former `docs/Lean/` duplicate mirror
   - `data/backups/`
   - generated `.py` under `runs/`
   - `.phase3-py311/`
@@ -297,7 +305,7 @@ repo/
 
 **Affects**
 - `Lean/`
-- `docs/Lean/`
+- former `docs/Lean/`
 - `data/backups/`
 - `backups/`
 - stale resume configs
@@ -344,8 +352,10 @@ repo/
   - Otherwise new modules will still encode today’s mixed `runs/` assumptions.
 - `runs/` migration should happen after promoted artifact conventions are defined.
   - Otherwise “winner” and “final report” semantics remain ambiguous.
-- `docs/Lean/` vs `Lean/` cleanup should happen after active LEAN references are inventoried.
-  - It is a search hazard now, but it is safer to resolve after live paths are clearly documented.
+- duplicate-LEAN-tree cleanup (`Lean/` vs the former `docs/Lean/` mirror)
+  should happen after active LEAN references are inventoried.
+  - This was later resolved at the active-contract surface by removing the
+    duplicate mirror after the LEAN-root audit.
 - Moving mutable runtime state out of `conf/` should happen before broad path cleanup.
   - Because config should become static before other layers are reorganized.
 - Archive cleanup should happen after compatibility shims exist.
@@ -378,10 +388,12 @@ repo/
 - Compatibility likely needed: yes.
 
 **P0-4 Resolve LEAN tree ambiguity at the contract level**
-- Why P0: `Lean/` vs `docs/Lean/` is a severe agent/search hazard.
+- Why P0: `Lean/` vs the former `docs/Lean/` duplicate mirror is a severe
+  agent/search hazard.
 - Expected benefit: fewer wrong references, lower accidental edits/search hits.
 - Expected risk: low to medium if handled as staged vendor/archive classification before actual relocation.
-- Compatibility likely needed: likely not initially if done as documentation + freeze, later yes if paths move.
+- Compatibility likely needed: likely not initially if done as documentation +
+  freeze. Later execution removed the duplicate mirror instead of relocating it.
 
 **P0-5 Classify one-off scripts and generated code as non-source**
 - Why P0: generated `.py` under `runs/` and debug scripts under `data/backups/` are easy to mistake for real entrypoints.
@@ -524,7 +536,7 @@ repo/
 
 **Highest-value structural improvements for agent reliability**
 - Eliminate duplicate live-looking code trees.
-  - Main target: `Lean/` vs `docs/Lean/`.
+  - Main target: `Lean/` vs the former duplicate LEAN mirror.
 - Isolate generated Python away from source search paths.
   - Main target: `runs/reports/.../phase4_weights_replay_algorithm.py`
   - Main target: generated analysis scripts under `runs/analysis/...`
@@ -536,7 +548,7 @@ repo/
 - Make runtime state explicit and non-config.
 
 **Most dangerous current paths**
-- `docs/Lean/`
+- former `docs/Lean/` duplicate mirror path in historical docs
 - `runs/reports/.../phase4_weights_replay_algorithm.py`
 - `runs/sensitivity/.../phase4_weights_replay_algorithm.py`
 - `data/backups/scripts_backup/`
@@ -611,7 +623,7 @@ repo/
 - Classify `runs/` into experiments/logs/cache/tmp/sensitivity/promoted semantics.
 - Mark `conf/exec/baseline_report_phase3_active.json` as legacy runtime state and plan its relocation.
 - Classify dangerous paths for agent tooling:
-  - `docs/Lean/`
+  - former `docs/Lean/` duplicate mirror path in historical docs
   - `data/backups/`
   - generated `.py` under `runs/`
   - `.phase3-py311/`

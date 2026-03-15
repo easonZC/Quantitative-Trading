@@ -4,10 +4,10 @@
   "canonical_role": "phase3_winners_current",
   "canonical_layer": "artifacts/promoted",
   "metadata_status": "canonical_metadata_live_legacy_payloads_retained",
-  "updated_at_utc": "2026-03-14T00:45:32.186906+00:00",
+  "updated_at_utc": "2026-03-15T19:35:12.262402+00:00",
   "category": "phase3_winners",
   "canonical_report_path": "best_models/best_models_report.json",
-  "canonical_report_sha256": "cddf19efff3274114466485ee6efc6c7801084b562f118803589bea692bc1ce2",
+  "canonical_report_sha256": "de2ba7f28bc4c811c3c2608ecf6afbed96f727bcadfd6a6a9be4fa9da6d1b327",
   "legacy_payload_root": "best_models",
   "legacy_payload_authoritative": true,
   "payload_summary": {

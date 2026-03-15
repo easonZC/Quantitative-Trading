@@ -8,7 +8,7 @@ from pathlib import Path
 
 def _load_smoke_module():
     project_root = Path(__file__).resolve().parents[1]
-    module_path = project_root / "scripts" / "smoke_phase23_run.py"
+    module_path = project_root / "scripts" / "pipeline" / "smoke_phase23_run.py"
     spec = importlib.util.spec_from_file_location("smoke_phase23_run", module_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -22,12 +22,12 @@ def _write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
 
 
-def test_smoke_phase23_script_executes_without_exception(tmp_path, monkeypatch) -> None:
+def test_legacy_smoke_phase23_script_runs_canonical_phase2_validation(tmp_path, monkeypatch) -> None:
     smoke = _load_smoke_module()
 
     work_root = tmp_path / "work_root"
-    single_trial_dir = work_root / "runs" / "single_trial_smoke"
-    matrix_run_dir = work_root / "runs" / "phase23_smoke" / "20260314-000000"
+    single_trial_dir = work_root / "runs" / "phase2_single_trial_smoke"
+    matrix_run_dir = work_root / "runs" / "phase2_matrix_smoke" / "20260314-000000"
     baseline_run_dir = tmp_path / "baseline_run"
 
     (single_trial_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
@@ -179,7 +179,7 @@ def test_smoke_phase23_script_executes_without_exception(tmp_path, monkeypatch) 
         checkpoint_paths=(matrix_checkpoint,),
     )
 
-    monkeypatch.setattr(smoke, "_execute_canonical_smoke_run", lambda work_root: fake_artifacts)
+    monkeypatch.setattr(smoke, "_execute_phase2_matrix_smoke_run", lambda work_root: fake_artifacts)
     monkeypatch.setattr(
         smoke,
         "_run_retention_audit_script",
@@ -188,13 +188,13 @@ def test_smoke_phase23_script_executes_without_exception(tmp_path, monkeypatch) 
             "by_category": {"baseline": 1, "archive": 0, "disposable": 1},
             "records": [
                 {
-                    "run_path": "runs/phase23_smoke/20260314-000000",
+                    "run_path": "runs/phase2_matrix_smoke/20260314-000000",
                     "category": "baseline",
                     "reason_flags": ["name_token:smoke", "has_report", "has_manifest", "has_checkpoint"],
                     "referenced_by": ["experiments/phase2/CURRENT.json"],
                 },
                 {
-                    "run_path": "runs/single_trial_smoke",
+                    "run_path": "runs/phase2_single_trial_smoke",
                     "category": "disposable",
                     "reason_flags": ["name_token:smoke", "has_checkpoint"],
                     "referenced_by": [],
@@ -203,12 +203,37 @@ def test_smoke_phase23_script_executes_without_exception(tmp_path, monkeypatch) 
         },
     )
 
-    result = smoke.run_smoke_phase23(
+    result = smoke.run_phase2_matrix_smoke_validation(
         work_root=work_root,
         baseline_run_dir=baseline_run_dir,
     )
 
     assert result["status"] == "ok"
+    assert result["canonical_flow_name"] == "phase2_matrix_smoke_validation"
+    assert result["legacy_entrypoint_name"] == "run_smoke_phase23"
     assert result["artifact_check"]["artifact_layout_unchanged"] is True
     assert result["retention_check"]["matrix_run_category"] == "baseline"
     assert result["baseline_check"]["artifact_structure_match"] is True
+
+
+def test_run_smoke_phase23_wrapper_delegates_to_canonical(monkeypatch) -> None:
+    smoke = _load_smoke_module()
+    captured: dict[str, object] = {}
+
+    def _fake_canonical(*, work_root: Path, baseline_run_dir: Path | None = None) -> dict[str, str]:
+        captured["work_root"] = work_root
+        captured["baseline_run_dir"] = baseline_run_dir
+        return {"status": "delegated"}
+
+    monkeypatch.setattr(smoke, "run_phase2_matrix_smoke_validation", _fake_canonical)
+
+    result = smoke.run_smoke_phase23(
+        work_root=Path("/tmp/smoke-work"),
+        baseline_run_dir=Path("/tmp/baseline-run"),
+    )
+
+    assert captured == {
+        "work_root": Path("/tmp/smoke-work"),
+        "baseline_run_dir": Path("/tmp/baseline-run"),
+    }
+    assert result == {"status": "delegated"}

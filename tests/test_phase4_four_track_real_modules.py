@@ -3,17 +3,15 @@ from __future__ import annotations
 from pathlib import Path
 
 import src.train_impl as train_impl
-from src.pipeline.phase4_four_track_real_paths import (
+from src.pipeline.phase4.four_track_final_real import (
     PHASE4_REAL_BLIND_END_DATE,
     PHASE4_REAL_BLIND_START_DATE,
     PROJECT_ROOT,
+    _build_phase4_final_lock_payload,
     _canonicalize_model_ids,
     _sanitize_track_token,
 )
-from src.pipeline.phase4_four_track_real_reporting import (
-    _build_phase4_final_lock_payload,
-)
-from src.pipeline.phase4_result_types import FinalBacktestTrackResult, FrictionCandidate
+from src.pipeline.phase4.result_types import FinalBacktestTrackResult, FrictionCandidate
 
 
 def test_phase4_four_track_real_paths_smoke() -> None:

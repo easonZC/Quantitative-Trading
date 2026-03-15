@@ -1,7 +1,2 @@
 includes:
-  - conf/train/structural_auto_iteration_real.yaml
-
-run:
-  run_mode: REAL
-  output_dir: runs/auto_iteration
-  resume_run_id: 20260308-120421
+  - archive/conf/recovery/phase3/structural_auto_iteration_real_resume_diffusion_20260308_120421.yaml

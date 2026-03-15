@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from src.pipeline.phase4_profile_loading import (
+from src.pipeline.phase4.profile_loading import (
     _load_calibration_model_profiles,
     _load_final_backtest_model_profiles,
     _resolve_best_models_report_path,
@@ -14,7 +14,7 @@ from src.pipeline.phase4_profile_loading import (
 
 
 def test_resolve_best_models_report_path_smoke(tmp_path, monkeypatch) -> None:
-    import src.pipeline.phase4_profile_loading as module
+    import src.pipeline.phase4.profile_loading as module
 
     report_path = tmp_path / "best_models_report.json"
     report_path.write_text("{}", encoding="utf-8")
@@ -24,8 +24,29 @@ def test_resolve_best_models_report_path_smoke(tmp_path, monkeypatch) -> None:
     assert resolved == report_path
 
 
+def test_resolve_best_models_report_path_from_pointer_manifest(tmp_path, monkeypatch) -> None:
+    import src.pipeline.phase4.profile_loading as module
+
+    report_path = tmp_path / "reports" / "best_models_report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text("{}", encoding="utf-8")
+
+    pointer_path = tmp_path / "artifacts" / "promoted" / "phase3_winners" / "current" / "pointer_manifest.json"
+    pointer_path.parent.mkdir(parents=True, exist_ok=True)
+    pointer_path.write_text(
+        json.dumps({"canonical_report_path": "reports/best_models_report.json"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(module, "PROJECT_ROOT", tmp_path)
+
+    resolved = _resolve_best_models_report_path(
+        {"best_models_report": "artifacts/promoted/phase3_winners/current/pointer_manifest.json"},
+    )
+    assert resolved == report_path
+
+
 def test_resolve_profile_best_model_path_resolves_relative(tmp_path, monkeypatch) -> None:
-    import src.pipeline.phase4_profile_loading as module
+    import src.pipeline.phase4.profile_loading as module
 
     model_path = tmp_path / "models" / "winner.zip"
     model_path.parent.mkdir(parents=True, exist_ok=True)
@@ -37,7 +58,7 @@ def test_resolve_profile_best_model_path_resolves_relative(tmp_path, monkeypatch
 
 
 def test_load_profile_lists_smoke(tmp_path, monkeypatch) -> None:
-    import src.pipeline.phase4_profile_loading as module
+    import src.pipeline.phase4.profile_loading as module
 
     model_path = tmp_path / "models" / "winner.zip"
     checkpoint_path = tmp_path / "ckpt" / "winner.ckpt"
@@ -82,7 +103,7 @@ def test_load_profile_lists_smoke(tmp_path, monkeypatch) -> None:
 
 
 def test_resolve_profile_best_model_path_requires_existing_file(tmp_path, monkeypatch) -> None:
-    import src.pipeline.phase4_profile_loading as module
+    import src.pipeline.phase4.profile_loading as module
 
     monkeypatch.setattr(module, "PROJECT_ROOT", tmp_path)
     with pytest.raises(FileNotFoundError):

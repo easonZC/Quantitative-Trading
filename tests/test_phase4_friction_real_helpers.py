@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.pipeline.phase4_friction_real_helpers import (
+from src.pipeline.phase4.friction_real_helpers import (
     _load_friction_grid_config,
     _resolve_phase4_friction_real_folds,
     _with_report_identity,

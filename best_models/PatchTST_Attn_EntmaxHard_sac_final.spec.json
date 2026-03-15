@@ -1,0 +1,444 @@
+{
+  "schema_version": 1,
+  "sidecar_kind": "promoted_model_spec",
+  "artifact_kind": "best_model",
+  "spec_source_type": "copied_from_final_optuna_trial_spec",
+  "generated_at_utc": "2026-03-15T19:35:08.752400+00:00",
+  "artifact_path": "best_models/PatchTST_Attn_EntmaxHard_sac_final.pth",
+  "artifact_exists": true,
+  "artifact_sha256": "d276b18dad41da569cac708ed66f867520fb651e901b2389bfe691bf159995bc",
+  "promotion_report_path": "best_models/best_models_report.json",
+  "promotion_manifest": {
+    "run_id": "20260311-040209",
+    "seed": 20260303,
+    "git_sha": "2ca0fc1c5c838ff9154c1f70798808be05f72195",
+    "git_hash": "2ca0fc1c5c838ff9154c1f70798808be05f72195",
+    "data_version": "sp100_adj_v1",
+    "config_hash": "06ec4179401717d6",
+    "model_signature": "phase3_final_optuna_tuning",
+    "fee_schedule_id": "Moomoo_US_2025_08",
+    "run_mode": "REAL",
+    "dry_run": false,
+    "lookback": 8,
+    "trading_days_per_year": 252,
+    "start_date": null,
+    "end_date": null,
+    "resumed": true,
+    "optuna_study_namespace": "static_search_space_v2",
+    "optuna_search_space_contract": {
+      "static_categorical_search_space": true,
+      "legacy_study_namespace": "dynamic_search_space_v1"
+    },
+    "phase3_scale_handoff": {
+      "scale_source": "pinned_phase30",
+      "default_scale_center": {
+        "logit_scale": 2.0,
+        "cash_scale": 1.0
+      },
+      "use_pinned_default_scale": true,
+      "phase32_log_local_tuning": true
+    },
+    "trial_registry_path": "runs/final_optuna/20260311-040209/trial_registry.json"
+  },
+  "promotion_record": {
+    "finalist_id": "non_diffusion_r2_PatchTST-Attn-EntmaxHard_sac",
+    "group": "non_diffusion",
+    "group_rank": 2,
+    "variant": "PatchTST-Attn-EntmaxHard",
+    "encoder": "PatchTST",
+    "mixer": "Attn",
+    "mapping": "EntmaxHard",
+    "algorithm": "sac",
+    "source_metrics_by_fold": [
+      {
+        "fold_id": "fold_1",
+        "val_sharpe": 0.23254542932825112,
+        "total_return": 0.09603928992509614
+      },
+      {
+        "fold_id": "fold_2",
+        "val_sharpe": 2.5717099575951923,
+        "total_return": 0.38283789731278794
+      },
+      {
+        "fold_id": "fold_3",
+        "val_sharpe": -0.4734695491866236,
+        "total_return": -0.06571716418283768
+      },
+      {
+        "fold_id": "fold_4",
+        "val_sharpe": 2.3070623083647086,
+        "total_return": 0.3408694041628919
+      }
+    ],
+    "source_metrics_agg": {
+      "n_folds": 4,
+      "val_sharpe_mean": 1.1594620365253823,
+      "total_return_mean": 0.18850735680448458,
+      "max_drawdown_mean": 0.1680733445034474,
+      "turnover_mean": 0.016577871511841025,
+      "action_entropy_mean": null,
+      "cash_ratio_mean": null,
+      "max_weight_mean": null
+    },
+    "source_val_score": 9.0,
+    "metrics_by_fold": [
+      {
+        "fold_id": "fold_1",
+        "train_end": "2019-12-31",
+        "val_start": "2020-01-02",
+        "val_end": "2020-12-31",
+        "val_sharpe": 0.3621920801496665,
+        "total_return": 0.13145836417593282,
+        "max_drawdown": 0.30136861887345645,
+        "turnover": 0.005691604025064615
+      },
+      {
+        "fold_id": "fold_2",
+        "train_end": "2020-12-31",
+        "val_start": "2021-01-04",
+        "val_end": "2021-12-31",
+        "val_sharpe": 1.9853405168897258,
+        "total_return": 0.2964021022089318,
+        "max_drawdown": 0.056537715597185234,
+        "turnover": 0.008240139885991227
+      },
+      {
+        "fold_id": "fold_3",
+        "train_end": "2021-12-31",
+        "val_start": "2022-01-03",
+        "val_end": "2022-12-30",
+        "val_sharpe": -0.3216096433072459,
+        "total_return": -0.062451129815099926,
+        "max_drawdown": 0.19185405027545122,
+        "turnover": 0.005563354632407147
+      },
+      {
+        "fold_id": "fold_4",
+        "train_end": "2022-12-30",
+        "val_start": "2023-01-03",
+        "val_end": "2023-12-29",
+        "val_sharpe": 1.4958392237702156,
+        "total_return": 0.23253573100783198,
+        "max_drawdown": 0.105778219469156,
+        "turnover": 0.004684842350655338
+      }
+    ],
+    "metrics_agg": {
+      "n_folds": 4,
+      "val_sharpe_mean": 0.8804405443755905,
+      "total_return_mean": 0.14948626689439917,
+      "max_drawdown_mean": 0.16388465105381222,
+      "turnover_mean": 0.006044985223529581,
+      "action_entropy_mean": null,
+      "avg_cash_weight": null,
+      "cash_ratio_mean": null,
+      "avg_net_stock_exposure": null,
+      "avg_gross_stock_exposure": null,
+      "avg_invested_ratio": null,
+      "max_weight_mean": null,
+      "seed_agg_method": "median",
+      "seed_agg_n": 1,
+      "seed_agg_val_sharpe_mean": 0.8804405443755905,
+      "seed_agg_val_sharpe_median": 0.8804405443755905,
+      "seed_agg_val_sharpe_std": 0.0,
+      "seed_agg_total_return_mean": 0.14948626689439917,
+      "seed_agg_total_return_std": 0.0,
+      "final_optuna_objective_formula": "val_score = -median(seed val_sharpe)",
+      "final_optuna_objective_raw": -0.8804405443755905,
+      "final_optuna_objective_value": -0.8804405443755905,
+      "final_optuna_objective_hard_filters_passed": true,
+      "final_optuna_objective_hard_filter_reason": null,
+      "final_optuna_objective_hard_filter_failure_penalty": 1000000.0
+    },
+    "val_score": -0.8804405443755905,
+    "seed": 20260303,
+    "trial_id": 2,
+    "val_sharpe": 0.8804405443755905,
+    "total_return": 0.14948626689439917,
+    "logit_scale": 2.7916010711407897,
+    "cash_scale": 1.0154014405126297,
+    "topk": 15,
+    "lookback": 64,
+    "band_weight": 0.01,
+    "band_notional": 50.0,
+    "min_trade_notional": 25.0,
+    "min_weight": 0.01,
+    "rl_overrides": {
+      "learning_rate": 0.0003,
+      "batch_size": 16,
+      "gamma": 0.99,
+      "tau": 0.01
+    },
+    "source_checkpoint_path": "runs/final_optuna/20260311-040209/finalists/non_diffusion_r2_patchtst_attn_entmaxhard_sac/trials/trial_002/best_trial_deploy/checkpoints/PatchTST-Attn-EntmaxHard_sac_sid2_seed20300566_ls2p7916_cs1p0154.pt",
+    "checkpoint_path": "best_models/PatchTST_Attn_EntmaxHard_sac_final.pth",
+    "best_model_path": "best_models/PatchTST_Attn_EntmaxHard_sac_final.pth",
+    "algo_key": "sac",
+    "encoder_key": "patchtst",
+    "mixer_key": "attn",
+    "alignment_tier": "high",
+    "impl_mode": "official-faithful",
+    "impl_mode_version": "20260305_sb3_sac_v1",
+    "alignment": {
+      "algo": {
+        "alignment_tier": "high",
+        "impl_mode": "official-faithful",
+        "impl_mode_version": "20260305_sb3_sac_v1",
+        "resolved_key": "sac"
+      },
+      "encoder": {
+        "alignment_tier": "high",
+        "impl_mode": "official-faithful",
+        "impl_mode_version": "20260305_patchtst_hialign",
+        "resolved_key": "patchtst"
+      },
+      "mixer": {
+        "alignment_tier": "high",
+        "impl_mode": "project-adapted",
+        "impl_mode_version": "20260305_attn_v1",
+        "resolved_key": "attn"
+      }
+    },
+    "data_mode": "rollout_dataset",
+    "eval_protocol_id": "v1",
+    "git_sha": "2ca0fc1c5c838ff9154c1f70798808be05f72195",
+    "config_hash": "06ec4179401717d6",
+    "algo_semantics_id": "sac_sb3_v1"
+  },
+  "source_run_manifest": {
+    "run_id": "20260311-040209",
+    "seed": 20260303,
+    "model_signature": "phase3_final_optuna_tuning",
+    "run_mode": "REAL",
+    "start_date": null,
+    "end_date": null,
+    "lookback": 8,
+    "data_version": "sp100_adj_v1",
+    "config_hash": "06ec4179401717d6",
+    "fee_schedule_id": "Moomoo_US_2025_08"
+  },
+  "lineage": {
+    "source_final_optuna_report_path": {
+      "path": "runs/final_optuna/20260311-040209/final_optuna_report.json",
+      "exists": true
+    },
+    "source_run_manifest_path": {
+      "path": "runs/final_optuna/20260311-040209/run_manifest.json",
+      "exists": true
+    },
+    "trial_registry_path": {
+      "path": "runs/final_optuna/20260311-040209/trial_registry.json",
+      "exists": true
+    },
+    "source_checkpoint_path": {
+      "path": "runs/final_optuna/20260311-040209/finalists/non_diffusion_r2_patchtst_attn_entmaxhard_sac/trials/trial_002/best_trial_deploy/checkpoints/PatchTST-Attn-EntmaxHard_sac_sid2_seed20300566_ls2p7916_cs1p0154.pt",
+      "exists": true
+    },
+    "source_trial_dir": {
+      "path": "runs/final_optuna/20260311-040209/finalists/non_diffusion_r2_patchtst_attn_entmaxhard_sac/trials/trial_002",
+      "exists": true
+    },
+    "source_trial_spec_path": {
+      "path": "runs/final_optuna/20260311-040209/finalists/non_diffusion_r2_patchtst_attn_entmaxhard_sac/trials/trial_002/trial_spec.json",
+      "exists": true
+    },
+    "source_trial_summary_path": {
+      "path": "runs/final_optuna/20260311-040209/finalists/non_diffusion_r2_patchtst_attn_entmaxhard_sac/trials/trial_002/trial_summary.json",
+      "exists": true
+    },
+    "source_trial_state_path": {
+      "path": "runs/final_optuna/20260311-040209/finalists/non_diffusion_r2_patchtst_attn_entmaxhard_sac/trials/trial_002/trial_state.json",
+      "exists": true
+    }
+  },
+  "model_spec": {
+    "manifest_version": 1,
+    "stage_name": "Phase3 final_optuna_tuning",
+    "run_id": "20260311-040209",
+    "finalist_id": "non_diffusion_r2_PatchTST-Attn-EntmaxHard_sac",
+    "group": "non_diffusion",
+    "group_rank": 2,
+    "trial_id": 2,
+    "variant": "PatchTST-Attn-EntmaxHard",
+    "algorithm": "sac",
+    "trial_seed": 20300566,
+    "trial_params": {
+      "lookback": 64,
+      "enc_patch_len": 16,
+      "enc_stride_ratio": 0.25,
+      "enc_d_model": 64,
+      "enc_n_layers": 2,
+      "enc_n_heads": 8,
+      "mix_n_heads": 4,
+      "mix_num_layers": 2,
+      "logit_scale": 2.7916010711407897,
+      "cash_scale": 1.0154014405126297,
+      "learning_rate": 0.0003,
+      "rl_batch_size": 16,
+      "rl_gamma": 0.99,
+      "rl_tau": 0.01
+    },
+    "scale_source": "pinned_phase30",
+    "default_scale_center": {
+      "logit_scale": 2.0,
+      "cash_scale": 1.0
+    },
+    "phase32_log_local_tuning": true,
+    "temporal": {
+      "patch_len": 16,
+      "stride": 4,
+      "d_model": 64,
+      "n_heads": 8,
+      "num_layers": 2,
+      "n_layers": 2,
+      "dropout": 0.25,
+      "attn_dropout": 0.25,
+      "fc_dropout": 0.05,
+      "d_ff_ratio": 4.0,
+      "norm_type": "layernorm",
+      "norm_first": true,
+      "pooling_strategy": "cls",
+      "revin_enabled": true,
+      "revin_affine": true,
+      "revin_eps": 1e-05,
+      "stride_ratio": 0.25
+    },
+    "mixer": {
+      "n_heads": 4,
+      "num_layers": 2,
+      "dropout": 0.1
+    },
+    "mapping": {
+      "logit_scale": 2.7916010711407897,
+      "cash_scale": 1.0154014405126297,
+      "topk": 15
+    },
+    "env": {
+      "lookback": 64,
+      "band_weight": 0.01,
+      "band_notional": 50.0,
+      "min_trade_notional": 25.0,
+      "min_weight": 0.01
+    },
+    "patchtst_validation": {
+      "lookback": 64,
+      "patch_len": 16,
+      "stride": 4,
+      "stride_ratio": 0.25,
+      "preferred_min_patch_tokens": 3,
+      "patch_tokens": 13,
+      "preferred": true,
+      "d_model": 64,
+      "n_heads": 8,
+      "allowed_n_heads": [
+        4,
+        8
+      ],
+      "valid": true,
+      "reason": null
+    },
+    "rl": {
+      "learning_rate": 0.0003,
+      "batch_size": 16,
+      "gamma": 0.99,
+      "tau": 0.01
+    },
+    "seed_aggregation": {
+      "method": "median",
+      "n_seeds": 1,
+      "std_penalty": 0.25
+    }
+  },
+  "normalized_model_spec": {
+    "reconstruction_kind": "copied_from_phase3_final_optuna_trial_spec",
+    "variant": "PatchTST-Attn-EntmaxHard",
+    "encoder": {
+      "family": "PatchTST",
+      "config": {
+        "patch_len": 16,
+        "stride": 4,
+        "d_model": 64,
+        "n_heads": 8,
+        "num_layers": 2,
+        "n_layers": 2,
+        "dropout": 0.25,
+        "attn_dropout": 0.25,
+        "fc_dropout": 0.05,
+        "d_ff_ratio": 4.0,
+        "norm_type": "layernorm",
+        "norm_first": true,
+        "pooling_strategy": "cls",
+        "revin_enabled": true,
+        "revin_affine": true,
+        "revin_eps": 1e-05,
+        "stride_ratio": 0.25
+      }
+    },
+    "mixer": {
+      "family": "Attn",
+      "config": {
+        "n_heads": 4,
+        "num_layers": 2,
+        "dropout": 0.1
+      }
+    },
+    "mapping": {
+      "family": "EntmaxHard",
+      "logit_scale": 2.7916010711407897,
+      "cash_scale": 1.0154014405126297,
+      "topk": 15
+    },
+    "algorithm": "sac",
+    "env": {
+      "lookback": 64,
+      "band_weight": 0.01,
+      "band_notional": 50.0,
+      "min_trade_notional": 25.0,
+      "min_weight": 0.01
+    },
+    "rl": {
+      "algorithm": "sac",
+      "config": {
+        "learning_rate": 0.0003,
+        "batch_size": 16,
+        "gamma": 0.99,
+        "tau": 0.01
+      },
+      "trial_params": {
+        "lookback": 64,
+        "enc_patch_len": 16,
+        "enc_stride_ratio": 0.25,
+        "enc_d_model": 64,
+        "enc_n_layers": 2,
+        "enc_n_heads": 8,
+        "mix_n_heads": 4,
+        "mix_num_layers": 2,
+        "logit_scale": 2.7916010711407897,
+        "cash_scale": 1.0154014405126297,
+        "learning_rate": 0.0003,
+        "rl_batch_size": 16,
+        "rl_gamma": 0.99,
+        "rl_tau": 0.01
+      }
+    }
+  },
+  "normalized_identity": {
+    "variant": "PatchTST-Attn-EntmaxHard",
+    "encoder": "PatchTST",
+    "mixer": "Attn",
+    "mapping": "EntmaxHard",
+    "algorithm": "sac",
+    "lookback": 64,
+    "topk": 15,
+    "logit_scale": 2.7916010711407897,
+    "cash_scale": 1.0154014405126297,
+    "trial_id": 2,
+    "seed": 20260303,
+    "rl_overrides": {
+      "learning_rate": 0.0003,
+      "batch_size": 16,
+      "gamma": 0.99,
+      "tau": 0.01
+    }
+  }
+}

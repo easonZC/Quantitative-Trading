@@ -15,7 +15,7 @@
     "start_date": null,
     "end_date": null
   },
-  "source_matrix_report": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/matrix_report.json",
+  "source_matrix_report": "runs/matrix/20260305-084346/matrix_report.json",
   "generated_at_utc": "2026-03-05T11:53:02.497228+00:00",
   "dry_run": false,
   "selection_rule": {
@@ -43,7 +43,7 @@
     ],
     "checkpoint_metric": "val_sharpe",
     "hard_filters": {
-      "promotion_rules_path": "/workspace/Quantitative-Trading/conf/exec/promotion_rules.yaml",
+      "promotion_rules_path": "conf/exec/promotion_rules.yaml",
       "enabled_run_modes": [
         "REAL"
       ],
@@ -69,8 +69,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.7351518596872606,
       "total_return": 0.10051900018284929,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/TCN-None-EntmaxOnly_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/TCN_None_EntmaxOnly_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/TCN-None-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/TCN_None_EntmaxOnly_SAC_base.pth"
     },
     {
       "group_key": "TCN-None-EntmaxHard",
@@ -81,8 +81,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.7556141455982037,
       "total_return": 0.11070740031182788,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/TCN-None-EntmaxHard_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/TCN_None_EntmaxHard_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/TCN-None-EntmaxHard_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/TCN_None_EntmaxHard_SAC_base.pth"
     },
     {
       "group_key": "TCN-Attn-EntmaxOnly",
@@ -93,8 +93,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.5990176180065918,
       "total_return": 0.11116100232968942,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/TCN-Attn-EntmaxOnly_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/TCN_Attn_EntmaxOnly_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/TCN-Attn-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/TCN_Attn_EntmaxOnly_SAC_base.pth"
     },
     {
       "group_key": "TCN-Attn-EntmaxHard",
@@ -105,8 +105,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.4782577530917397,
       "total_return": 0.09319919257919287,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/TCN-Attn-EntmaxHard_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/TCN_Attn_EntmaxHard_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/TCN-Attn-EntmaxHard_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/TCN_Attn_EntmaxHard_SAC_base.pth"
     },
     {
       "group_key": "TCN-DeepSets-EntmaxOnly",
@@ -117,8 +117,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.9294636220586274,
       "total_return": 0.11758397319208858,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/TCN-DeepSets-EntmaxOnly_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/TCN_DeepSets_EntmaxOnly_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/TCN-DeepSets-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/TCN_DeepSets_EntmaxOnly_SAC_base.pth"
     },
     {
       "group_key": "TCN-DeepSets-EntmaxHard",
@@ -129,8 +129,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.9336321989665477,
       "total_return": 0.12911454758334867,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/TCN-DeepSets-EntmaxHard_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/TCN_DeepSets_EntmaxHard_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/TCN-DeepSets-EntmaxHard_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/TCN_DeepSets_EntmaxHard_SAC_base.pth"
     },
     {
       "group_key": "Mamba-None-EntmaxOnly",
@@ -141,8 +141,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.552423297758665,
       "total_return": 0.07331964438604044,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/Mamba-None-EntmaxOnly_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/Mamba_None_EntmaxOnly_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/Mamba-None-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/Mamba_None_EntmaxOnly_SAC_base.pth"
     },
     {
       "group_key": "Mamba-None-EntmaxHard",
@@ -153,8 +153,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.501803533057279,
       "total_return": 0.06640089361446383,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/Mamba-None-EntmaxHard_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/Mamba_None_EntmaxHard_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/Mamba-None-EntmaxHard_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/Mamba_None_EntmaxHard_SAC_base.pth"
     },
     {
       "group_key": "Mamba-Attn-EntmaxOnly",
@@ -165,8 +165,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.46339147979031015,
       "total_return": 0.07069034131821289,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/Mamba-Attn-EntmaxOnly_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/Mamba_Attn_EntmaxOnly_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/Mamba-Attn-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/Mamba_Attn_EntmaxOnly_SAC_base.pth"
     },
     {
       "group_key": "Mamba-Attn-EntmaxHard",
@@ -177,8 +177,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.37341487445581156,
       "total_return": 0.056366547454446664,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/Mamba-Attn-EntmaxHard_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/Mamba_Attn_EntmaxHard_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/Mamba-Attn-EntmaxHard_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/Mamba_Attn_EntmaxHard_SAC_base.pth"
     },
     {
       "group_key": "Mamba-DeepSets-EntmaxOnly",
@@ -189,8 +189,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.6482905043087044,
       "total_return": 0.0919905799045847,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/Mamba-DeepSets-EntmaxOnly_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/Mamba_DeepSets_EntmaxOnly_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/Mamba-DeepSets-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/Mamba_DeepSets_EntmaxOnly_SAC_base.pth"
     },
     {
       "group_key": "Mamba-DeepSets-EntmaxHard",
@@ -201,8 +201,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.6323572775462443,
       "total_return": 0.09585519364130213,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/Mamba-DeepSets-EntmaxHard_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/Mamba_DeepSets_EntmaxHard_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/Mamba-DeepSets-EntmaxHard_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/Mamba_DeepSets_EntmaxHard_SAC_base.pth"
     },
     {
       "group_key": "PatchTST-None-EntmaxOnly",
@@ -213,8 +213,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.6299329796857163,
       "total_return": 0.10704229779547397,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/PatchTST-None-EntmaxOnly_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/PatchTST_None_EntmaxOnly_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/PatchTST-None-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/PatchTST_None_EntmaxOnly_SAC_base.pth"
     },
     {
       "group_key": "PatchTST-None-EntmaxHard",
@@ -225,8 +225,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.6295439870401195,
       "total_return": 0.10778750317563981,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/PatchTST-None-EntmaxHard_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/PatchTST_None_EntmaxHard_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/PatchTST-None-EntmaxHard_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/PatchTST_None_EntmaxHard_SAC_base.pth"
     },
     {
       "group_key": "PatchTST-Attn-EntmaxOnly",
@@ -237,8 +237,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.5953045946739113,
       "total_return": 0.0716111958248512,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/PatchTST-Attn-EntmaxOnly_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/PatchTST_Attn_EntmaxOnly_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/PatchTST-Attn-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/PatchTST_Attn_EntmaxOnly_SAC_base.pth"
     },
     {
       "group_key": "PatchTST-Attn-EntmaxHard",
@@ -249,8 +249,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.6064556125064454,
       "total_return": 0.07425904993997842,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/PatchTST-Attn-EntmaxHard_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/PatchTST_Attn_EntmaxHard_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/PatchTST-Attn-EntmaxHard_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/PatchTST_Attn_EntmaxHard_SAC_base.pth"
     },
     {
       "group_key": "PatchTST-DeepSets-EntmaxOnly",
@@ -261,8 +261,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.23892130322438754,
       "total_return": 0.02202249224549993,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/PatchTST-DeepSets-EntmaxOnly_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/PatchTST_DeepSets_EntmaxOnly_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/PatchTST-DeepSets-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/PatchTST_DeepSets_EntmaxOnly_SAC_base.pth"
     },
     {
       "group_key": "PatchTST-DeepSets-EntmaxHard",
@@ -273,8 +273,8 @@
       "cash_scale": 1.0,
       "val_sharpe": 0.08315501971191958,
       "total_return": -0.009473555727344957,
-      "source_checkpoint_path": "/workspace/Quantitative-Trading/runs/matrix/20260305-084346/checkpoints/PatchTST-DeepSets-EntmaxHard_seed20260306_ls1_cs1.pt",
-      "baseline_checkpoint_path": "/workspace/Quantitative-Trading/baseline_models/PatchTST_DeepSets_EntmaxHard_SAC_base.pth"
+      "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/PatchTST-DeepSets-EntmaxHard_seed20260306_ls1_cs1.pt",
+      "baseline_checkpoint_path": "baseline_models/PatchTST_DeepSets_EntmaxHard_SAC_base.pth"
     }
   ]
 }

@@ -54,6 +54,8 @@ def test_extract_baselines_archives_all_18_variants(tmp_path: Path) -> None:
         out_path = output_dir / filename
         assert out_path.exists()
         assert out_path.read_text(encoding="utf-8") == variant.signature
+        sidecar_path = out_path.with_suffix(".spec.json")
+        assert sidecar_path.exists()
 
     baseline_report_path = output_dir / "baseline_report.json"
     assert baseline_report_path.exists()
@@ -126,3 +128,8 @@ def test_extract_baselines_relocates_migrated_absolute_checkpoint_paths(
 
     expected = output_dir / f"{variants[0].temporal}_{variants[0].mixer}_{variants[0].execution_mapping}_SAC_base.pth"
     assert expected.exists()
+    assert expected.with_suffix(".spec.json").exists()
+    baseline_report = json.loads((output_dir / "baseline_report.json").read_text(encoding="utf-8"))
+    assert baseline_report["source_matrix_report"] == "runs/matrix/20260303-120000/matrix_report.json"
+    assert baseline_report["selected_models"][0]["baseline_checkpoint_path"].startswith("baseline_models/")
+    assert baseline_report["selected_models"][0]["source_checkpoint_path"].startswith("runs/matrix/")

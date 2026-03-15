@@ -16,7 +16,7 @@
     "end_date": null
   },
   "source_baseline_report": "baseline_models/baseline_report.json",
-  "generated_at_utc": "2026-03-14T00:45:32.176232+00:00",
+  "generated_at_utc": "2026-03-15T19:35:12.255004+00:00",
   "selection_rule": {
     "rule_name": "phase3_active_top_architectures_with_temporal_family_coverage",
     "top_architectures": 3,

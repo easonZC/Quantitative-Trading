@@ -1,5 +1,16 @@
 # Wave 2 Precheck
 
+Execution addendum:
+
+- this file captures the pre-execution Wave 2 judgment
+- later cleanup waves already completed several items that were still pending at
+  this checkpoint:
+  - canonical promoted pointer surfaces under `artifacts/promoted/`
+  - canonical active Phase 3 runtime pointer under `runtime/state/phase3/`
+  - release configs moved to `conf/release/phase3/`
+  - historical recovery configs moved to `archive/conf/recovery/phase3/`
+  - the former `docs/Lean/` duplicate mirror was removed
+
 ## 1. Objective
 Wave 2 should be the first path-semantics cleanup wave, not a code-refactor wave.
 The goal is to introduce clearer semantic layers for promoted artifacts, mutable runtime state, experiment outputs, logs/cache/tmp, and historical material without breaking the current Phase 2 / Phase 3 / Phase 4 pipeline.
@@ -73,9 +84,13 @@ Current artifacts reference both:
 
 This makes later path migration and backup restoration harder.
 
-### 4.6 `Lean/` vs `docs/Lean/` remains structurally ambiguous
-Both trees look like full LEAN roots.
-Wave 1 documented the ambiguity, but no semantic split exists yet.
+### 4.6 `Lean/` vs duplicate LEAN mirror was structurally ambiguous at audit time
+Both trees looked like full LEAN roots.
+Wave 1 documented the ambiguity, but no semantic split existed yet.
+
+Later result:
+- active docs and runtime code were aligned on repo-root `Lean/`
+- the duplicate mirror was then removed in a separate exact-path cleanup
 
 ## 5. Proposed Low-Risk Migration Targets
 ### 5.1 Introduce a canonical promoted-artifact root
@@ -197,7 +212,7 @@ Why this slice is the best tradeoff:
 Not for Wave 2:
 - splitting `src/train_impl.py`
 - moving old `runs/` trees en masse
-- deleting `docs/Lean/`
+- deleting the duplicate LEAN mirror path
 - deleting `data/backups/`
 - relocating the full LEAN vendor tree
 - changing report JSON schemas

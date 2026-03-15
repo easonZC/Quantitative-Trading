@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+"""Historical smoke harness filename retained for compatibility.
+
+The canonical behavior in this file is a Phase 2 matrix smoke validation flow.
+The old `phase23` filename and wrapper function remain only so existing docs and
+compatibility checks do not break.
+"""
+
 import argparse
 import json
 import subprocess
@@ -13,6 +20,13 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+LEGACY_SCRIPT_BASENAME = "smoke_phase23_run.py"
+LEGACY_ENTRYPOINT_NAME = "run_smoke_phase23"
+CANONICAL_FLOW_NAME = "phase2_matrix_smoke_validation"
+CANONICAL_STAGE_NAME = "smoke_phase2_matrix_run"
+CANONICAL_MATRIX_RUN_ROOT = "runs/phase2_matrix_smoke"
+CANONICAL_SINGLE_TRIAL_RUN_ROOT = "runs/phase2_single_trial_smoke"
 
 
 @dataclass(frozen=True)
@@ -168,7 +182,7 @@ def _extract_promotion_payload(
     }
 
 
-def _execute_canonical_smoke_run(work_root: Path) -> SmokeRunArtifacts:
+def _execute_phase2_matrix_smoke_run(work_root: Path) -> SmokeRunArtifacts:
     from src import train_impl
     from src.pipeline.model_runtime_helpers import MatrixVariant
     from src.pipeline.phase2 import matrix_18_sac as phase2_matrix
@@ -185,7 +199,7 @@ def _execute_canonical_smoke_run(work_root: Path) -> SmokeRunArtifacts:
 
     try:
         _assert_real_k_train_locked_to_15(
-            stage_name="smoke_phase23_run",
+            stage_name=CANONICAL_STAGE_NAME,
             runtime_mode="REAL",
             env_cfg={"topk": 15},
             search_cfg={"topk": [15]},
@@ -197,18 +211,18 @@ def _execute_canonical_smoke_run(work_root: Path) -> SmokeRunArtifacts:
             mixer="None",
             execution_mapping="EntmaxHard",
         )
-        smoke_config = _build_smoke_config(output_dir="runs/phase23_smoke")
+        smoke_config = _build_smoke_config(output_dir=CANONICAL_MATRIX_RUN_ROOT)
         env_cfg = dict(smoke_config["env"])
         rl_cfg = dict(smoke_config["rl"])
         model_cfg = dict(smoke_config["model"])
         validation_folds = _single_fold_validation_window()
 
-        single_trial_dir = work_root / "runs" / "single_trial_smoke"
+        single_trial_dir = work_root / CANONICAL_SINGLE_TRIAL_RUN_ROOT
         single_trial_dir.mkdir(parents=True, exist_ok=True)
 
         tiny_paths, dataset_holder = _resolve_dataset_paths(
             env_cfg,
-            prefix="phase23_smoke_trial_",
+            prefix="phase2_matrix_smoke_trial_",
         )
         try:
             trial_kwargs = _build_phase2_trial_kwargs_bundle(
@@ -256,7 +270,7 @@ def _execute_canonical_smoke_run(work_root: Path) -> SmokeRunArtifacts:
             dry_run=True,
         )
 
-        matrix_runs_root = work_root / "runs" / "phase23_smoke"
+        matrix_runs_root = work_root / CANONICAL_MATRIX_RUN_ROOT
         matrix_run_dir = _find_latest_run_dir(matrix_runs_root)
         matrix_report_path = matrix_run_dir / "matrix_report.json"
         manifest_path = matrix_run_dir / "run_manifest.json"
@@ -285,6 +299,11 @@ def _execute_canonical_smoke_run(work_root: Path) -> SmokeRunArtifacts:
     finally:
         train_impl.PROJECT_ROOT = original_project_root
         phase2_matrix.build_matrix_variants = original_variant_builder
+
+
+def _execute_canonical_smoke_run(work_root: Path) -> SmokeRunArtifacts:
+    """Compatibility alias for older tests and callers."""
+    return _execute_phase2_matrix_smoke_run(work_root)
 
 
 def _validate_artifact_structure(artifacts: SmokeRunArtifacts) -> dict[str, Any]:
@@ -530,12 +549,12 @@ def _compare_baseline(
     }
 
 
-def run_smoke_phase23(
+def run_phase2_matrix_smoke_validation(
     *,
     work_root: Path,
     baseline_run_dir: Path | None = None,
 ) -> dict[str, Any]:
-    artifacts = _execute_canonical_smoke_run(work_root.resolve())
+    artifacts = _execute_phase2_matrix_smoke_run(work_root.resolve())
     artifact_check = _validate_artifact_structure(artifacts)
     payload_check = _validate_payload_schema(artifacts)
     retention_summary = _run_retention_audit_script(artifacts.work_root)
@@ -551,7 +570,9 @@ def run_smoke_phase23(
     result = {
         "status": "ok",
         "work_root": str(artifacts.work_root),
-        "smoke_run_script": str(PROJECT_ROOT / "scripts" / "pipeline" / "smoke_phase23_run.py"),
+        "canonical_flow_name": CANONICAL_FLOW_NAME,
+        "legacy_entrypoint_name": LEGACY_ENTRYPOINT_NAME,
+        "smoke_run_script": str(PROJECT_ROOT / "scripts" / "pipeline" / LEGACY_SCRIPT_BASENAME),
         "single_trial_checkpoint_path": str(artifacts.single_trial_checkpoint_path),
         "matrix_run_dir": str(artifacts.matrix_run_dir),
         "matrix_report_path": str(artifacts.matrix_report_path),
@@ -564,8 +585,22 @@ def run_smoke_phase23(
     return result
 
 
+def run_smoke_phase23(
+    *,
+    work_root: Path,
+    baseline_run_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Legacy wrapper retained for compatibility with the historical filename."""
+    return run_phase2_matrix_smoke_validation(
+        work_root=work_root,
+        baseline_run_dir=baseline_run_dir,
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="End-to-end canonical Phase2/3 smoke validation.")
+    parser = argparse.ArgumentParser(
+        description="Canonical Phase2 matrix smoke validation via the historical smoke_phase23 wrapper.",
+    )
     parser.add_argument(
         "--work-root",
         default=None,
@@ -581,10 +616,10 @@ def main() -> None:
     work_root = (
         Path(args.work_root)
         if args.work_root
-        else Path(tempfile.mkdtemp(prefix="phase23_smoke_run_"))
+        else Path(tempfile.mkdtemp(prefix="phase2_matrix_smoke_run_"))
     )
     baseline_run_dir = None if args.baseline_run_dir is None else Path(args.baseline_run_dir)
-    run_smoke_phase23(
+    run_phase2_matrix_smoke_validation(
         work_root=work_root,
         baseline_run_dir=baseline_run_dir,
     )

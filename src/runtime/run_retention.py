@@ -31,6 +31,37 @@ DEFAULT_DISPOSABLE_ROOTS: tuple[str, ...] = (
     "runs/loop_sessions",
     "runs/alignment_validate",
 )
+DEFAULT_ARCHIVE_PROTECTED_PATHS: tuple[str, ...] = (
+    "archive/legacy_runs/runs/auto_iteration/20260308-120421",
+)
+DEFAULT_ARCHIVE_KEEP_FOR_NOW_PATHS: tuple[str, ...] = (
+    "archive/legacy_runs/runs/alignment_validate/20260306-001928",
+    "archive/legacy_runs/runs/analysis/regime_diagnostic_20260312-191231",
+)
+DEFAULT_ARCHIVE_REVIEW_AFTER_EXPORT_PATHS: tuple[str, ...] = (
+    "archive/legacy_runs/runs/history/ab_parallel_util_20260305-032052",
+)
+DEFAULT_ARCHIVE_REVIEW_FIRST_ROOTS: tuple[str, ...] = (
+    "archive/legacy_runs/runs/alignment_validate",
+    "archive/legacy_runs/runs/history",
+    "archive/legacy_runs/runs/loop_sessions",
+)
+DEFAULT_ARCHIVE_REVIEW_AFTER_EXPORT_ROOTS: tuple[str, ...] = (
+    "archive/legacy_runs/runs/analysis",
+    "archive/legacy_runs/runs/diag_tcn_cuda",
+    "archive/legacy_runs/runs/diag_tcn_patchtst",
+    "archive/legacy_runs/runs/tmp",
+)
+DEFAULT_ARCHIVE_KEEP_FOR_NOW_ROOTS: tuple[str, ...] = (
+    "archive/legacy_runs/runs/auto_iteration",
+    "archive/legacy_runs/runs/final_optuna",
+    "archive/legacy_runs/runs/friction_calibration",
+    "archive/legacy_runs/runs/lean_sanity",
+    "archive/legacy_runs/runs/matrix",
+    "archive/legacy_runs/runs/paper_trading",
+    "archive/legacy_runs/runs/reports",
+    "archive/legacy_runs/runs/sensitivity",
+)
 RUN_CATEGORY_SKIP: tuple[str, ...] = ("cache", "logs", "launcher_logs")
 DISPOSABLE_NAME_TOKENS: tuple[str, ...] = (
     "debug",
@@ -70,6 +101,18 @@ class RunRetentionRecord:
     has_checkpoint: bool
     file_count: int
     archive_target: str | None
+
+
+@dataclass(frozen=True)
+class ArchivedRunRetentionRecord:
+    run_path: str
+    category: str
+    reason_flags: list[str]
+    recommended_action: str
+    has_report: bool
+    has_manifest: bool
+    has_checkpoint: bool
+    file_count: int
 
 
 def _resolve_project_path(project_root: Path, raw_path: Any) -> Path:
@@ -301,6 +344,101 @@ def audit_run_retention(
     ]
 
 
+def classify_archived_run_dir(
+    project_root: Path,
+    run_dir: Path,
+    *,
+    protected_paths: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_PROTECTED_PATHS,
+    keep_for_now_paths: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_KEEP_FOR_NOW_PATHS,
+    review_after_export_paths: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_REVIEW_AFTER_EXPORT_PATHS,
+    review_first_roots: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_REVIEW_FIRST_ROOTS,
+    review_after_export_roots: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_REVIEW_AFTER_EXPORT_ROOTS,
+    keep_for_now_roots: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_KEEP_FOR_NOW_ROOTS,
+) -> ArchivedRunRetentionRecord:
+    files, has_report, has_manifest, has_checkpoint = _summarize_files(run_dir)
+    reason_flags: list[str] = []
+
+    if _matches_any_relative_path(project_root, run_dir, protected_paths):
+        category = "protected"
+        recommended_action = "keep"
+        reason_flags.append("explicit_protected_path")
+    elif _matches_any_relative_path(project_root, run_dir, keep_for_now_paths):
+        category = "keep_for_now"
+        recommended_action = "keep"
+        reason_flags.append("explicit_keep_for_now_path")
+    elif _matches_any_relative_path(project_root, run_dir, review_after_export_paths):
+        category = "review_after_export"
+        recommended_action = "export_summary_then_review"
+        reason_flags.append("explicit_review_after_export_path")
+    elif _matches_any_relative_path(project_root, run_dir, review_first_roots):
+        category = "review_first"
+        recommended_action = "review_delete_candidates_first"
+        reason_flags.append("review_group:review_first")
+    elif _matches_any_relative_path(project_root, run_dir, review_after_export_roots):
+        category = "review_after_export"
+        recommended_action = "export_summary_then_review"
+        reason_flags.append("review_group:review_after_export")
+    elif _matches_any_relative_path(project_root, run_dir, keep_for_now_roots):
+        category = "keep_for_now"
+        recommended_action = "keep"
+        reason_flags.append("review_group:keep_for_now")
+    elif has_checkpoint or has_report or has_manifest:
+        category = "keep_for_now"
+        recommended_action = "keep"
+        reason_flags.append("fallback:artifact_bearing_archive")
+    else:
+        category = "review_first"
+        recommended_action = "review_delete_candidates_first"
+        reason_flags.append("fallback:lightweight_unclassified_archive")
+
+    if not files:
+        reason_flags.append("empty_directory")
+    if has_report:
+        reason_flags.append("has_report")
+    if has_manifest:
+        reason_flags.append("has_manifest")
+    if has_checkpoint:
+        reason_flags.append("has_checkpoint")
+
+    return ArchivedRunRetentionRecord(
+        run_path=str(run_dir.relative_to(project_root)),
+        category=category,
+        reason_flags=reason_flags,
+        recommended_action=recommended_action,
+        has_report=bool(has_report),
+        has_manifest=bool(has_manifest),
+        has_checkpoint=bool(has_checkpoint),
+        file_count=len(files),
+    )
+
+
+def audit_archived_run_retention(
+    project_root: Path,
+    *,
+    archive_runs_root: str = "archive/legacy_runs/runs",
+    protected_paths: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_PROTECTED_PATHS,
+    keep_for_now_paths: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_KEEP_FOR_NOW_PATHS,
+    review_after_export_paths: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_REVIEW_AFTER_EXPORT_PATHS,
+    review_first_roots: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_REVIEW_FIRST_ROOTS,
+    review_after_export_roots: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_REVIEW_AFTER_EXPORT_ROOTS,
+    keep_for_now_roots: tuple[str, ...] | list[str] = DEFAULT_ARCHIVE_KEEP_FOR_NOW_ROOTS,
+) -> list[ArchivedRunRetentionRecord]:
+    run_dirs = discover_run_dirs(project_root, runs_root=archive_runs_root)
+    return [
+        classify_archived_run_dir(
+            project_root,
+            run_dir,
+            protected_paths=protected_paths,
+            keep_for_now_paths=keep_for_now_paths,
+            review_after_export_paths=review_after_export_paths,
+            review_first_roots=review_first_roots,
+            review_after_export_roots=review_after_export_roots,
+            keep_for_now_roots=keep_for_now_roots,
+        )
+        for run_dir in run_dirs
+    ]
+
+
 def summarize_run_retention(records: list[RunRetentionRecord]) -> dict[str, Any]:
     by_category = {
         category: sum(1 for item in records if item.category == category)
@@ -313,13 +451,177 @@ def summarize_run_retention(records: list[RunRetentionRecord]) -> dict[str, Any]
     }
 
 
+def summarize_archived_run_retention(records: list[ArchivedRunRetentionRecord]) -> dict[str, Any]:
+    by_category = {
+        category: sum(1 for item in records if item.category == category)
+        for category in ("protected", "keep_for_now", "review_after_export", "review_first")
+    }
+    return {
+        "total_runs": len(records),
+        "by_category": by_category,
+        "records": [asdict(item) for item in records],
+    }
+
+
+def summarize_archive_review_first_candidates(
+    records: list[ArchivedRunRetentionRecord],
+) -> dict[str, Any]:
+    review_first_records = [item for item in records if item.category == "review_first"]
+    quick_review_records = [
+        item
+        for item in review_first_records
+        if not (item.has_report or item.has_manifest or item.has_checkpoint)
+    ]
+    manual_review_records = [
+        item
+        for item in review_first_records
+        if item.has_report or item.has_manifest or item.has_checkpoint
+    ]
+
+    def _root_bucket(run_path: str) -> str:
+        parts = Path(run_path).parts
+        if len(parts) >= 4:
+            return parts[3]
+        return parts[-1]
+
+    def _bucket_counts(
+        items: list[ArchivedRunRetentionRecord],
+    ) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for item in items:
+            bucket = _root_bucket(item.run_path)
+            counts[bucket] = counts.get(bucket, 0) + 1
+        return counts
+
+    return {
+        "total_review_first": len(review_first_records),
+        "quick_review_count": len(quick_review_records),
+        "manual_review_count": len(manual_review_records),
+        "quick_review_total_files": sum(item.file_count for item in quick_review_records),
+        "manual_review_total_files": sum(item.file_count for item in manual_review_records),
+        "review_first_by_root": _bucket_counts(review_first_records),
+        "quick_review_by_root": _bucket_counts(quick_review_records),
+        "manual_review_by_root": _bucket_counts(manual_review_records),
+        "quick_review_records": [asdict(item) for item in quick_review_records],
+        "manual_review_records": [asdict(item) for item in manual_review_records],
+    }
+
+
+def summarize_archive_quick_delete_draft(
+    records: list[ArchivedRunRetentionRecord],
+) -> dict[str, Any]:
+    review_summary = summarize_archive_review_first_candidates(records)
+    quick_review_records = list(review_summary["quick_review_records"])
+    manual_review_records = list(review_summary["manual_review_records"])
+    return {
+        "candidate_count": len(quick_review_records),
+        "candidate_total_files": sum(int(item["file_count"]) for item in quick_review_records),
+        "candidate_by_root": dict(review_summary["quick_review_by_root"]),
+        "excluded_manual_review_count": len(manual_review_records),
+        "excluded_manual_review_records": manual_review_records,
+        "candidates": quick_review_records,
+    }
+
+
+def summarize_archive_quick_delete_batches(
+    records: list[ArchivedRunRetentionRecord],
+    *,
+    max_candidates_per_batch: int = 25,
+) -> dict[str, Any]:
+    if max_candidates_per_batch <= 0:
+        raise ValueError("max_candidates_per_batch must be positive.")
+
+    draft = summarize_archive_quick_delete_draft(records)
+    candidates = [dict(item) for item in draft["candidates"]]
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in candidates:
+        root = Path(str(item["run_path"])).parts[3]
+        grouped.setdefault(root, []).append(item)
+
+    ordered_roots = sorted(
+        grouped,
+        key=lambda root: (len(grouped[root]), root),
+    )
+
+    batches: list[dict[str, Any]] = []
+    batch_index = 1
+    for root in ordered_roots:
+        items = sorted(grouped[root], key=lambda item: str(item["run_path"]))
+        for offset in range(0, len(items), max_candidates_per_batch):
+            chunk = items[offset : offset + max_candidates_per_batch]
+            batch_name = f"batch_{batch_index:02d}_{root}"
+            if len(items) > max_candidates_per_batch:
+                batch_name = f"{batch_name}_{offset // max_candidates_per_batch + 1:02d}"
+            batches.append(
+                {
+                    "batch_name": batch_name,
+                    "root": root,
+                    "candidate_count": len(chunk),
+                    "total_files": sum(int(item["file_count"]) for item in chunk),
+                    "paths": [str(item["run_path"]) for item in chunk],
+                }
+            )
+            batch_index += 1
+
+    return {
+        "max_candidates_per_batch": max_candidates_per_batch,
+        "candidate_count": draft["candidate_count"],
+        "excluded_manual_review_count": draft["excluded_manual_review_count"],
+        "batch_count": len(batches),
+        "batches": batches,
+        "excluded_manual_review_records": draft["excluded_manual_review_records"],
+    }
+
+
+def summarize_archive_quick_delete_batch_execution_draft(
+    records: list[ArchivedRunRetentionRecord],
+    *,
+    batch_name: str,
+    max_candidates_per_batch: int = 25,
+) -> dict[str, Any]:
+    batches_summary = summarize_archive_quick_delete_batches(
+        records,
+        max_candidates_per_batch=max_candidates_per_batch,
+    )
+    selected_batch = next(
+        (item for item in batches_summary["batches"] if item["batch_name"] == batch_name),
+        None,
+    )
+    if selected_batch is None:
+        raise ValueError(f"Unknown batch_name: {batch_name}")
+
+    return {
+        "batch_name": str(selected_batch["batch_name"]),
+        "root": str(selected_batch["root"]),
+        "candidate_count": int(selected_batch["candidate_count"]),
+        "total_files": int(selected_batch["total_files"]),
+        "paths": list(selected_batch["paths"]),
+        "excluded_manual_review_count": int(batches_summary["excluded_manual_review_count"]),
+        "excluded_manual_review_records": list(batches_summary["excluded_manual_review_records"]),
+        "max_candidates_per_batch": int(batches_summary["max_candidates_per_batch"]),
+    }
+
+
 __all__ = [
+    "ArchivedRunRetentionRecord",
+    "DEFAULT_ARCHIVE_KEEP_FOR_NOW_ROOTS",
+    "DEFAULT_ARCHIVE_PROTECTED_PATHS",
+    "DEFAULT_ARCHIVE_REVIEW_AFTER_EXPORT_ROOTS",
+    "DEFAULT_ARCHIVE_REVIEW_FIRST_ROOTS",
     "DEFAULT_DISPOSABLE_ROOTS",
     "DEFAULT_KEEP_RUN_PATHS",
     "RunRetentionRecord",
+    "audit_archived_run_retention",
     "audit_run_retention",
+    "classify_archived_run_dir",
     "classify_run_dir",
     "collect_run_references",
     "discover_run_dirs",
+    "summarize_archive_quick_delete_batch_execution_draft",
+    "summarize_archive_quick_delete_batches",
+    "summarize_archive_quick_delete_draft",
+    "summarize_archive_review_first_candidates",
+    "summarize_archived_run_retention",
     "summarize_run_retention",
 ]

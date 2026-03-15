@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from src.pipeline.phase4_paper_helpers import (
+from src.pipeline.phase4.paper_trading import (
     _hydrate_phase_b_profile_paths,
     extract_phase_b_paper_profile,
     resolve_phase_b_execution_mode,

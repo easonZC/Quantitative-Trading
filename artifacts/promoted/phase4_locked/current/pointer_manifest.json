@@ -4,7 +4,7 @@
   "canonical_role": "phase4_locked_current",
   "canonical_layer": "artifacts/promoted",
   "canonical_layer_status": "canonical_metadata_live_legacy_payloads_retained",
-  "updated_at_utc": "2026-03-14T00:45:32.190777+00:00",
+  "updated_at_utc": "2026-03-15T19:35:12.353039+00:00",
   "canonical_pointer_path": "artifacts/promoted/phase4_locked/current/pointer_manifest.json",
   "canonical_report_path": "runs/reports/20260312-025222/track_report.json",
   "canonical_report_sha256": "ac7d807e9c05581c613e74c0941a07cc131f5096dbabcc1dcbd105b90fc7d4dd",

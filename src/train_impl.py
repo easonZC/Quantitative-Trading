@@ -155,7 +155,7 @@ from src.pipeline.phase2.trial_tasks import (
 from src.pipeline.config_loading_helpers import MODEL_ALIGNMENT_CONFIG_PATH
 from src.pipeline.phase3.common_helpers import (
     _build_metrics_payload_from_folds,
-    _resolve_validation_folds as _phase23_resolve_validation_folds,
+    _resolve_validation_folds as _phase3_common_resolve_validation_folds,
 )
 from src.pipeline.phase3.report_payloads import (
     build_phase2_matrix_best_overall_payload as _build_phase2_matrix_best_overall_payload,
@@ -2623,7 +2623,7 @@ def _resolve_validation_folds(
     # Compatibility wrapper.
     # Canonical implementation lives in:
     # src/pipeline/phase3/common_helpers.py
-    return _phase23_resolve_validation_folds(
+    return _phase3_common_resolve_validation_folds(
         stage_cfg,
         runtime_mode=runtime_mode,
         stage_name=stage_name,
@@ -2642,10 +2642,10 @@ def _evaluate_policy_with_validation_folds(
     # Canonical implementation lives in:
     # src/pipeline/phase3/common_helpers.py
     from src.pipeline.phase3.common_helpers import (
-        _evaluate_policy_with_validation_folds as _phase23_evaluate_policy_with_validation_folds,
+        _evaluate_policy_with_validation_folds as _phase3_common_evaluate_policy_with_validation_folds,
     )
 
-    return _phase23_evaluate_policy_with_validation_folds(
+    return _phase3_common_evaluate_policy_with_validation_folds(
         policy,
         env_kwargs=env_kwargs,
         seed=seed,
@@ -2683,10 +2683,10 @@ def _assert_real_k_train_locked_to_15(
     # Canonical implementation lives in:
     # src/pipeline/phase3/common_helpers.py
     from src.pipeline.phase3.common_helpers import (
-        _assert_real_k_train_locked_to_15 as _phase23_assert_real_k_train_locked_to_15,
+        _assert_real_k_train_locked_to_15 as _phase3_common_assert_real_k_train_locked_to_15,
     )
 
-    _phase23_assert_real_k_train_locked_to_15(
+    _phase3_common_assert_real_k_train_locked_to_15(
         stage_name=stage_name,
         runtime_mode=runtime_mode,
         env_cfg=env_cfg,
@@ -7957,7 +7957,10 @@ def _assert_finalists_use_phase3_roster(
 def _clear_existing_best_model_artifacts(best_models_dir: Path) -> None:
     for path in sorted(best_models_dir.glob("*_final*.pth")):
         if path.is_file():
+            sidecar_path = path.with_suffix(".spec.json")
             path.unlink()
+            if sidecar_path.exists() and sidecar_path.is_file():
+                sidecar_path.unlink()
 
 
 def _assert_best_models_dir_integrity(

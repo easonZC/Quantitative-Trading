@@ -25,7 +25,7 @@ from src.pipeline.phase3.common_helpers import (
     _load_json_payload,
     _phase3_trial_spec_path,
     _phase3_trial_state_path,
-    _resolve_validation_folds as _phase23_resolve_validation_folds,
+    _resolve_validation_folds as _phase3_common_resolve_validation_folds,
     _serialize_optional_path,
     _to_optional_float,
     _to_optional_int,
@@ -127,7 +127,7 @@ def _resolve_validation_folds(
     runtime_mode: str,
     stage_name: str,
 ) -> tuple[str | None, list[dict[str, str]]]:
-    return _phase23_resolve_validation_folds(
+    return _phase3_common_resolve_validation_folds(
         stage_cfg,
         runtime_mode=runtime_mode,
         stage_name=stage_name,
@@ -140,6 +140,7 @@ def _resolve_baseline_report_path(auto_cfg: dict[str, Any]) -> Path:
         PROJECT_ROOT,
         auto_cfg.get("baseline_report_path"),
     )
+
 
 def run_structural_auto_iteration(config: dict[str, Any], *, dry_run: bool) -> None:
     seed = int(config.get("seed", 20260303))

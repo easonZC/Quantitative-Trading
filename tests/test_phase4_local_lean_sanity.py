@@ -26,7 +26,7 @@ class _FakeEnv:
 def test_run_local_lean_sanity_smoke(tmp_path, monkeypatch) -> None:
     import src.backtest.quantconnect as qc
     import src.envs as envs
-    import src.pipeline.phase4_local_lean_sanity as module
+    import src.pipeline.phase4.local_lean_sanity as module
 
     monkeypatch.setattr(module, "_append_local_deps", lambda: None)
     monkeypatch.setattr(module, "_set_seed", lambda seed: None)

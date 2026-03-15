@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 import src.pipeline.phase2.runtime_helpers as phase2_runtime
-import src.pipeline.phase3.common_helpers as phase23_common
+import src.pipeline.phase3.common_helpers as phase3_common
 import src.pipeline.phase2.trial_runner as phase2_trial_runner
 import src.train_impl as train_impl
 from src.pipeline.phase2 import matrix_18_sac as phase2_matrix
@@ -389,7 +389,7 @@ def test_train_impl_assert_real_k_train_locked_to_15_delegates_to_shared_common_
         )
 
     monkeypatch.setattr(
-        phase23_common,
+        phase3_common,
         "_assert_real_k_train_locked_to_15",
         _fake_assert_real_k_train_locked_to_15,
     )
@@ -413,7 +413,7 @@ def test_train_impl_assert_real_k_train_locked_to_15_delegates_to_shared_common_
     ]
 
 
-def test_phase23_evaluate_policy_with_validation_folds_aggregates_fold_metrics() -> None:
+def test_phase3_evaluate_policy_with_validation_folds_aggregates_fold_metrics() -> None:
     calls: list[tuple[dict[str, object], int]] = []
 
     def _fake_evaluate_policy(policy, *, env_kwargs: dict[str, object], seed: int) -> dict[str, float]:
@@ -432,7 +432,7 @@ def test_phase23_evaluate_policy_with_validation_folds_aggregates_fold_metrics()
             "max_weight": 0.8,
         }
 
-    metrics_by_fold, metrics_agg, val_score = phase23_common._evaluate_policy_with_validation_folds(
+    metrics_by_fold, metrics_agg, val_score = phase3_common._evaluate_policy_with_validation_folds(
         object(),
         env_kwargs={"episode_start_date": "2024-01-01", "episode_end_date": "2024-12-31"},
         seed=10,
@@ -488,7 +488,7 @@ def test_train_impl_evaluate_policy_with_validation_folds_delegates_to_shared_he
         return ([{"fold_id": "fold_1", "val_sharpe": 1.0, "total_return": 0.1}], {"n_folds": 1, "val_sharpe_mean": 1.0, "total_return_mean": 0.1}, 1.0)
 
     monkeypatch.setattr(
-        phase23_common,
+        phase3_common,
         "_evaluate_policy_with_validation_folds",
         _fake_evaluate_policy_with_validation_folds,
     )
@@ -847,13 +847,15 @@ def test_public_run_matrix_18_sac_writes_report_and_phase_index(
     current_phase_index = project_root / "experiments" / "phase2" / "CURRENT.json"
     assert current_phase_index.exists()
     phase_index = json.loads(current_phase_index.read_text(encoding="utf-8"))
+    report_path_rel = str(report_path.relative_to(project_root))
+    manifest_path_rel = str(manifest_path.relative_to(project_root))
     assert phase_index["current_stage"] == "matrix_screening"
-    assert phase_index["matrix_report_path"] == str(report_path)
-    assert phase_index["manifest_path"] == str(manifest_path)
+    assert phase_index["matrix_report_path"] == report_path_rel
+    assert phase_index["manifest_path"] == manifest_path_rel
 
     run_metadata_path = project_root / "experiments" / "phase2" / "runs" / manifest["run_id"] / "metadata.json"
     assert run_metadata_path.exists()
     run_metadata = json.loads(run_metadata_path.read_text(encoding="utf-8"))
     assert run_metadata["workflow"] == "matrix_screening"
-    assert run_metadata["primary_report_path"] == str(report_path)
+    assert run_metadata["primary_report_path"] == report_path_rel
     assert run_metadata["lineage_anchors"]["best_variant"] == expected_best_variant

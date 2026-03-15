@@ -7,7 +7,7 @@ runner: phase4_friction_calibration_real
 seed: 20260304
 
 input:
-  best_models_report: best_models/best_models_report.json
+  best_models_report: artifacts/promoted/phase3_winners/current/pointer_manifest.json
 
 friction_calibration_real:
   cv_folds_path: conf/exec/cv_folds.yaml

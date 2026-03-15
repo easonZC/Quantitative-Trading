@@ -153,7 +153,7 @@ echo "Wrote $OUT"
 
 ## 4. Codex 自动改代码并推送：`scripts/maintenance/codex_autopush.sh`
 
-如果你还没有，建议把主实现放到 `scripts/maintenance/codex_autopush.sh`。顶层 `scripts/codex_autopush.sh` 可以保留成兼容包装器：
+建议把主实现放到 `scripts/maintenance/codex_autopush.sh`，并直接使用这个 canonical 路径：
 
 ```bash
 #!/usr/bin/env bash

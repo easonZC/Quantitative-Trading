@@ -21,7 +21,7 @@ class _FakeEnv:
 
 def test_run_physical_friction_calibration_smoke(tmp_path, monkeypatch) -> None:
     import src.envs as envs
-    import src.pipeline.phase4_physical_friction_calibration as module
+    import src.pipeline.phase4.physical_friction_calibration as module
 
     candidate = SimpleNamespace(
         k_live=8,

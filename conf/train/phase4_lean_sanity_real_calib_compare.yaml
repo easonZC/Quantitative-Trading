@@ -1,27 +1,2 @@
 includes:
-  - conf/data/sp100_adj.yaml
-  - conf/env/intraday_baseline.yaml
-  - conf/exec/lean_local.yaml
-  - conf/exec/moomoo_fee.yaml
-
-runner: phase4_lean_sanity_real
-seed: 20260304
-
-input:
-  best_models_report: archive/legacy_runs/runs/tmp/best_models_report_topk8.json
-
-env:
-  band_weight: 0.005
-  band_notional: 25.0
-  min_weight: 0.0
-  min_trade_notional: 25.0
-
-lean_sanity_real:
-  start_date: "2024-01-01"
-  end_date: "2024-03-29"
-  max_equity_tracking_error_pct: 10.0
-  max_steps: 60
-
-run:
-  run_mode: REAL
-  output_dir: runs/reports
+  - conf/experimental/phase4/phase4_lean_sanity_real_calib_compare.yaml

@@ -19,8 +19,11 @@ For a new engineer, use this order:
 1. `README.md`
 2. `PIPELINE.md`
 3. `ARTIFACTS.md`
-4. `ARCHITECTURE.md`
-5. `docs/LEAN_GUIDE.md` when the task involves LEAN
+4. `docs/CURRENT_CONTRACT.md`
+5. `docs/REPO_GLOSSARY.md`
+6. `ARCHITECTURE.md`
+7. `docs/CROSS_ASSET_MIXER.md` when the task involves cross-asset mixer semantics or macro late-fusion
+8. `docs/LEAN_GUIDE.md` when the task involves LEAN
 
 For the current docs surface and archive layout, see `docs/README.md`.
 
@@ -42,6 +45,7 @@ For the current docs surface and archive layout, see `docs/README.md`.
 | `scripts/` | operator-facing shell/Python entrypoints and maintenance tools | `src/` importable library code |
 | `scripts/experiments/` | experiment-driving helper scripts and analysis sweeps | `experiments/` tracked phase lineage pointers |
 | `experiments/` | small repo-tracked phase indexes such as `phase*/CURRENT.json` | `runs/` large historical payload roots |
+| `conf/release/` | special-purpose operator/release config namespace | `conf/train/` default active workflow configs |
 | `runs/` | heavy reports, backtest outputs, paper outputs, and history | `artifacts/promoted/` small promoted metadata |
 | `artifacts/promoted/` | canonical promoted-model pointer surface | `best_models/` and `baseline_models/` legacy payload mirrors |
 | `runtime/state/phase3/` | active Phase 3 control-plane state | `runs/auto_iteration/` and `runs/final_optuna/` payload history |
@@ -88,7 +92,8 @@ python -m src.train --config conf/train/phase4_four_track_lean_final_real.yaml
 
 ## Notes
 
-- Top-level `scripts/*.py` and `scripts/*.sh` are compatibility wrappers.
-- Canonical script implementations live under grouped subdirectories in `scripts/`.
+- Maintained script implementations live under grouped subdirectories in `scripts/`.
+- Historical/manual wrappers live under `scripts/legacy/`.
+- Top-level `scripts/*.py` and `scripts/*.sh` compatibility wrappers have been retired.
 - Historical cleanup planning docs are archived under `docs/archive/repo_cleanup/`.
 - Historical status / migration snapshots are archived under `docs/archive/status/`.

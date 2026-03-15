@@ -1,6 +1,41 @@
-# Cross-Asset Mixer 实现指南
+# Cross-Asset Mixer 补充实现指南
 
-本文档提供了两种核心 Cross-Asset Mixer 的 PyTorch 实现伪代码，并详细说明了如何正确使用 `mask` 进行屏蔽，以确保模型的健壮性和逻辑正确性。
+本文档是 `ARCHITECTURE.md` 的当前补充实现说明，主要承担三件事：
+
+- 明确当前主线 `Cross-Asset Mixer` 的落地边界和 `mask` 契约
+- 记录当前已实现 mixer 家族与其参考实现思路
+- 保留若干推荐目标态设计，供后续建模扩展时使用
+
+如果问题是“现在 repo 里真正落地了什么”，优先看本文件开头的“当前主线实现快照”；
+如果问题是“未来可往哪种 Mixer / late-fusion 方向扩展”，再看后续参考方案。
+
+## 0. 当前主线实现快照（2026-03-15）
+
+当前 repo 中维护中的 mixer 实现只有：
+
+- `src/models/mixers/identity_mixer.py`
+- `src/models/mixers/attention_mixer.py`
+- `src/models/mixers/deepsets_mixer.py`
+
+当前共同约束：
+
+- 统一基类是 `src/models/mixers/base_cross_asset_mixer.py`
+- 输入/输出必须保持 `[B, N, D] -> [B, N, D_or_Dmixed]`
+- `mask` 必须匹配 `[B, N]`
+- 输出在基类层统一再次执行 invalid token 归零，避免无效槽位泄漏
+
+当前主线含 mixer 的常见特征流转是：
+
+- `x_adj -> Temporal Encoder -> Cross-Asset Mixer(masked) -> concat([h_stock, h_mixed]) -> masked mean pool -> concat([pooled, macro, w_prev, delta_exec])`
+
+当前主线不包含的内容：
+
+- `macro` 不在 `Mixer` 内参与联合建模
+- `macro` 没有默认走独立 `MLP(x_macro)` 编码支路
+- `GlobalTokenMixer` 目前只是参考方案，不是已维护实现
+- `Gated Residual Late-Fusion` 目前是推荐目标态，不是默认主线
+
+因此，下面出现的 `GlobalTokenMixer`、`MLP(x_macro)`、`Gate(orig, macro)` 等内容，都应读作“参考实现 / 推荐扩展”，而不是“当前仓库默认行为”。
 
 ## 核心输入假设
 
@@ -11,7 +46,7 @@
 
 **强制对齐 (ARCHITECTURE.md 6.2 节)**：最终传入 Mixer 的 `mask_t` 必须是三层掩码的严格与运算(&)结果：`mask_t = availability_mask & data_valid_mask & min_history_mask`。
 
-## 1. Full Self-Attention (N x N 交互)
+## 1. Full Self-Attention（参考实现）
 
 适用于资产间需要进行密集两两交互的场景。
 
@@ -97,7 +132,7 @@ class CrossAssetMHA(nn.Module):
 1.  **屏蔽 Key/Value**：无效的 `key/value` (即 `mask=0` 的资产) 不应被任何 `query`注意到 (通过在 `scores` 上应用 mask 实现)。
 2.  **屏蔽 Query**：无效的 `query` (即 `mask=0` 的资产) 的最终输出必须为 0 (通过将 `out` 乘以 mask 实现)，以避免其通过残差连接 (residual connection) 意外“激活”。
 
-## 2. DeepSets / Global Token (O(N) 复杂度)
+## 2. DeepSets / Global Token（参考实现）
 
 这种方法复杂度更低，在 `N_max` 较大时（本项目设定常数 `N_max = 192`，包含 S&P 100 的备用槽位）更稳定、计算效率更高。
 
@@ -144,7 +179,7 @@ class DeepSetsMixer(nn.Module):
 ```
 **注**：`masked mean` 比 `masked sum` 更稳定，因为它不受 `active set` 大小变化的影响。如果希望成分股数量的变化能影响模型（如作为一种风险信号），可以考虑使用 `sum`，但需要配合 `LayerNorm` 等进行尺度归一化。
 
-### 2.2 Global-Token Cross-Attention
+### 2.2 Global-Token Cross-Attention（参考方案，当前未落地为维护中的 mixer）
 
 这是一种更强的 O(N) 交互方式。引入一个可学习的全局 `token`，分两步进行信息交互：
 1.  **Read**: 全局 `token` 作为 `Query`，从所有有效的资产 `token` 中读取信息。
@@ -183,7 +218,7 @@ class GlobalTokenMixer(nn.Module):
         return out, g
 ```
 
-## 3. 宏观与门控残差晚期融合 (Gated Residual Late-Fusion)
+## 3. 宏观与门控残差晚期融合（推荐目标态，不是当前默认主线）
 在之前的版本中，宏观数据被建议通过 Mid-Fusion（即在输入截面 Mixer 之前）拼接给每只股票。但这在工程实践中存在一个极大的风险：**宏观状态（如 VIX）在同一天对所有股票是完全一样的。将其喂入专注于“横向相对比较”的 Cross-Asset Mixer 中不仅无法提供截面差异信息，反而极易导致所有资产在注意力机制下被打分过度趋同，从而彻底稀释掉个股间微弱的 Alpha 动量差。** 
 
 因此，必须让 Mixer 的职责回归单纯的“横向比较”，而不被共同冲击污染。我们采用 **Gated Residual Late-Fusion (门控残差晚期融合)** 策略，并结合三路 LayerNorm 来保证尺度的绝对统一。

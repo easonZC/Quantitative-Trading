@@ -9,9 +9,9 @@ Canonical implementation modules live under:
 - ``src.pipeline.phase3``
 - ``src.pipeline.phase4``
 
-Legacy flat imports such as ``src.pipeline.phase4_result_types`` are still
-supported, but the aliasing is now centralized here instead of scattering
-dozens of tiny wrapper files across ``src/pipeline``.
+Only a small documented set of legacy flat imports is still supported, and the
+aliasing is centralized here instead of scattering tiny wrapper files across
+``src/pipeline``.
 """
 
 import importlib
@@ -21,44 +21,11 @@ import sys
 from typing import Final
 
 _LEGACY_MODULE_ALIASES: Final[dict[str, str]] = {
-    "src.pipeline.phase23_active_state_payloads": "src.pipeline.phase3.active_state_payloads",
-    "src.pipeline.phase23_common_helpers": "src.pipeline.phase3.common_helpers",
-    "src.pipeline.phase23_promotion_helpers": "src.pipeline.phase3.promotion_helpers",
     "src.pipeline.phase23_report_payloads": "src.pipeline.phase3.report_payloads",
     "src.pipeline.phase23_runtime_payloads": "src.pipeline.phase3.runtime_payloads",
-    "src.pipeline.phase23_runtime_support": "src.pipeline.phase3.runtime_support",
-    "src.pipeline.phase23_scale_payloads": "src.pipeline.phase3.scale_payloads",
-    "src.pipeline.phase23_structural_helpers": "src.pipeline.phase3.structural_helpers",
-    "src.pipeline.phase23_trial_registry_payloads": "src.pipeline.phase3.trial_registry_payloads",
-    "src.pipeline.phase4_calibration_action": "src.pipeline.phase4.trial_runners",
-    "src.pipeline.phase4_facade": "src.pipeline.phase4.facade",
-    "src.pipeline.phase4_four_track_backtest": "src.pipeline.phase4.four_track_backtest",
-    "src.pipeline.phase4_four_track_final_real": "src.pipeline.phase4.four_track_final_real",
-    "src.pipeline.phase4_four_track_payloads": "src.pipeline.phase4.four_track_payloads",
-    "src.pipeline.phase4_four_track_real_paths": "src.pipeline.phase4.four_track_final_real",
-    "src.pipeline.phase4_four_track_real_reporting": "src.pipeline.phase4.four_track_final_real",
-    "src.pipeline.phase4_friction_calibration_real": "src.pipeline.phase4.friction_calibration_real",
-    "src.pipeline.phase4_friction_payloads": "src.pipeline.phase4.friction_payloads",
-    "src.pipeline.phase4_friction_real_helpers": "src.pipeline.phase4.friction_real_helpers",
-    "src.pipeline.phase4_lean_sanity_real": "src.pipeline.phase4.lean_sanity_real",
-    "src.pipeline.phase4_local_lean_sanity": "src.pipeline.phase4.local_lean_sanity",
-    "src.pipeline.phase4_orchestration": "src.pipeline.phase4.orchestration",
     "src.pipeline.phase4_paper_helpers": "src.pipeline.phase4.paper_trading",
-    "src.pipeline.phase4_paper_trading": "src.pipeline.phase4.paper_trading",
-    "src.pipeline.phase4_paths": "src.pipeline.phase4.paths",
     "src.pipeline.phase4_payloads": "src.pipeline.phase4.paper_trading",
-    "src.pipeline.phase4_physical_friction_calibration": "src.pipeline.phase4.physical_friction_calibration",
-    "src.pipeline.phase4_policy_loading": "src.pipeline.phase4.policy_loading",
-    "src.pipeline.phase4_production_payloads": "src.pipeline.phase4.production_payloads",
-    "src.pipeline.phase4_production_report": "src.pipeline.phase4.production_report",
-    "src.pipeline.phase4_production_report_real": "src.pipeline.phase4.production_report_real",
-    "src.pipeline.phase4_profile_loading": "src.pipeline.phase4.profile_loading",
-    "src.pipeline.phase4_reporting": "src.pipeline.phase4.reporting",
     "src.pipeline.phase4_result_types": "src.pipeline.phase4.result_types",
-    "src.pipeline.phase4_runtime_helpers": "src.pipeline.phase4.runtime_helpers",
-    "src.pipeline.phase4_selection_helpers": "src.pipeline.phase4.selection_helpers",
-    "src.pipeline.phase4_tracking_payloads": "src.pipeline.phase4.tracking_payloads",
-    "src.pipeline.phase4_trial_runners": "src.pipeline.phase4.trial_runners",
     "src.pipeline.phase4.paper_helpers": "src.pipeline.phase4.paper_trading",
     "src.pipeline.phase4.payloads": "src.pipeline.phase4.paper_trading",
 }

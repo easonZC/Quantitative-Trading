@@ -4,7 +4,7 @@
   "canonical_role": "phase4_production_current",
   "canonical_layer": "artifacts/promoted",
   "metadata_status": "canonical_metadata_live_legacy_payloads_retained",
-  "updated_at_utc": "2026-03-14T00:45:32.196385+00:00",
+  "updated_at_utc": "2026-03-15T19:35:12.363318+00:00",
   "category": "phase4_production",
   "canonical_report_path": "runs/reports/20260312-033116/production_report.json",
   "canonical_report_sha256": "a0b469709a4641471a6d3504d354e591388903222655fe2b87d2e5612d206ab8",

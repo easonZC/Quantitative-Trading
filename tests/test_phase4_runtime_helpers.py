@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 
 import src.train_impl as train_impl
-from src.pipeline.phase4_runtime_helpers import (
+from src.pipeline.phase4.runtime_helpers import (
     PROJECT_ROOT,
     _build_env_kwargs,
     _build_run_manifest,

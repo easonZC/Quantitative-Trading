@@ -1,5 +1,15 @@
 # Compatibility Plan
 
+Execution addendum:
+- this file captures the additive-compatibility strategy before later cleanup
+  waves completed several root-surface changes
+- later cleanup waves already established:
+  - `conf/release/phase3/` as the release-config root
+  - `archive/conf/recovery/phase3/` as the historical recovery-config root
+  - canonical promoted pointer surfaces under `artifacts/promoted/`
+  - canonical active Phase 3 runtime pointer under `runtime/state/phase3/`
+  - removal of the former `docs/Lean/` duplicate mirror
+
 ## Objective
 Introduce cleaner canonical roots without breaking existing readers, writers, configs, or scripts.
 
@@ -123,7 +133,7 @@ Historical lineage lives under timestamped `runs/*` roots.
 ## 7. Areas That Should Simply Remain In Place For Now
 These should remain where they are until a later wave:
 - `Lean/`
-- `docs/Lean/`
+- the former duplicate LEAN mirror path if referenced in archive docs
 - `data/backups/`
 - `backups/`
 - all historical `runs/*`

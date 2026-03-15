@@ -1,0 +1,32 @@
+includes:
+  - archive/conf/recovery/phase3/structural_auto_iteration_real_resume_diffusion_20260308_120421.yaml
+
+auto_iteration:
+  diffusion_repair:
+    enabled: true
+    freeze_existing_schedule_selection: true
+    reuse_existing_offline_datasets: true
+    trial_overrides:
+      - variant: PatchTST-Attn-EntmaxHard
+        algorithm: diffusion_ql
+        structural_id: 1
+        allow_failed_resume: true
+        max_resume_attempts: 1
+        failure_types: [cuda_invalid_config]
+        notes: "PatchTST math-only SDPA repair resume"
+      - variant: PatchTST-Attn-EntmaxHard
+        algorithm: idql
+        structural_id: 1
+        allow_failed_resume: true
+        max_resume_attempts: 1
+        failure_types: [cuda_invalid_config]
+        notes: "PatchTST math-only SDPA repair resume"
+      - variant: Mamba-DeepSets-EntmaxHard
+        algorithm: diffusion_ql
+        structural_id: 3
+        allow_failed_resume: true
+        max_resume_attempts: 1
+        failure_types: [cuda_oom]
+        rl_overrides:
+          batch_size: 64
+        notes: "OOM fallback: batch_size 128 -> 64"

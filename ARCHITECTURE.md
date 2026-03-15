@@ -30,6 +30,21 @@
 > 在你真正开始写模型代码之前，必须检索同目录下的补充手册：`[docs/MODEL_ZOO.md](docs/MODEL_ZOO.md)`。
 > 这份外挂手册包含了本项目所有时序骨干网络 (TCN/Mamba/PatchTST等)、离线RL算法 (CQL/Diffusion-QL) 的 **官方 GitHub 锚点、论文引用、 Canonical 超参默认值以及神经网络模块拆解图**，可以极大防止你出现神经网络的结构级幻觉！
 
+> **📌 当前 companion docs 与优先级（2026-03-15）**：
+> - `PIPELINE.md`：当前 Phase 2 / 3 / 4 的运行顺序、公开入口与主配置族。
+> - `ARTIFACTS.md`：当前 canonical metadata、runtime state、legacy payload roots 与 active lineage chain。
+> - `docs/CURRENT_CONTRACT.md`：当前 repo 的 active contract / active state 摘要。
+> - `docs/REPO_GLOSSARY.md`：当前术语与目录语义词汇表。
+> - `docs/MODEL_ZOO.md` + `docs/ALIGNMENT.md`：模型 registry、Phase 3 候选算法口径、对齐分层与准入规则。
+> - `docs/CROSS_ASSET_MIXER.md`：当前 `Cross-Asset Mixer` 的补充实现说明，重点覆盖 mask 契约、已实现 mixer 家族与推荐但未默认落地的 late-fusion 方案。
+> - `docs/PHASE4_CALIBRATION_PLAYBOOK.md`：当前 Phase 4 friction calibration 的详细执行手册。
+> - `docs/archive/status/PHASE2_STRUCTURE_OVERRIDE_20260304.md` 与 `docs/archive/status/PHASE3_OVERRIDE_20260305.md` 保留为详细迁移说明与设计理由；若与当前合同冲突，应优先以 `PIPELINE.md`、`ARTIFACTS.md`、`docs/CURRENT_CONTRACT.md`、`docs/REPO_GLOSSARY.md`、`docs/MODEL_ZOO.md`、`docs/ALIGNMENT.md` 为准。
+
+> **📐 本文档当前角色（2026-03-15）**：
+> - `ARCHITECTURE.md` 优先承载长期稳定的系统原则、研究边界、模块责任与高层设计 rationale。
+> - “现在该怎么跑、当前哪些 state/pointer 才是有效控制面、目录名在当前 repo 中分别表示什么”，优先看 `PIPELINE.md`、`ARTIFACTS.md`、`docs/CURRENT_CONTRACT.md`、`docs/REPO_GLOSSARY.md`。
+> - 带日期的 override / audit 文档主要保留为迁移理由与历史证据，不再充当第一读取入口。
+
 ---
 
 # Part I: 战略蓝图与边界 (Strategy & Scope)
@@ -893,7 +908,7 @@ project_root/
   - canonical 控制面是 `artifacts/promoted/`、`runtime/state/phase3/`、`experiments/phase*/CURRENT.json`
   - legacy 但仍权威的大 payload 根是 `baseline_models/`、`best_models/`、`runs/...`
 - **兼容层要集中，而不是散落**：历史 `src.pipeline.phase23_*` / `src.pipeline.phase4_*` 平铺导入面应由 `src/pipeline/__init__.py` 统一承接；不要继续新增一堆单文件 wrapper 去制造目录噪音。
-- **顶层 `scripts/` 已按用途分组**：`scripts/pipeline/`、`scripts/maintenance/`、`scripts/experiments/`、`scripts/legacy/` 是当前推荐落点；顶层同名脚本大多只是兼容包装器。
+- **顶层 `scripts/` 已按用途分组**：`scripts/pipeline/`、`scripts/maintenance/`、`scripts/experiments/` 是当前维护中的实现落点；`scripts/legacy/` 保留历史/manual wrapper。旧的顶层同名兼容脚本已基本退休，新调用不应再依赖它们。
 - **同名目录必须按“职责”而不是按字面理解**：
   - `experiments/` 是 repo-tracked 的 phase index / run metadata 根，不是实验脚本目录。
   - `scripts/experiments/` 才是一性一议的实验与分析驱动脚本。
@@ -940,16 +955,17 @@ project_root/
   - 建议关键路径保持可追踪日志（数据版本、模型签名、训练状态、回测配置）
 
 ### 10.4 当前活跃产物链与状态层（2026-03-14）
-- **Phase 2 当前链路**：`runs/matrix/20260305-084346/` -> `baseline_models/baseline_report.json` -> `artifacts/promoted/phase2_baselines/current/` -> `runtime/state/phase3/baseline_report_active.json`。
-- **Phase 3 当前链路**：`runs/auto_iteration/20260308-120421/` -> `runs/final_optuna/20260311-040209/` -> `best_models/best_models_report.json` -> `artifacts/promoted/phase3_winners/current/`。
+- **Phase 2 当前链路**：`runs/matrix/20260305-084346/` -> `baseline_models/baseline_report.json` -> `artifacts/promoted/phase2_baselines/current/pointer_manifest.json` -> `runtime/state/phase3/baseline_report_active.pointer.json`。
+- **Phase 3 当前链路**：`runs/auto_iteration/20260308-120421/` -> `runs/final_optuna/20260311-040209/` -> `best_models/best_models_report.json` -> `artifacts/promoted/phase3_winners/current/pointer_manifest.json`。
 - **Phase 4 当前链路**：
   - friction calibration：`runs/friction_calibration/20260312-021636/friction_report.json`
   - locked blind-window final：`runs/reports/20260312-025222/track_report.json` + `FINAL_LOCK.json`
   - paper continuation：`runs/paper_trading/20260312-182330/phase_b_paper_trading_report.json`
   - production bundle：`runs/reports/20260312-033116/production_report.json`
-  - canonical promoted metadata：`artifacts/promoted/phase4_locked/current/`、`artifacts/promoted/phase4_paper/current/`、`artifacts/promoted/phase4_production/current/`
+  - canonical promoted metadata：`artifacts/promoted/phase4_locked/current/pointer_manifest.json`、`artifacts/promoted/phase4_paper/current/pointer_manifest.json`、`artifacts/promoted/phase4_production/current/pointer_manifest.json`
 - **当前 contract 约束**：
   - promoted metadata / pointer 应优先使用 repo-relative 路径与 SHA 校验。
+  - `artifacts/promoted/CURRENT_POINTERS.json` 与 `runtime/state/phase3/CURRENT_POINTERS.json` 是 pointer 汇总索引层，不是大型 payload 根。
   - 报告 bundle 仍允许保留绝对路径来源字段以兼容历史流程，但这不是长期理想状态。
   - Phase 4 的高优先级工作是保证 `best_models` -> `phase4_locked` -> `phase4_paper` -> `phase4_production` 这条链能被稳定审计，而不是继续做广泛的 Phase 3 结构洁癖式拆分。
 
@@ -1036,16 +1052,21 @@ project_root/
 - **当前轮次已完成**：
   - matrix screening 已完成，当前源 run 为 `runs/matrix/20260305-084346/`
   - baseline promotion 已完成，当前 payload 为 `baseline_models/baseline_report.json`
-  - canonical metadata 已写入 `artifacts/promoted/phase2_baselines/current/`
-  - Phase 3 active bridge 已写入 `runtime/state/phase3/baseline_report_active.json`
+  - canonical metadata 已写入 `artifacts/promoted/phase2_baselines/current/pointer_manifest.json`
+  - Phase 3 active bridge 已写入 `runtime/state/phase3/baseline_report_active.pointer.json`
+- **当前有效规则**：
+  - REAL 模式的 Phase 2 不再按旧版全笛卡尔积执行，当前 contract 是 two-stage reduction（默认 `9 + 18 = 27` trials）。
+  - Phase 2 / Phase 3 的 `K_train` 当前锁定为 `15`；历史更大 `topk` 只保留给 smoke / 对照。
 
 ### Phase 3: 优胜劣汰与大超参时代 (Top-N & Optuna)
 - **当前轮次已完成**：
   - structural auto-iteration 已完成，当前源 run 为 `runs/auto_iteration/20260308-120421/`
   - final Optuna tuning 已完成，当前源 run 为 `runs/final_optuna/20260311-040209/`
   - promoted winners 当前 payload 为 `best_models/best_models_report.json`
-  - canonical metadata 已写入 `artifacts/promoted/phase3_winners/current/`
+  - canonical metadata 已写入 `artifacts/promoted/phase3_winners/current/pointer_manifest.json`
 - **当前策略调整**：
+  - 当前候选算法 roster 以 `conf/exec/rl_candidates.yaml` 为单一来源；当前 Phase 3 准入规则以 `conf/model_alignment.yaml` 与 `docs/ALIGNMENT.md` 为准。
+  - `scale_probe` / pinned-scale / final Optuna 的高层 contract 已收敛，不再建议回到 dated override 文档里继续追加新运行规则。
   - 继续做 Phase 3 helper / alias 清理的收益已经明显下降。
   - 后续只接受两类 Phase 3 改动：直接降低真实行为风险的 bug fix，或者直接支撑 Phase 4 验证/审计的 contract 收敛。
 
@@ -1057,7 +1078,10 @@ project_root/
   - locked blind-window final：`runs/reports/20260312-025222/track_report.json`
   - paper continuation：`runs/paper_trading/20260312-182330/phase_b_paper_trading_report.json`
   - production bundle：`runs/reports/20260312-033116/production_report.json`
-  - promoted metadata：`artifacts/promoted/phase4_locked/current/`、`artifacts/promoted/phase4_paper/current/`、`artifacts/promoted/phase4_production/current/`
+  - promoted metadata：`artifacts/promoted/phase4_locked/current/pointer_manifest.json`、`artifacts/promoted/phase4_paper/current/pointer_manifest.json`、`artifacts/promoted/phase4_production/current/pointer_manifest.json`
+- **当前有效规则**：
+  - Phase 4 不训练 policy；当前真实工作是 LEAN sanity、friction calibration、locked final、paper、production 这条验证链。
+  - friction calibration 当前实现选择的是全局 `best_candidate`，不是每模型一套参数；若要改成 per-model best，应作为明确 contract 变更处理。
 - **当前最重要的下一步，不是再拆代码，而是做 contract verification**：
   1. 审计 `best_models` -> `phase4_locked` -> `phase4_paper` -> `phase4_production` 的 promoted 链是否持续一致、文件存在、SHA 对齐、来源链不断。
   2. 校验 production report 的 benchmark 口径。当前实物产物里 `benchmark_source = "lean_ledger_strategy"`，且 `benchmark_total_return == total_return`，需要确认这是占位逻辑还是真实设计。

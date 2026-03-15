@@ -1,5 +1,11 @@
 # PHASE4_CALIBRATION_PLAYBOOK
 
+Current status note (2026-03-15):
+
+- this remains the detailed current playbook for Phase 4 friction calibration
+- the high-level phase order, official entrypoints, and promoted-artifact chain
+  are summarized in `PIPELINE.md` and `ARCHITECTURE.md`
+
 ## 0. 目的与范围
 - Phase4 的核心目标：选择执行层参数，让执行更稳定、失败率更低、订单数更合理，并把参数锁定给 final backtest。
 - 当前已纳入校准的执行层参数：`k_live/topk`、`band_weight`、`band_notional`、`min_weight`、`min_trade_notional`。

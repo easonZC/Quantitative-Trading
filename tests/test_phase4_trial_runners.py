@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from src.pipeline.phase4_trial_runners import (
+from src.pipeline.phase4.trial_runners import (
     FrictionCandidate,
     _run_single_final_backtest_track,
     _run_single_friction_trial,
@@ -77,7 +77,7 @@ class _FakeFrictionEnv:
 def test_run_single_final_backtest_track_smoke(tmp_path, monkeypatch) -> None:
     import src.backtest.quantconnect as qc
     import src.envs as envs
-    import src.pipeline.phase4_trial_runners as module
+    import src.pipeline.phase4.trial_runners as module
 
     monkeypatch.setattr(envs, "StockEnv", _FakeFinalEnv)
     monkeypatch.setattr(module, "_load_phase4_track_policy", lambda profile, env: (_FakePolicy(), Path("/tmp/model.zip")))
@@ -134,7 +134,7 @@ def test_run_single_final_backtest_track_smoke(tmp_path, monkeypatch) -> None:
 
 def test_run_single_friction_trial_smoke(tmp_path, monkeypatch) -> None:
     import src.envs as envs
-    import src.pipeline.phase4_trial_runners as module
+    import src.pipeline.phase4.trial_runners as module
 
     monkeypatch.setattr(envs, "StockEnv", _FakeFrictionEnv)
     monkeypatch.setattr(

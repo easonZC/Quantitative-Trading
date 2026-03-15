@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "phase": "phase3",
-  "updated_at_utc": "2026-03-14T00:45:32.189294+00:00",
+  "updated_at_utc": "2026-03-15T19:35:12.350325+00:00",
   "current_stage": "final_optuna_promotion",
   "final_optuna_report_path": "runs/final_optuna/20260311-040209/final_optuna_report.json",
   "best_models_report_path": "best_models/best_models_report.json",

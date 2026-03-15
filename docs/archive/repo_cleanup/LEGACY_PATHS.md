@@ -4,13 +4,15 @@ This file marks current paths that look duplicated, historical, generated, or no
 It is documentation only.
 
 ## Duplicated / Ambiguous
-- `docs/Lean/`
-  - looks like a second LEAN code tree
-  - should not be treated as the preferred live vendor root
+- former `docs/Lean/`
+  - used to look like a second LEAN code tree
+  - that duplicate path was removed later and should now be read only as
+    historical context in archive docs
 - `Lean/`
   - current intended LEAN root
 - Why this matters:
-  - searches can hit both trees and confuse agents
+  - archive docs may still mention both trees and confuse agents about the
+    current workspace surface
 
 ## Archived-In-Place / Historical
 - `data/backups/`

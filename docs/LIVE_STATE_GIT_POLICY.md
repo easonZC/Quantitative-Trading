@@ -13,6 +13,10 @@ These files are part of the current operational contract and remain repo-tracked
 - `artifacts/promoted/CURRENT_POINTERS.json`
 - `artifacts/promoted/CURRENT_PROMOTED.json`
 - `artifacts/promoted/*/current/*.json`
+- `baseline_models/baseline_report.json`
+- `best_models/best_models_report.json`
+- `baseline_models/*.spec.json`
+- `best_models/*.spec.json`
 - `runtime/state/phase3/*.json`
 - `experiments/phase2/CURRENT.json`
 - `experiments/phase3/CURRENT.json`
@@ -22,6 +26,8 @@ These files are part of the current operational contract and remain repo-tracked
 Interpretation:
 
 - these files are control-plane metadata and pointers
+- promoted reports and colocated `*.spec.json` sidecars are treated as stable,
+  operator-facing payload metadata rather than disposable run residue
 - they are not large payloads or historical run archives
 - diffs in these files should be reviewed as operational pointer changes, not as routine test output
 
@@ -43,6 +49,35 @@ Repo-tracked live state must follow these rules:
 2. Do not commit ephemeral absolute paths such as `pytest` temp roots.
 3. External absolute paths are only acceptable when the entire canonical layer is being written under an external semantic work root instead of the repo root.
 4. `conf/exec/baseline_report_phase3_active.json` remains a tracked legacy compatibility mirror, but `runtime/state/phase3/` is the canonical source of truth.
+
+## Generated Lineage Hygiene
+
+Ignored lineage metadata under `experiments/phase*/runs/**` follows a different
+rule from repo-tracked live state:
+
+- keep these files small and reconstructable
+- prefer repo-relative paths when they point back into the repo
+- if a generated metadata file only contains ephemeral test paths such as
+  `/tmp/pytest-of-root/...` and does not carry unique lineage evidence, delete
+  that exact file instead of normalizing it in place
+- do not treat ignored lineage history as a reason to bulk rewrite historical
+  payloads under `runs/`, `analysis/`, or `archive/`
+
+## Historical JSON Rewrite Boundary
+
+The full repo contains many JSON payloads under historical roots such as
+`runs/`, `analysis/`, and `archive/`.
+
+- These payloads are immutable by default.
+- Do not bulk normalize them just because they contain repo-absolute paths.
+- Rewrite them only when one of these is true:
+  - the file is being promoted into a tracked canonical surface
+  - a maintained writer is being fixed and the rewrite is part of that repair
+  - an explicit retention/export task requires a controlled rewrite
+
+`runtime/logs/maintenance/` snapshots are review artifacts, not canonical
+pointers. Keep old snapshots as historical evidence unless the writer itself is
+being corrected.
 
 ## Operator Rule
 

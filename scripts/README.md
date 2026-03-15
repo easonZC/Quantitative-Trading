@@ -1,51 +1,51 @@
 # Scripts
 
-Canonical grouped script implementations live under:
+Maintained grouped script implementations live under:
 
 - `scripts/pipeline/`
 - `scripts/maintenance/`
 - `scripts/experiments/`
-- `scripts/legacy/`
 
 Use those grouped paths in new automation, docs, and operator runbooks.
 
-Top-level `scripts/*.py` and `scripts/*.sh` compatibility wrappers are kept only to preserve historical commands. They are not the preferred entrypoints.
+Top-level `scripts/` no longer contains executable compatibility wrappers. Invoke scripts through their grouped canonical paths.
 
-## Compatibility Wrapper Mapping
+Historical training/ops shell scripts now live under `scripts/legacy/`. They are preserved for reference and occasional manual reruns, not as the active project surface.
 
-Pipeline wrappers:
+See `scripts/legacy/README.md` for the retained historical wrappers and their intended status.
 
-- `scripts/run_real_pipeline.sh` -> `scripts/pipeline/run_real_pipeline.sh`
-- `scripts/run_real_pipeline_when_gpu_ready.sh` -> `scripts/pipeline/run_real_pipeline_when_gpu_ready.sh`
-- `scripts/run_phase3_final_optuna.sh` -> `scripts/pipeline/run_phase3_final_optuna.sh`
-- `scripts/smoke_phase2_matrix_run.py` -> `scripts/pipeline/smoke_phase2_matrix_run.py`
-- `scripts/smoke_phase23_run.py` -> `scripts/pipeline/smoke_phase23_run.py`
+Representative canonical project entrypoints:
 
-Maintenance wrappers:
+- `scripts/pipeline/smoke_phase2_matrix_run.py`
+- `scripts/pipeline/smoke_phase23_run.py`
+  - historical filename retained; internally this now exposes the canonical
+    Phase 2 matrix smoke-validation flow
+- `scripts/maintenance/audit_control_plane.py`
+- `scripts/maintenance/audit_docs_contract.py`
+- `scripts/maintenance/audit_legacy_surface.py`
+- `scripts/maintenance/audit_json_absolute_paths.py`
+- `scripts/maintenance/audit_log_surface.py`
+- `scripts/maintenance/audit_preflight.py`
+- `scripts/maintenance/repair_preflight_surfaces.py`
+- `scripts/maintenance/inspect_model_artifacts.py`
+- `scripts/maintenance/materialize_model_spec_sidecars.py`
+- `scripts/maintenance/normalize_promoted_model_reports.py`
+- `scripts/maintenance/audit_runs_retention.py`
+- `scripts/maintenance/audit_archive_runs_retention.py`
+- `scripts/maintenance/render_archive_review_first_candidates.py`
+- `scripts/maintenance/render_archive_quick_delete_draft.py`
+- `scripts/maintenance/render_archive_quick_delete_batches.py`
+- `scripts/maintenance/render_archive_delete_batch_execution_draft.py`
 
-- `scripts/check_phase2_progress.sh` -> `scripts/maintenance/check_phase2_progress.sh`
-- `scripts/check_phase3_final_optuna_status.sh` -> `scripts/maintenance/check_phase3_final_optuna_status.sh`
-- `scripts/monitor_phase3_final_optuna.sh` -> `scripts/maintenance/monitor_phase3_final_optuna.sh`
-- `scripts/monitor_best_models_real.sh` -> `scripts/maintenance/monitor_best_models_real.sh`
-- `scripts/watch_phase2_health.sh` -> `scripts/maintenance/watch_phase2_health.sh`
-- `scripts/monitor_resources.py` -> `scripts/maintenance/monitor_resources.py`
-- `scripts/codex_autopush.sh` -> `scripts/maintenance/codex_autopush.sh`
-- `scripts/convert_intraday_raw_to_qc_daily.py` -> `scripts/maintenance/convert_intraday_raw_to_qc_daily.py`
-- `scripts/audit_runs_retention.py` -> `scripts/maintenance/audit_runs_retention.py`
+Operator helper outside the pipeline contract:
 
-Experiment wrappers:
+- `scripts/maintenance/codex_autopush.sh`
 
-- `scripts/exec_sensitivity_true_lean.py` -> `scripts/experiments/exec_sensitivity_true_lean.py`
-- `scripts/execution_tuning_grid.py` -> `scripts/experiments/execution_tuning_grid.py`
-- `scripts/execution_tuning_true_lean_full.py` -> `scripts/experiments/execution_tuning_true_lean_full.py`
-- `scripts/execution_tuning_true_lean_resume.py` -> `scripts/experiments/execution_tuning_true_lean_resume.py`
-- `scripts/force_exposure_experiment.py` -> `scripts/experiments/force_exposure_experiment.py`
-- `scripts/validate_alignment_patchtst_diffusion.py` -> `scripts/experiments/validate_alignment_patchtst_diffusion.py`
-- `scripts/benchmark_phase3_diffusion_efficiency.py` -> `scripts/experiments/benchmark_phase3_diffusion_efficiency.py`
-- `scripts/benchmark_phase3_diffusion_parallel.py` -> `scripts/experiments/benchmark_phase3_diffusion_parallel.py`
-- `scripts/benchmark_phase3_sb3_efficiency.py` -> `scripts/experiments/benchmark_phase3_sb3_efficiency.py`
-- `scripts/benchmark_phase3_sb3_parallel.py` -> `scripts/experiments/benchmark_phase3_sb3_parallel.py`
+Notable retained legacy scripts:
 
-Legacy wrappers:
-
-- `scripts/resume_phase3_scale_probe_tcn.py` -> `scripts/legacy/resume_phase3_scale_probe_tcn.py`
+- `scripts/legacy/check_phase2_progress.sh`
+- `scripts/legacy/check_phase3_final_optuna_status.sh`
+- `scripts/legacy/monitor_phase3_final_optuna.sh`
+- `scripts/legacy/monitor_best_models_real.sh`
+- `scripts/legacy/watch_phase2_health.sh`
+- `scripts/legacy/resume_phase3_scale_probe_tcn.py`

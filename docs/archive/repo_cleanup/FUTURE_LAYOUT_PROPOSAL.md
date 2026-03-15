@@ -1,5 +1,13 @@
 # Future Layout Proposal
 
+Execution addendum:
+- this file remains a forward-looking layout proposal
+- later cleanup waves already executed some narrower root-surface changes that
+  were still pending when this proposal was written:
+  - `conf/release/phase3/` now exists as the release-config root
+  - `archive/conf/recovery/phase3/` now exists as the historical recovery root
+  - the former `docs/Lean/` duplicate mirror was removed
+
 ## Goal
 The future structure should separate:
 - canonical code/config
@@ -105,7 +113,8 @@ Recommended structure:
 - `vendor/lean/`
 
 Important rule:
-- do not migrate `Lean/` or `docs/Lean/` during the first Wave 2 implementation slice
+- do not migrate `Lean/` or the duplicate LEAN mirror during the first Wave 2
+  implementation slice
 - first establish documentation and compatibility rules only
 
 ## Example Target Tree
@@ -184,7 +193,7 @@ These should remain in place for historical stability until a much later archive
 - `backups/`
 - `data/backups/`
 - `Lean/`
-- `docs/Lean/`
+- the former `docs/Lean/` duplicate mirror path if referenced in archive docs
 
 ## Recommended Interpretation
 Wave 2 should create new semantic roots for future outputs while keeping the current historical paths untouched.

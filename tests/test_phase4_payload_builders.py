@@ -2,19 +2,19 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from src.pipeline.phase4_four_track_payloads import (
+from src.pipeline.phase4.four_track_payloads import (
     build_phase4_four_track_leaderboard_payload,
 )
-from src.pipeline.phase4_friction_payloads import (
+from src.pipeline.phase4.friction_payloads import (
     build_phase4_friction_report_payload,
 )
-from src.pipeline.phase4_production_payloads import (
+from src.pipeline.phase4.production_payloads import (
     build_phase4_local_production_markdown_lines,
     build_phase4_local_production_report_payload,
     build_phase4_production_artifacts_payload,
     build_phase4_production_summary_metrics,
 )
-from src.pipeline.phase4_tracking_payloads import (
+from src.pipeline.phase4.tracking_payloads import (
     build_phase4_track_report_payload,
 )
 

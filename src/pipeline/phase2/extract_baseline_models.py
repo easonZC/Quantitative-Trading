@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from src import train_impl as _legacy
+from src.artifact_sidecars import (
+    materialize_baseline_model_spec_sidecars,
+    normalize_repo_payload_paths,
+)
 from src.canonical_layers import (
     sync_promoted_artifact_metadata,
     write_experiment_phase_index,
@@ -159,9 +163,15 @@ def run_extract_baseline_models(config: dict[str, Any], *, dry_run: bool) -> Non
         hard_filters_payload=_hard_filter_rule_payload(hard_filters),
         promoted_records=promoted_records,
     )
+    report = normalize_repo_payload_paths(project_root, report)
     baseline_report_path = output_dir / "baseline_report.json"
     with baseline_report_path.open("w", encoding="utf-8") as fp:
         json.dump(report, fp, ensure_ascii=True, indent=2)
+    if not dry_run:
+        materialize_baseline_model_spec_sidecars(
+            project_root,
+            baseline_report_path=baseline_report_path,
+        )
 
     print(
         "BASELINE_DONE "

@@ -1,9 +1,15 @@
 **Read-Only**
 - I only scanned the repository/workspace and inspected files. No files were modified.
 
+**Execution addendum**
+- this audit captured the workspace before several later cleanup steps
+- later cleanup waves removed the former `docs/Lean/` duplicate mirror, removed
+  `repo_catalog/`, and moved root config namespaces to `conf/release/phase3/`
+  and `archive/conf/recovery/phase3/`
+
 **Executive Summary**
 - The source/config layer is usable, but the workspace layer is carrying too much historical and generated state.
-- The biggest structural problems are `src/train_impl.py`, duplicated LEAN trees (`Lean/` and `docs/Lean/`), mixed artifact/cache/log/report locations under `runs/`, and timestamp-only run naming.
+- The biggest structural problems at audit time were `src/train_impl.py`, duplicated LEAN trees (`Lean/` and the later-removed `docs/Lean/`), mixed artifact/cache/log/report locations under `runs/`, and timestamp-only run naming.
 - Experiment traceability exists, but it depends on following JSON pointers across multiple directories, and those pointers are polluted by mixed absolute roots (`/workspace/...` and `/root/autodl-tmp/...`).
 - For agentic coding, ignored local clutter still matters because search/index tools will still see it unless explicitly pruned.
 
@@ -86,7 +92,9 @@ Below is a condensed display of the scanned tree to depth `<= 4`. Repetitive ven
 - `runs/`: contains experiments, reports, caches, logs, sensitivity analysis, tmp files, and historical leftovers. This is the most overloaded directory in the repo and is not consistent with a clean experiment layout.
 - `scripts/`: contains a mix of official pipeline wrappers, monitoring shells, one-off benchmarks, repair utilities, and historical experiment helpers. Responsibilities are mixed.
 - `tests/`: broad phase-oriented and component-oriented tests. This is consistent and one of the cleaner parts of the repo.
-- `docs/`: markdown documentation plus a large LEAN code copy under `docs/Lean/`. That is not consistent; `docs/` should not also behave like a vendored code root.
+- `docs/`: at audit time, markdown documentation plus a large LEAN code copy
+  under `docs/Lean/`. That was not consistent; `docs/` should not also behave
+  like a vendored code root.
 - `Lean/`: actual LEAN submodule. This is a reasonable vendor/dependency directory; `.gitmodules` confirms it is the intended submodule.
 - `baseline_models/`: promoted Phase 2 baseline checkpoints plus `baseline_report.json`. Semantically useful, but this is really a promoted artifact area, not source.
 - `best_models/`: promoted winner checkpoints plus `best_models_report.json`. Same comment as `baseline_models/`.
@@ -96,7 +104,7 @@ Below is a condensed display of the scanned tree to depth `<= 4`. Repetitive ven
 - `.phase3-py311/`, `.ipynb_checkpoints/`, `.vscode/`: local workspace noise. They are ignored in `.gitignore`, but they still increase agent/search noise.
 
 Directories whose names no longer match real usage:
-- `docs/Lean/`: not docs; it is a second LEAN code tree.
+- `docs/Lean/`: at audit time, not docs; it was a second LEAN code tree.
 - `data/backups/`: not just data backups; it includes scripts and docs.
 - `runs/reports/`: not only human-facing reports; it also stores generated algorithms and per-track runtime artifacts.
 - `conf/exec/baseline_report_phase3_active.json`: not execution config; it is active artifact state.
@@ -265,7 +273,8 @@ Historical evolution has clearly left redundant or obsolete paths:
 
 **8. Agent Misuse Risk**
 Highest-risk confusion points:
-- `Lean/` vs `docs/Lean/`: two large LEAN trees; one is the real submodule, one is a duplicate vendor copy.
+- `Lean/` vs `docs/Lean/`: at audit time, two large LEAN trees; one was the real
+  submodule, one was a duplicate vendor copy.
 - `src/` vs generated `.py` in `runs/reports/...` and `runs/sensitivity/...`: naive searches can hit generated artifacts first.
 - `data/backups/scripts_backup/`: code living under data.
 - `logs/`, `runs/logs/`, `runs/launcher_logs/`, `runs/loop_sessions/`: four logging areas with overlapping semantics.
@@ -276,7 +285,10 @@ Highest-risk confusion points:
 - `runs/cache/`: derived cache stored inside the same namespace as experiment runs.
 
 A key point for agentic coding:
-- `.gitignore` ignores many heavy local paths like `runs/`, `logs/`, `backups/`, `docs/Lean/`, `*.npz`, `*.pth`, and `data/lean/Data/`, but local agents still see them unless tools explicitly prune ignored paths. Ignore rules help Git hygiene, not search hygiene.
+- `.gitignore` ignored many heavy local paths like `runs/`, `logs/`,
+  `backups/`, the later-removed duplicate LEAN mirror, `*.npz`, `*.pth`, and
+  `data/lean/Data/`, but local agents still see them unless tools explicitly
+  prune ignored paths. Ignore rules help Git hygiene, not search hygiene.
 
 **9. Suggested Target Structure**
 Do not implement this yet; this is just the target shape I would recommend.
@@ -331,13 +343,13 @@ What this would fix:
 - `experiments/` becomes the only place for ephemeral run outputs.
 - `artifacts/promoted/` becomes the canonical place for winners/baselines/final reports.
 - `archive/` holds backups and historical leftovers without polluting live data/code namespaces.
-- `vendor/lean/` removes the `Lean/` vs `docs/Lean/` ambiguity.
+- `vendor/lean/` would remove the `Lean/` vs duplicate-LEAN-tree ambiguity.
 
 **10. Prioritized Problem List**
 
 `P0 — critical structural problems`
 - `src/train_impl.py` is a 22k-line monolith spanning multiple phases and concerns.
-- Duplicate LEAN trees: `Lean/` and `docs/Lean/`.
+- Duplicate LEAN trees at audit time: `Lean/` and `docs/Lean/`.
 - Generated Python files inside `runs/` look like source code and are easy for agents to misuse.
 - `conf/` contains mutable artifact state via `conf/exec/baseline_report_phase3_active.json`.
 - `runs/` mixes runs, reports, logs, caches, tmp outputs, and sensitivity studies in one namespace.

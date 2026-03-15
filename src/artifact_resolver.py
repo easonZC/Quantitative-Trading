@@ -11,6 +11,7 @@ PHASE3_WINNERS_POINTER = "artifacts/promoted/phase3_winners/current/pointer_mani
 PHASE3_WINNERS_LEGACY_REPORT = "best_models/best_models_report.json"
 PHASE4_LOCKED_POINTER = "artifacts/promoted/phase4_locked/current/pointer_manifest.json"
 PHASE4_PAPER_POINTER = "artifacts/promoted/phase4_paper/current/pointer_manifest.json"
+PHASE3_ACTIVE_STATE_CANONICAL = "runtime/state/phase3/baseline_report_active.json"
 PHASE3_ACTIVE_STATE_POINTER = "runtime/state/phase3/baseline_report_active.pointer.json"
 PHASE3_ACTIVE_STATE_LEGACY = "conf/exec/baseline_report_phase3_active.json"
 
@@ -50,7 +51,7 @@ def _resolve_pointer_runtime_state(pointer_path: Path, *, project_root: Path) ->
     payload = _load_pointer_payload(pointer_path)
     if payload is None:
         return None
-    for field_name in ("future_canonical_state_path", "legacy_compatibility_path"):
+    for field_name in ("canonical_state_path", "future_canonical_state_path", "legacy_compatibility_path"):
         raw_path = payload.get(field_name)
         if raw_path in (None, ""):
             continue
@@ -58,6 +59,27 @@ def _resolve_pointer_runtime_state(pointer_path: Path, *, project_root: Path) ->
         if state_path.exists() and state_path.is_file():
             return state_path
     return None
+
+
+def _resolve_explicit_runtime_state_path(
+    project_root: Path,
+    raw_path: Any,
+    *,
+    expected_primary_name: str,
+) -> Path:
+    path = _resolve_project_path(project_root, raw_path)
+    if path.name.endswith(".pointer.json"):
+        resolved = _resolve_pointer_runtime_state(path, project_root=project_root)
+        if resolved is not None:
+            return resolved
+        raise FileNotFoundError(f"Runtime-state pointer does not resolve to a readable state file: {path}")
+    if path.is_dir():
+        candidate = path / expected_primary_name
+        if candidate.exists():
+            return candidate
+    if path.exists():
+        return path
+    raise FileNotFoundError(f"Runtime state does not exist: {path}")
 
 
 def _resolve_explicit_report_path(
@@ -86,8 +108,14 @@ def _resolve_explicit_report_path(
 
 
 def resolve_phase3_active_baseline_report_path(project_root: Path, configured_path: Any | None) -> Path:
-    if configured_path not in (None, "", PHASE3_ACTIVE_STATE_LEGACY):
-        return _resolve_explicit_report_path(
+    if configured_path not in (
+        None,
+        "",
+        PHASE3_ACTIVE_STATE_CANONICAL,
+        PHASE3_ACTIVE_STATE_POINTER,
+        PHASE3_ACTIVE_STATE_LEGACY,
+    ):
+        return _resolve_explicit_runtime_state_path(
             project_root,
             configured_path,
             expected_primary_name="baseline_report.json",
@@ -99,6 +127,10 @@ def resolve_phase3_active_baseline_report_path(project_root: Path, configured_pa
     )
     if resolved is not None:
         return resolved
+
+    canonical_path = _resolve_project_path(project_root, PHASE3_ACTIVE_STATE_CANONICAL)
+    if canonical_path.exists():
+        return canonical_path
 
     legacy_path = _resolve_project_path(project_root, PHASE3_ACTIVE_STATE_LEGACY)
     if legacy_path.exists():
@@ -115,7 +147,8 @@ def resolve_phase3_active_baseline_report_path(project_root: Path, configured_pa
     if fallback_path.exists():
         return fallback_path
     raise FileNotFoundError(
-        "Baseline report does not exist in canonical runtime-state pointer, legacy active-state path, "
+        "Baseline report does not exist in canonical runtime-state pointer, canonical runtime-state path, "
+        "legacy active-state path, "
         f"or baseline fallback: {legacy_path}",
     )
 

@@ -1,9 +1,2 @@
 includes:
-  - conf/train/structural_auto_iteration_real.yaml
-
-auto_iteration:
-  rl_candidates_path: conf/exec/rl_candidates_phase3_sb3_first.yaml
-
-run:
-  run_mode: REAL
-  output_dir: runs/auto_iteration
+  - archive/conf/recovery/phase3/structural_auto_iteration_real_sb3_first.yaml

@@ -1,16 +1,25 @@
 **Scope**
 - This is a backup-selection audit only.
 - It does not move, compress, archive, or delete anything.
-- The goal is minimum backup size with maximum preservation of current useful Phase 2 / Phase 3 / Phase 4 lineage and results.
+- The goal is minimum backup size with maximum preservation of the audit-time
+  active Phase 2 / Phase 3 / Phase 4 lineage and results.
+
+**Execution addendum**
+- Wording such as `current`, `live`, or `latest` below should be read as
+  "active at audit time".
+- Later root-surface cleanup removed the temporary `repo_catalog/` namespace
+  and the duplicate `docs/Lean/` mirror, but those changes did not alter the
+  run/artifact lineage judged here.
 
 **Summary**
 - The smallest high-value backup set I recommend is a **safer-minimum** bundle of about **161 MB**.
 - That recommendation preserves:
   - promoted Phase 2 baselines
   - promoted Phase 3 winners
-  - the exact current locked Phase 4 result
+  - the exact audit-time locked Phase 4 result
   - the latest paper/production outputs
-  - the small Phase 4 analysis outputs that explain the current conclusions
+  - the small Phase 4 analysis outputs that explain the audit-time
+    conclusions
   - enough Phase 2 / Phase 3 source-run metadata to preserve lineage without backing up multi-GB rollout datasets
 - The main space savings come from **not** backing up:
   - all of `runs/final_optuna/20260311-040209`
@@ -53,7 +62,7 @@
 - the four selected finalist checkpoints and their small JSON summaries/fold summaries only
 - do **not** include the giant finalist `offline_datasets/` subtrees
 
-**Phase 4 current live result chain**
+**Phase 4 audit-time active result chain**
 - `runs/friction_calibration/20260312-021636/`
 - `runs/reports/20260312-025222/`
 - `runs/reports/20260312-033116/`
@@ -72,7 +81,7 @@
 - `runs/launcher_logs/`
 
 **Why this is the right minimum**
-- It keeps all promoted artifacts and current final outputs intact.
+- It keeps all promoted artifacts and audit-time final outputs intact.
 - It keeps the exact referenced source run IDs and manifests.
 - It avoids multi-GB rollout datasets that are not needed once promoted checkpoints and report manifests are already preserved.
 
@@ -80,7 +89,7 @@
 
 **Section B — Phase 2 Rationale**
 
-**Current meaningful Phase 2 run**
+**Audit-time active Phase 2 run**
 - `runs/matrix/20260305-084346/`
 
 **Why this is the right Phase 2 source**
@@ -102,8 +111,9 @@
     - source checkpoints referenced by the baseline report
 
 **Why not back up older matrix runs**
-- They are not referenced by the current baseline promotion chain.
-- The current Phase 2 contract already resolves to `20260305-084346`.
+- They are not referenced by the audit-time baseline promotion chain.
+- The active Phase 2 contract at audit time already resolved to
+  `20260305-084346`.
 
 ---
 
@@ -115,7 +125,8 @@
 **Why this auto-iteration run matters**
 - `runs/final_optuna/20260311-040209/final_optuna_report.json` points to:
   - `runs/auto_iteration/20260308-120421/auto_iteration_report.json`
-- No other `runs/auto_iteration/...` directory is referenced by the current promoted winner chain.
+- No other `runs/auto_iteration/...` directory is referenced by the audit-time
+  promoted winner chain.
 
 **What is actually needed from auto-iteration**
 - Needed:
@@ -137,13 +148,13 @@
 **Relevant final-optuna run**
 - `runs/final_optuna/20260311-040209/`
 
-**Why this is the current meaningful Phase 3 tuning run**
+**Why this was the audit-time active Phase 3 tuning run**
 - `best_models/best_models_report.json` points to:
   - `runs/final_optuna/20260311-040209/final_optuna_report.json`
   - `runs/final_optuna/20260311-040209/trial_registry.json`
 - The selected promoted winner checkpoints all point into:
   - `runs/final_optuna/20260311-040209/finalists/...`
-- I did not find current promoted artifacts pointing to:
+- I did not find audit-time promoted artifacts pointing to:
   - `runs/final_optuna/20260310-093924`
   - `runs/final_optuna/20260310-180807`
   - `runs/final_optuna/20260311-034328`
@@ -153,7 +164,8 @@
 **Do older final-optuna runs still need backup?**
 - For current lineage: **no**
 - For historical debugging only: maybe
-- For minimum-size backup preserving the current promoted winner chain: **exclude them**
+- For minimum-size backup preserving the audit-time promoted winner chain:
+  **exclude them**
 
 **What to back up for Phase 3**
 
@@ -210,10 +222,10 @@
 
 **Section D — Phase 4 Rationale**
 
-**Current locked final Phase 4 result**
+**Audit-time locked final Phase 4 result**
 - `runs/reports/20260312-025222/`
 
-**Why this is the current final result**
+**Why this was the audit-time final result**
 - `runs/reports/20260312-025222/FINAL_LOCK.json` explicitly marks it as the locked final run.
 - `runs/reports/20260312-025222/track_report.json` points to:
   - `best_models/best_models_report.json`
@@ -227,14 +239,14 @@
 
 **Why it matters**
 - The locked final report points directly to its `friction_report.json`.
-- The current paper run also points to the same friction report.
+- The retained paper run also points to the same friction report.
 - The directory is small enough that the whole thing should be preserved.
 
 **Relevant paper-trading run**
 - `runs/paper_trading/20260312-182330/`
 
 **Why it matters**
-- It is the latest paper run.
+- It was the latest paper run at audit time.
 - Its `phase_b_paper_trading_report.json` points to:
   - `runs/reports/20260312-025222/track_report.json`
   - `runs/friction_calibration/20260312-021636/friction_report.json`
@@ -256,8 +268,9 @@
 
 **Why it can be skipped**
 - Its report is `dry_run: True`.
-- It is not referenced by the current locked Phase 4 result, paper run, or production report.
-- The current live Phase 4 chain is captured by:
+- It is not referenced by the audit-time locked Phase 4 result, paper run, or
+  production report.
+- The audit-time active Phase 4 chain was captured by:
   - friction calibration
   - locked final report
   - production report
@@ -270,7 +283,8 @@
 
 **Why keep all of `runs/analysis/`**
 - The entire directory is very small.
-- All three analysis dirs reference the current final candidate or its paper continuation.
+- All three analysis dirs reference the audit-time final candidate or its paper
+  continuation.
 - These are exactly the kinds of high-value human-facing diagnostic results that are hard to recreate later if the raw run layout changes.
 
 **Relevant sensitivity to preserve**
@@ -316,20 +330,22 @@
 - keep the whole directory
 
 **Why these logs are enough**
-- They cover the current Phase 3 source run progression:
+- They cover the audit-time Phase 3 source run progression:
   - main optuna run
   - resume
   - prune fix
   - deploy-window generation
-- They cover the current Phase 4 execution chain:
+- They cover the audit-time Phase 4 execution chain:
   - final lean sanity gate
   - friction calibration
   - locked final replay
-- `runs/launcher_logs/` is small and captures the auto-iteration lineage around the currently referenced `20260308-120421` run.
+- `runs/launcher_logs/` is small and captures the auto-iteration lineage around
+  the audit-time referenced `20260308-120421` run.
 
 **What is not needed**
 - `runs/logs/`
-  - these mostly correspond to older `20260306` structural/probe/resume activity not used by the current promoted winner chain
+  - these mostly correspond to older `20260306` structural/probe/resume
+    activity not used by the audit-time promoted winner chain
 - `logs/*.pid`
 - `logs/*.logpath`
 - `logs/0;276;0c/`
@@ -363,7 +379,7 @@
 **Old or unreferenced Phase 3 runs**
 - all `runs/final_optuna/...` except `20260311-040209` selected subset
 - all `runs/auto_iteration/...` except `20260308-120421` selected subset
-  - reason: not referenced by current promoted artifacts
+  - reason: not referenced by audit-time promoted artifacts
 
 **Phase 4 superseded report runs**
 - all `runs/reports/...` except:
@@ -373,7 +389,7 @@
 
 **Lean sanity**
 - `runs/lean_sanity/20260303-110500/`
-  - reason: dry-run only and unreferenced by the current final chain
+  - reason: dry-run only and unreferenced by the audit-time final chain
 
 **Sensitivity per-case replay directories**
 - all per-case subdirectories under:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from src.pipeline.phase4_calibration_action import _build_calibration_action
+from src.pipeline.phase4.trial_runners import _build_calibration_action
 
 
 def test_build_calibration_action_smoke() -> None:

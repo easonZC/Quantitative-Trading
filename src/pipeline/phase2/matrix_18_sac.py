@@ -34,7 +34,7 @@ from src.pipeline.phase3.report_payloads import (
 )
 from src.pipeline.phase3.common_helpers import (
     _assert_real_k_train_locked_to_15,
-    _resolve_validation_folds as _phase23_resolve_validation_folds,
+    _resolve_validation_folds as _phase3_common_resolve_validation_folds,
 )
 from src.pipeline.phase4.runtime_helpers import (
     _append_local_deps,
@@ -59,7 +59,7 @@ def _resolve_validation_folds(
     runtime_mode: str,
     stage_name: str,
 ) -> tuple[str | None, list[dict[str, str]]]:
-    return _phase23_resolve_validation_folds(
+    return _phase3_common_resolve_validation_folds(
         stage_cfg,
         runtime_mode=runtime_mode,
         stage_name=stage_name,

@@ -69,6 +69,47 @@ registry_ids:
 
 > **Note:** Any `*_proxy` (e.g., diffusion proxies) must be labeled explicitly as `SMOKE_ONLY` and must not participate in promotion to `best_models/`.
 
+## Alignment Contract Snapshot
+
+Primary contract surfaces:
+
+- `conf/model_alignment.yaml`
+- `docs/ALIGNMENT.md`
+
+Detailed historical reasoning remains available in:
+
+- `docs/archive/status/MODEL_ZOO_ALIGNMENT_AUDIT_20260305.md`
+
+Naming note:
+
+- alignment-registry keys are not always identical to runtime registry ids
+- example: runtime encoder id `mamba_ssm` maps to alignment key `mamba`
+
+Current alignment status for the active registry:
+
+| Group | Key | alignment_tier | impl_mode | Practical meaning |
+|---|---|---|---|---|
+| encoder | `tcn` | `high` | `official-faithful` | Phase3-safe |
+| encoder | `mamba` | `mid` | `project-adapted` | allowed, but not official-faithful |
+| encoder | `patchtst` | `high` | `official-faithful` | Phase3-safe |
+| mixer | `none` | `high` | `project-adapted` | Phase3-safe |
+| mixer | `attn` | `high` | `project-adapted` | Phase3-safe |
+| mixer | `deepsets` | `high` | `official-faithful` | Phase3-safe |
+| rl_agent | `sac` | `high` | `official-faithful` | Phase3-safe |
+| rl_agent | `ppo` | `high` | `official-faithful` | Phase3-safe |
+| rl_agent | `diffusion_ql` | `mid` | `project-adapted` | Phase3-safe with explicit semantics tagging |
+| rl_agent | `dtql` | `mid` | `project-adapted` | Phase3-safe with explicit semantics tagging |
+| rl_agent | `idql` | `high` | `official-faithful` | preferred official-faithful diffusion candidate |
+| rl_agent | `idql_mid` | `smoke` | `project-adapted` | smoke/regression only |
+| rl_agent | `diffusion_bc_proxy` | `banned` | `project-adapted` | forbidden in Phase3 |
+| rl_agent | `edp` | `low` | `project-adapted` | planned / not Phase3-safe by default |
+
+Operational rule:
+
+- `smoke` and `banned` entries must not enter Phase 3 ranking.
+- `mid` entries are allowed only with explicit semantics/version metadata in reports.
+- Any change that affects comparability must bump `impl_mode_version`.
+
 ## Phase 3 RL Roster (Do not improvise)
 
 **Official roster (single source of truth):** `conf/exec/rl_candidates.yaml`
@@ -78,7 +119,6 @@ registry_ids:
 | Group | Key | Status in roster | Official meaning |
 |---|---|---|---|
 | diffusion_candidates | `diffusion_q1` | `implemented` | ✅ Alias to `diffusion_ql` (runtime canonical key) |
-| diffusion_candidates | `dtql` | `implemented` | ✅ Official diffusion candidate |
 | diffusion_candidates | `idql` | `implemented` | ✅ Official IDQL candidate (Phase3 enabled) |
 | non_diffusion_candidates | `sac` | `implemented` | ✅ Official non-diffusion candidate |
 | non_diffusion_candidates | `ppo` | `implemented` | ✅ Official non-diffusion candidate |
@@ -88,7 +128,13 @@ registry_ids:
 - Runtime must load candidates only from `conf/exec/rl_candidates.yaml`.
 - Only keys whose `status` is included in `enabled_statuses` are activated for Phase 3 loops.
 - With current default `enabled_statuses: [implemented]`, active keys are:
-  - `diffusion_q1` (alias to `diffusion_ql`), `dtql`, `idql`, `sac`, `ppo`
+  - `diffusion_q1` (alias to `diffusion_ql`), `idql`, `sac`, `ppo`
+
+Roster note:
+
+- `dtql` remains implemented and registered in the broader runtime/model-alignment
+  surface, but it is not part of the current official Phase 3 roster declared in
+  `conf/exec/rl_candidates.yaml`.
 
 **Hard rule:** Phase 3 “Plug-and-play RL” may only use keys in this official roster. Do not improvise algorithm names in code/config/report.
 

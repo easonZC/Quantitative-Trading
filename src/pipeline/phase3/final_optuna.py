@@ -15,6 +15,10 @@ import numpy as np
 import pandas as pd
 
 from src import train_impl as _legacy
+from src.artifact_sidecars import (
+    materialize_best_model_spec_sidecars,
+    normalize_repo_payload_paths,
+)
 from src.canonical_layers import (
     sync_promoted_artifact_metadata,
     write_experiment_phase_index,
@@ -32,7 +36,7 @@ from src.pipeline.phase3.common_helpers import (
     _load_json_payload,
     _phase3_trial_state_path,
     _phase3_trial_summary_path,
-    _resolve_validation_folds as _phase23_resolve_validation_folds,
+    _resolve_validation_folds as _phase3_common_resolve_validation_folds,
     _serialize_optional_path,
     _to_optional_float,
     _to_optional_int,
@@ -165,7 +169,7 @@ def _resolve_validation_folds(
     runtime_mode: str,
     stage_name: str,
 ) -> tuple[str | None, list[dict[str, str]]]:
-    return _phase23_resolve_validation_folds(
+    return _phase3_common_resolve_validation_folds(
         stage_cfg,
         runtime_mode=runtime_mode,
         stage_name=stage_name,
@@ -175,6 +179,7 @@ def _resolve_validation_folds(
 
 def _resolve_auto_iteration_report_path(final_cfg: dict[str, Any]) -> Path:
     return _canonical_resolve_auto_iteration_report_path(PROJECT_ROOT, final_cfg)
+
 
 def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
     seed = int(config.get("seed", 20260303))
@@ -2675,9 +2680,15 @@ def run_final_optuna_tuning(config: dict[str, Any], *, dry_run: bool) -> None:
         trial_registry_path=manifest.get("trial_registry_path"),
         selected_models=promoted_models,
     )
+    best_models_report = normalize_repo_payload_paths(PROJECT_ROOT, best_models_report)
     best_models_report_path = best_models_dir / "best_models_report.json"
     with best_models_report_path.open("w", encoding="utf-8") as fp:
         json.dump(best_models_report, fp, ensure_ascii=True, indent=2)
+    if formal_promotion_enabled and not dry_run:
+        materialize_best_model_spec_sidecars(
+            PROJECT_ROOT,
+            best_models_report_path=best_models_report_path,
+        )
     if formal_promotion_enabled and not dry_run:
         sync_promoted_artifact_metadata(
             PROJECT_ROOT,

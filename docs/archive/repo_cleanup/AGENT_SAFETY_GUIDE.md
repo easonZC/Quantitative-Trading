@@ -14,8 +14,9 @@ When the task is about code or configuration:
 ## 2. Dangerous Paths
 These paths are easy to misuse.
 
-- `docs/Lean/`
-  - duplicate LEAN-like tree; do not treat as the preferred live vendor root
+- former duplicate LEAN mirror path (`docs/Lean/` at audit time)
+  - this old path was removed later and should only be interpreted as
+    historical context if it appears in archive docs
 - generated `.py` inside `runs/`
   - especially `phase4_weights_replay_algorithm.py`
   - these are generated replay artifacts, not canonical source
@@ -49,7 +50,8 @@ These paths are easy to misuse.
 - Unsafe: any `.py` outside `src/` is canonical implementation.
 - Unsafe: the newest timestamped run directory is automatically the one that matters.
 - Unsafe: every file in `conf/` is static configuration.
-- Unsafe: `docs/Lean/` and `Lean/` are interchangeable.
+- Unsafe: any old duplicate LEAN path in archive docs is interchangeable with
+  the real repo-root `Lean/` tree.
 - Unsafe: any file under `data/` is canonical data.
 - Unsafe: top-level `scripts/*` always contain the real implementation instead of a wrapper.
 

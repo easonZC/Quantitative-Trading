@@ -9,6 +9,27 @@
 - **LEAN 回测**：权威验收与口径复核（撮合/公司行为/数据规范优先）
 - **硬门禁**：Test 区间的最终结论必须以 LEAN 为准；本地仅做对照与归因。
 
+### 0.1 当前 repo 的 LEAN 根路径约定
+
+- 当前 repo 的 canonical LEAN 根目录是项目根下的 `Lean/`。
+- 当前 active config surface 通过 `conf/exec/lean_local.yaml` 声明：
+  - `lean.root_dir: Lean`
+- Phase 4 runtime 代码会把相对 `lean.root_dir` 解析为相对于 repo root 的路径，
+  然后再检查：
+  - `Lean/Launcher/config.json`
+  - `Lean/Launcher/bin/Release/QuantConnect.Lean.Launcher.dll`
+- 自动化 Phase 4 运行不会直接修改 `Lean/Launcher/config.json` 作为最终运行配置；
+  它会在每个 track/run 目录下生成 `lean_launcher_config.json`，然后通过
+  `--config <generated_config>` 启动 LEAN launcher。
+- 旧的 duplicate mirror 已经移除；当前只应把 repo-root `Lean/`
+  视为 canonical LEAN 根目录。
+
+实操规则：
+
+- 如果你就在本 repo 内工作，默认按 repo-root `Lean/` 理解即可。
+- 如果某台机器上另有独立的 `~/Lean` 工作树，也不要把它当默认真值；
+  应显式修改 `lean.root_dir` 指向你真正要用的 LEAN 根目录。
+
 ---
 
 ## 1. 为什么需要“执行双模式”？
@@ -197,15 +218,28 @@ export PATH=$HOME/.dotnet:$PATH
 ### 10.2 核心文件物理地图
 | 组件 | 物理路径 | 说明 |
 | --- | --- | --- |
-| 配置文件 | `~/Lean/Launcher/bin/Release/config.json` | 最核心。控制算法路径、数据来源、回测参数。 Agent 执行回测前必须用 Python 或 bash 修改此文件。 |
-| 回测入口 | `~/Lean/Launcher/bin/Release/QuantConnect.Lean.Launcher.dll` | 运行程序的 DLL 文件。 |
-| Python 算法集 | `~/Lean/Algorithm.Python/` | 放置 Python 策略源代码的地方。 |
+| Launcher 模板配置 | `<project_root>/Lean/Launcher/config.json` | 当前 repo 默认检查的 LEAN launcher 模板/参考配置。 |
+| 回测入口 | `<project_root>/Lean/Launcher/bin/Release/QuantConnect.Lean.Launcher.dll` | 当前 repo 默认检查的 LEAN launcher DLL。 |
+| Python 算法集 | `<project_root>/Lean/Algorithm.Python/` | 当前 repo 内 LEAN Python 算法目录。 |
+| 配置来源 | `conf/exec/lean_local.yaml` | 当前 repo 用来声明 `lean.root_dir`、`lean.data_dir`、`lean.python_venv` 的配置入口。 |
+| 自动化运行配置 | `runs/.../lean_launcher_config.json` | 当前 Phase 4 REAL 运行时为每个 track 动态生成，并通过 `--config` 传给 launcher。 |
+
+说明：
+
+- `<project_root>` 在当前仓库里通常就是 `/root/autodl-tmp/Quantitative-Trading`。
+- 若你显式把 `lean.root_dir` 改到别处，例如 `~/Lean`，那以上物理路径应随之整体平移。
 
 ### 10.3 场景化操作步骤
 **场景 1. 修改回测参数（如日期、资金）**
-编辑 `~/Lean/Launcher/bin/Release/config.json`：
+编辑 `<project_root>/Lean/Launcher/config.json`：
 - **起始/结束时间**：修改 `"start-date"` 和 `"end-date"`。
 - **初始资金**：修改 `"cash-amount"`。
+
+说明：
+
+- 这是手工运行 LEAN 时的参考模板路径。
+- 当前 repo 的自动化 Phase 4 流程不会直接修改这份文件，而是生成 track-local
+  `lean_launcher_config.json`。
 
 **场景 2. 挂载指定算法**
 在 `config.json` 中找到并修改：
@@ -215,7 +249,7 @@ export PATH=$HOME/.dotnet:$PATH
 **场景 3. 修改引擎底层代码后重新编译**
 如果你修改了 C# 源代码（例如自定义了 Universe 或核心机制修改），需要重新打包编译引擎：
 ```bash
-cd ~/Lean
+cd /root/autodl-tmp/Quantitative-Trading/Lean
 source /etc/network_turbo  # (如果需要的话，开启加速)
 dotnet build QuantConnect.Lean.sln -c Release
 ```
@@ -223,12 +257,22 @@ dotnet build QuantConnect.Lean.sln -c Release
 **场景 4. 终端一键启动回测**
 如果只修改了 Python 算法代码，不需要重新 `dotnet build`，直接通过 DLL 拉起：
 ```bash
-cd ~/Lean/Launcher/bin/Release
+cd /root/autodl-tmp/Quantitative-Trading/Lean/Launcher/bin/Release
 export DOTNET_ROOT=$HOME/.dotnet
 export PATH=$HOME/.dotnet:$PATH
 dotnet QuantConnect.Lean.Launcher.dll
 ```
 
+当前 repo 的自动化 Phase 4 路径则等价于：
+
+```bash
+dotnet /root/autodl-tmp/Quantitative-Trading/Lean/Launcher/bin/Release/QuantConnect.Lean.Launcher.dll \
+  --config /path/to/generated/lean_launcher_config.json
+```
+
 ### 10.4 避坑指南
 - **Python 依赖与虚拟环境**：若运行 Python 算法，**千万注意**必须确保 `config.json` 中的 `"python-bin"` 指向你的目标 Python 解释器（例如 `/root/miniconda3/bin/python`），否则 LEAN 找不到 numpy 等依赖报错抛惨死。
+- **当前 repo 的默认 Python 虚拟环境**：`conf/exec/lean_local.yaml` 当前声明的是 `/root/autodl-tmp/Quantitative-Trading/.phase3-py311`。若你换环境，要同步更新配置，不要只改 shell。
 - **清理编译缓存**：若进行过分支切换或者大版本 `.NET` 升级，编译报版本幻觉错误，执行 `find . -type d -name "obj" -exec rm -rf {} +` 清理残影。
+- **不要沿用旧的 duplicate-mirror 路径习惯**：当前代码和运行时检查都以
+  repo-root `Lean/` 为默认真值；旧 duplicate mirror 已经移除。
