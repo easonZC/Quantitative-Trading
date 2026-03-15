@@ -6,6 +6,35 @@ Current status note (2026-03-15):
 - the high-level phase order, official entrypoints, and promoted-artifact chain
   are summarized in `PIPELINE.md` and `ARCHITECTURE.md`
 
+## How To Use This Doc
+
+Use this playbook when the question is:
+
+- how Phase 4 friction calibration is scoped
+- which inputs feed calibration
+- which outputs and reports calibration produces
+- what score / candidate-selection logic is currently used
+- what the main calibration-specific risks and TODOs are
+
+Do not use this file as the primary source for:
+
+- LEAN engine setup, local launcher paths, or MOC vs pseudo-MOC execution semantics
+- day-to-day operator audit / promoted-model / retention workflows
+- the general active phase order
+
+For those, prefer:
+
+- `LEAN_GUIDE.md`
+- `OPERATOR_RUNBOOK.md`
+- `../PIPELINE.md`
+- `../ARTIFACTS.md`
+
+Quick routing rule:
+
+- "How do I calibrate Phase 4 friction candidates?" -> this file
+- "How does LEAN behave and where does it live locally?" -> `LEAN_GUIDE.md`
+- "How do I inspect the current Phase 4 promoted chain or reports?" -> `OPERATOR_RUNBOOK.md`
+
 ## 0. 目的与范围
 - Phase4 的核心目标：选择执行层参数，让执行更稳定、失败率更低、订单数更合理，并把参数锁定给 final backtest。
 - 当前已纳入校准的执行层参数：`k_live/topk`、`band_weight`、`band_notional`、`min_weight`、`min_trade_notional`。
@@ -44,6 +73,13 @@ Current status note (2026-03-15):
   - `src/train_impl.py::_resolve_friction_report_path`
   - `src/train_impl.py::extract_locked_friction_candidate`
   - `src/train_impl.py::run_phase4_four_track_lean_final_real`
+
+Operational companion:
+
+- if the task is to verify the promoted chain after calibration/final/paper/production,
+  use `scripts/maintenance/audit_phase4_promotion_chain.py`
+- if the task is broader daily review rather than calibration design, switch to
+  `OPERATOR_RUNBOOK.md`
 
 ## 2. 当前实现的“已知事实”（必须先统一认知）
 - Phase4 当前 grid 搜索：`k_live`、`band_weight`、`band_notional`、`min_weight`、`min_trade_notional`。

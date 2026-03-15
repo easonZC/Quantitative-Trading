@@ -84,6 +84,69 @@ Archive doc role now:
 - reasoning trace
 - external-anchor comparison notes
 
+### `PHASE3_STATUS_20260308.md`
+
+Current active home:
+
+- `../PIPELINE.md`
+  - current Phase 3 screening-only, roster, deploy-window, and active-rule summary
+- `../OPERATOR_RUNBOOK.md`
+  - day-to-day inspection of trial roots, registries, leaderboards, and promoted artifacts
+- `../../conf/train/structural_auto_iteration_real.yaml`
+  - current active Phase 3 runtime knobs, including diffusion progressive scheduling
+
+Archive doc role now:
+
+- point-in-time launch snapshot
+- historical throughput / OOM / queue notes
+- manual governance decisions and daily progress evidence
+
+### `PHASE3_ARCHIVE_AND_SB3_LEADERBOARD_20260309.md`
+
+Current active home:
+
+- `../PIPELINE.md`
+  - stable Phase 3 artifact layout and final Optuna trial-root summary
+- `../OPERATOR_RUNBOOK.md`
+  - practical review path for current trial registries and promoted artifacts
+
+Archive doc role now:
+
+- one-time leaderboard snapshot
+- historical SB3 comparison evidence
+- proof that the archive schema was stable at that point in time
+
+### `PHASE3_DIFFUSION_PROGRESSIVE_SCHEDULE_20260309.md`
+
+Current active home:
+
+- `../PIPELINE.md`
+  - current diffusion progressive-schedule summary
+- `../../conf/train/structural_auto_iteration_real.yaml`
+  - current active knob values
+
+Archive doc role now:
+
+- detailed rollout log
+- rationale for the scheduling change
+- historical validation evidence and earlier GPU-dispatch discussion
+
+### `PHASE4_PROMOTION_CHAIN_AUDIT_20260314.md`
+
+Current active home:
+
+- `../ARTIFACTS.md`
+  - promoted-chain surfaces and protected lineage
+- `../OPERATOR_RUNBOOK.md`
+  - operational review path and promotion-chain audit command
+- `../../scripts/maintenance/audit_phase4_promotion_chain.py`
+  - current canonical audit entrypoint
+
+Archive doc role now:
+
+- point-in-time audit evidence
+- historical warning observations about report quality and portability debt
+
 Recently absorbed root-level dated docs now archived here:
 
 - `PHASE2_STRUCTURE_OVERRIDE_20260304.md`

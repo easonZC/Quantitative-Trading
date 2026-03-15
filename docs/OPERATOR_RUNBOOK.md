@@ -22,6 +22,8 @@ For those, prefer:
 - `../ARCHITECTURE.md`
 - `MODEL_ZOO.md`
 - `ALIGNMENT.md`
+- `LEAN_GUIDE.md`
+- `PHASE4_CALIBRATION_PLAYBOOK.md`
 - `CODEX_AUTOPILOT_RUNBOOK.md`
 
 ## Operating Assumptions
@@ -179,7 +181,49 @@ Supporting surfaces:
 - `../artifacts/promoted/phase4_paper/current/`
 - `../artifacts/promoted/phase4_production/current/`
 
-### Route E: review run retention and archive candidates
+What this route is for:
+
+- pointer-chain integrity
+- canonical metadata presence
+- canonical report-path consistency
+
+What this route is not for:
+
+- LEAN execution semantics
+- friction-grid design
+
+For those, switch to:
+
+- `LEAN_GUIDE.md`
+- `PHASE4_CALIBRATION_PLAYBOOK.md`
+
+### Route E: inspect current Phase 4 report quality
+
+If the promoted chain is intact and you now want to inspect the content quality of current Phase 4 outputs, start from:
+
+- `../runs/friction_calibration/<run_id>/friction_report.json`
+- `../runs/reports/<run_id>/track_report.json`
+- `../runs/reports/<run_id>/production_report.json`
+
+Review questions that are worth checking:
+
+- does the locked winner exceed tracking-error warning thresholds
+- is the production benchmark actually wired to an external benchmark rather than a strategy mirror
+- do report bundles still contain absolute-path portability debt
+
+Companion docs:
+
+- `PHASE4_CALIBRATION_PLAYBOOK.md`
+  - calibration logic and candidate-selection contract
+- `LEAN_GUIDE.md`
+  - LEAN execution semantics and local runtime setup
+
+Operational rule:
+
+- treat these as report-quality review questions, not as reasons to rewrite historical bundles blindly
+- if you decide to normalize paths or repair canonical metadata, rerun preflight afterward
+
+### Route F: review run retention and archive candidates
 
 Policy first:
 
@@ -236,5 +280,6 @@ If you only need the most common operational commands, keep this list:
 - use `MODEL_ZOO.md` when the question is about registry keys, implementation status, or tuning targets
 - use `ALIGNMENT.md` when the question is about Phase 3 admission rules or alignment tiers
 - use `CROSS_ASSET_MIXER.md` when the question is about mask propagation, mixer semantics, or macro late-fusion
-- use `LEAN_GUIDE.md` when the task touches LEAN runtime behavior or local QuantConnect integration
+- use `LEAN_GUIDE.md` when the task touches LEAN runtime behavior, execution semantics, or local QuantConnect integration
+- use `PHASE4_CALIBRATION_PLAYBOOK.md` when the task touches friction-grid design, candidate scoring, or calibration-specific risk review
 - use `CODEX_AUTOPILOT_RUNBOOK.md` when the task is unattended Codex loop automation instead of normal day-to-day repo operation

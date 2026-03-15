@@ -172,6 +172,23 @@ Use this section to answer "what is currently enabled or disabled by contract", 
   checkpoint materialization and promotion into `best_models/`.
 - The explicit Phase 3-2 deploy window is tracked in:
   - `best_models/phase3_2_deploy_window.json`
+- Current REAL Phase 3 diffusion scheduling keeps the full structural manifest
+  materialized, but uses a progressive execution policy by default:
+  - run diffusion `structural_id=1` for all active diffusion groups
+  - run `structural_id=2` only for the top 50%
+  - run `structural_id=3` only for the top 4
+- Current REAL `structural_auto_iteration` persists stable structural and trial
+  artifacts under the run root, including:
+  - `structural_specs_manifest.json`
+  - `trial_registry.json`
+  - per-trial `trial_spec.json`, `trial_state.json`, `trial_summary.json`
+  - fold summaries under `folds/`
+  - leaderboard bundles under `leaderboards/`
+- Current REAL `final_optuna_tuning` also persists stable finalist trial roots:
+  - `runs/final_optuna/<run_id>/finalists/<finalist_id>/trials/trial_<id>/`
+  - plus a top-level `trial_registry.json`
+- For daily inspection of these artifacts rather than rerunning Phase 3, use
+  `docs/OPERATOR_RUNBOOK.md`.
 
 ### Phase 4
 

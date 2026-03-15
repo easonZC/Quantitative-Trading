@@ -3,6 +3,35 @@
 > 目的：把 LEAN 在本项目中的职责写清楚，并解决“我们主线用盘内限价单（pseudo‑MOC）但 LEAN 文档常用 MOC”的口径冲突。  
 > 适配：**方案A（Policy 输出 logits；Env/Execution Mapping 做 entmax→hard TopK→band 等）**，Universe=**SP100（OEX constituents）**，AUM≈$4k。
 
+## How To Use This Guide
+
+Use this guide when the question is:
+
+- what LEAN is responsible for in this repo
+- how local LEAN root/config resolution works
+- how execution semantics are defined in LEAN-facing evaluation
+- how pseudo-MOC / MOC / fractional execution are supposed to be interpreted
+- how to rebuild or launch LEAN locally
+
+Do not use this guide as the primary source for:
+
+- friction-grid design and calibration score logic
+- day-to-day promoted-model / audit / retention workflows
+- the general active phase order
+
+For those, prefer:
+
+- `PHASE4_CALIBRATION_PLAYBOOK.md`
+- `OPERATOR_RUNBOOK.md`
+- `../PIPELINE.md`
+- `../ARTIFACTS.md`
+
+Quick routing rule:
+
+- "How does LEAN execute and where is it configured?" -> this file
+- "How do we choose the Phase 4 friction candidate?" -> `PHASE4_CALIBRATION_PLAYBOOK.md`
+- "How do I inspect current Phase 4 artifacts and promotion-chain integrity?" -> `OPERATOR_RUNBOOK.md`
+
 ---
 
 ## 0. LEAN 的定位
