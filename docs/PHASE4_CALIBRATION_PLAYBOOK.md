@@ -111,11 +111,11 @@ Operational companion:
 ### 3.1 最小可运行命令
 - 启动 Phase4 calibration（REAL）：
 ```bash
-python src/train_impl.py --config conf/train/phase4_friction_calibration_real.yaml
+python -m src.train --config conf/train/phase4_friction_calibration_real.yaml
 ```
 - 读取锁定参数并跑 final backtest（REAL）：
 ```bash
-python src/train_impl.py --config conf/train/phase4_four_track_lean_final_real.yaml
+python -m src.train --config conf/train/phase4_four_track_lean_final_real.yaml
 ```
 
 ### 3.2 日志与结果落地
@@ -131,9 +131,9 @@ python src/train_impl.py --config conf/train/phase4_four_track_lean_final_real.y
   - 自定义一个 1-fold 的 `cv_folds` 文件，并在 config 中改 `friction_calibration_real.cv_folds_path`。
   - 自定义一个 mini friction grid（减少 `k_live/band` 组合），并改 `friction_calibration_real.friction_grid_path`。
   - 设置 `friction_calibration_real.max_steps` 为较小值（例如 40/80）。
-- 仅想做机制冒烟时，可用旧 runner 做 proxy：
+- 机制冒烟也仍应走同一个官方入口，只是缩小输入规模：
 ```bash
-python src/train_impl.py --config conf/train/phase4_friction_calibration_real.yaml
+python -m src.train --config conf/train/phase4_friction_calibration_real.yaml
 ```
 
 ## 4. 计算量估算（必须量化）
@@ -145,81 +145,74 @@ python src/train_impl.py --config conf/train/phase4_friction_calibration_real.ya
   - `n_profiles = 4`
   - 总 trial：`135 * 4 * 4 = 2160`
 
-## 5. 关键风险与防踩坑清单（必须包含）
+## 5. 当前约束与开放问题
 
-### 5.1 目标函数偏置（少交易=最优）
-- 风险说明：
-  - 当前 score 只惩罚 `orders/day` 与 `failure_rate`。
-  - 由于 `min_trade_notional/min_weight` 已加入搜索，容易出现“阈值越大 -> 交易越少 -> 分数更好”的病态最优。
-  - 可能得到“几乎不交易”的参数集。
+### 5.1 目标函数偏置风险
+- 当前 score 只惩罚 `orders/day` 与 `failure_rate`。
+- 由于 `min_trade_notional` / `min_weight` 已进入搜索，理论上可能出现“阈值越大 -> 交易越少 -> 分数更好”的病态最优。
+- 因此 review `best_candidate` 时，不能只看 score，还要同时检查：
+  - 是否几乎不交易
+  - 收益 / Sharpe 是否仍然合理
+  - 是否只是通过抬高交易门槛来压低 orders/day
 
-- TODO-5.1A（硬约束）
-  - 要改哪里：`src/train_impl.py::select_friction_best_candidate`（或候选筛选前置函数）。
-  - 改什么：加入 hard constraints，例如 `mean_total_return >= ret_floor`、`mean_val_sharpe >= sharpe_floor`。
-  - 验收标准：
-    - 报告中明确记录约束阈值与通过率。
-    - `best_candidate` 必须满足全部约束；若无候选满足则显式报错。
+如果未来要强化这一层，优先方向是：
 
-- TODO-5.1B（软惩罚）
-  - 要改哪里：同上（score 计算处）。
-  - 改什么：在 score 中加入收益/Sharpe 不足惩罚，例如：
-    - `score = w_o*orders + w_f*fail + w_r*max(0, ret_floor-ret) + w_s*max(0, sharpe_floor-sharpe)`
-  - 验收标准：
-    - `aggregate_results` 输出新 score 分项。
-    - 高阈值“少交易但低收益”候选不再系统性占优。
+- 加 hard constraints
+  - 例如最低收益 / Sharpe floor
+- 或加 soft penalty
+  - 例如把收益 / Sharpe 不足惩罚显式写入 score 分项
 
-### 5.2 全局 best vs 每模型 best
-- 现状：
-  - 当前是全模型聚合后选单一 `best_candidate`（global）。
-  - 四条 final track 共用同一套 `k_live/band_*`。
-- TODO-5.2A（per-model 选择）
-  - 要改哪里：`select_friction_best_candidate` 聚合 key 与 `run_phase4_friction_calibration_real` 报告结构。
-  - 改什么：按 `model_id` 分组选最佳，输出 `per_model_best_candidates`（4 套）。
-  - 验收标准：
-    - report 包含 4 套锁定参数。
-    - final backtest 逐 track 加载对应参数，不再全局共用一套。
+### 5.2 Global best 还是 per-model best
+- 当前合同是：
+  - 全模型聚合后选单一 `best_candidate`
+  - 四条 final track 共用同一套 `k_live / band_* / min_*` 参数
+- 这不是 bug，而是当前 active contract。
+- 如果未来切换到 per-model best，那会是明确的 contract change，不应被当成小修正混进去。
 
-### 5.3 执行层参数与 policy 行为分布不一致
-- 风险说明：
-  - 目前 calibration 的 action 来源是规则/启发式 `_build_calibration_action`。
-  - final 阶段 action 来源是 `policy.predict`。
-  - 两者行为分布可能不一致，导致 calibration 到 final 存在迁移误差。
+### 5.3 Calibration action source 与 final policy source 的分布偏差
+- 当前 calibration action 来源是规则 / 启发式 `_build_calibration_action`。
+- final 阶段 action 来源是 `policy.predict`。
+- 因此 calibration 到 final 理论上存在迁移误差。
 
-- TODO-5.3A（policy-action calibration）
-  - 要改哪里：`_run_single_friction_trial`。
-  - 改什么：新增 action_source 模式，支持 `policy`（加载模型后用 `policy.predict`）与 `rule`（现有）。
-  - 验收标准：
-    - 相同 candidate 下可复现两种 action_source 的指标差异对比。
-    - 文档/报告明确写入 `action_source`。
+当前操作规则：
 
-- TODO-5.3B（sanity check）
-  - 要改哪里：Phase4 报告生成处。
-  - 改什么：输出 action 分布摘要（换手、topk 稳定性、目标权重稀疏度等）用于比对 rule vs policy。
-  - 验收标准：
-    - 报告中存在可追溯对比表。
-    - 若差异超阈值，流程给出 warning。
+- 把这看成“已知风险”，不是当前 repo 中已修完的问题
+- 如果要进一步收敛，应优先增加：
+  - `action_source` 明确记录
+  - rule vs policy 的分布对比摘要
+  - 必要时再讨论是否引入 policy-action calibration
 
-## 6. 推荐实施路线（Roadmap）
-- Step A：先不启动 Phase4，先验 Phase2/3 产物完整性。
-  - 检查项：`best_models_report.json` 存在且 `selected_models==4`。
-  - 检查项：`best_model_path` 可读，policy 可加载。
-- Step B：Phase4 先做小规模 REAL（1 fold + mini grid + 小 max_steps）。
-  - 目标：验证链路正确、报告字段齐全。
-- Step C：正式跑当前 grid（`k_live/band_*/min_weight/min_trade_notional`）。
-  - 目标：产出稳定的 global `best_candidate`。
-- Step D（可选增强）：做 `min_weight/min_trade_notional` 的局部再细化 sweep（围绕当前 best）。
-  - 方法：固定当前 best 的 `k_live/band_*`，在更细粒度阈值上局部扫描，观察 `orders/failure/turnover/TE proxy/return/sharpe`。
-- Step E（可选增强）：若偏置明显，先改 score 再扩展更细网格。
-- Step F（可选增强）：切换为 per-model best（4 套参数进 final backtest）。
+## 6. 当前推荐操作顺序
+
+- Step A：先验 Phase 2 / 3 产物完整性
+  - `best_models_report.json` 存在
+  - promoted checkpoints 可读
+- Step B：先做小规模 REAL
+  - 1 fold + mini grid + 小 `max_steps`
+  - 目标是确认链路、报告、字段都正确
+- Step C：再跑当前正式 grid
+  - 目标是产出稳定的 global `best_candidate`
+- Step D：最后才做更细的局部分析
+  - 例如围绕当前 best 再看 `min_weight` / `min_trade_notional`
+
+如果要做 contract-level enhancement，优先级通常是：
+
+1. 先解释或约束病态最优风险
+2. 再考虑 `action_source` 分布偏差
+3. 最后才考虑是否切换到 per-model best
 
 ---
 
-## Checklist（执行勾选）
+## Checklist（当前操作版）
 - [ ] 已确认 `best_models_report.json` 为 REAL 且有 4 个模型。
 - [ ] 已确认 `friction_grid.yaml` 与 `cv_folds.yaml` 路径正确。
-- [ ] 已完成 Phase4 小规模 REAL 试跑（1 fold + mini grid + 小 max_steps）。
-- [ ] 已检查 `friction_report.json / friction_per_trial.csv / friction_aggregate.csv` 完整。
-- [ ] 已确认当前 `best_candidate` 非“几乎不交易”病态解。
-- [ ] （可选）已完成 `min_weight/min_trade_notional` 9 组敏感性扫描。
-- [ ] （可选）已加入收益/Sharpe 约束或软惩罚，避免 score 偏置。
-- [ ] （可选）已支持 per-model best，并在 final backtest 按 track 应用。
+- [ ] 已完成 Phase 4 小规模 REAL 试跑（1 fold + mini grid + 小 `max_steps`）。
+- [ ] 已检查 `friction_report.json` / `friction_per_trial.csv` / `friction_aggregate.csv` 完整。
+- [ ] 已确认当前 `best_candidate` 不是“几乎不交易”的病态解。
+- [ ] 已确认 locked final 能正确读取 friction report 中的锁定参数。
+
+可选增强项，不属于当前默认合同：
+
+- [ ] 为 score 加入收益 / Sharpe 约束或软惩罚。
+- [ ] 增加 rule vs policy 的 action-source 对比。
+- [ ] 设计并评审 per-model best contract。

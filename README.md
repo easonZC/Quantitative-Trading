@@ -505,6 +505,7 @@ x_adj
 │   ├── maintenance/
 │   ├── experiments/
 │   └── legacy/
+├── tools/
 ├── artifacts/promoted/
 ├── runtime/state/phase3/
 ├── runtime/logs/
@@ -537,6 +538,7 @@ x_adj
 | `scripts/maintenance/` | audit、refresh、retention、repair、inspection 工具 | 训练主逻辑 |
 | `scripts/experiments/` | focused experiment-driving / analysis scripts | tracked lineage 目录 |
 | `scripts/legacy/` | 历史/manual wrappers，仅兼容或参考使用 | 新自动化入口 |
+| `tools/` | 小型 operator / agent helper scripts | 训练或维护主入口 |
 | `experiments/` | 小型 tracked phase lineage pointers，包括 `phase*/CURRENT.json` | 实验脚本目录 |
 | `runs/` | 大型 payload roots：报告、checkpoint、paper、sensitivity、history | canonical metadata 层 |
 | `analysis/` | 未来小型分析输出的语义根 | 当前主 lineage payload 根 |
@@ -1326,6 +1328,7 @@ The distinction matters:
 | `scripts/maintenance/` | audits, refresh, retention, repair, and inspection tools | the training runtime |
 | `scripts/experiments/` | focused experiment and analysis drivers | tracked lineage state |
 | `scripts/legacy/` | historical/manual wrappers only | new automation entrypoints |
+| `tools/` | small operator and agent helper scripts | the active training or maintenance entry surface |
 | `experiments/` | small tracked phase lineage pointers, including `phase*/CURRENT.json` | experiment-driving scripts |
 | `runs/` | heavy payload roots: reports, checkpoints, paper, sensitivity, history | canonical metadata layer |
 | `analysis/` | preferred future home for smaller derived analysis outputs | the current lineage payload root |

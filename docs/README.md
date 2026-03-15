@@ -111,6 +111,7 @@ Use this map before assuming similarly named directories mean the same thing:
 | `../scripts/` | grouped operator scripts, maintenance tools, and legacy/manual helpers |
 | `../scripts/pipeline/` | canonical pipeline operator scripts |
 | `../scripts/experiments/` | experiment-driving scripts and analysis sweeps |
+| `../tools/` | small unattended-agent and operator helper scripts |
 | `../experiments/` | small tracked phase lineage pointers |
 | `../conf/release/` | special-purpose operational/release config surface |
 | `../runs/` | large historical run payload roots |
