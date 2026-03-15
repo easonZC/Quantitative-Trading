@@ -817,10 +817,12 @@ dotnet build QuantConnect.Lean.sln -c Release
 - `docs/MODEL_ZOO.md`：模型注册、状态、外部锚点和调参合同
 - `docs/ALIGNMENT.md`：模型对齐分层与 Phase 3 准入规则
 - `docs/CROSS_ASSET_MIXER.md`：mixer 落地边界和扩展方向
+- `docs/OPERATOR_RUNBOOK.md`：日常 inspection / audit / promoted model / retention review 手册
 - `docs/README.md`：docs surface index
 - `docs/LIVE_STATE_GIT_POLICY.md`：tracked live-state 规则
 - `docs/PREFLIGHT_REPAIR_PLAYBOOK.md`：preflight repair 说明
 - `docs/LEAN_GUIDE.md`：LEAN / Phase 4 细则
+- `docs/CODEX_AUTOPILOT_RUNBOOK.md`：无人值守 Codex loop 手册
 - `docs/archive/repo_cleanup/`：结构清理规划历史
 - `docs/archive/status/`：阶段性状态、override、迁移快照
 
@@ -1594,9 +1596,11 @@ Do not reverse that order.
 - `docs/MODEL_ZOO.md`: model registry, status, external anchors, and tuning contract
 - `docs/ALIGNMENT.md`: alignment tiers and Phase 3 admission rules
 - `docs/CROSS_ASSET_MIXER.md`: current mixer boundary and extension directions
+- `docs/OPERATOR_RUNBOOK.md`: day-to-day inspection, audit, promoted-model, and retention-review handbook
 - `docs/README.md`: docs surface index
 - `docs/LIVE_STATE_GIT_POLICY.md`: tracked live-state rules
 - `docs/PREFLIGHT_REPAIR_PLAYBOOK.md`: preflight repair guidance
 - `docs/LEAN_GUIDE.md`: LEAN and Phase 4 details
+- `docs/CODEX_AUTOPILOT_RUNBOOK.md`: unattended Codex loop handbook
 - `docs/archive/repo_cleanup/`: historical cleanup planning
 - `docs/archive/status/`: point-in-time status, overrides, and migration snapshots
