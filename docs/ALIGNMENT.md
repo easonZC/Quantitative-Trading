@@ -1,5 +1,33 @@
 # 对齐分层与 Phase3 准入规则
 
+## 0. 这份文档怎么用
+
+这份文档只负责回答两类问题：
+
+- 一个模型 key 是否允许进入正式 Phase 3 排名
+- 报告里必须记录哪些 alignment / semantics 元数据
+
+这份文档不负责：
+
+- 完整模型 registry
+- 具体 mixer 实现细节
+- 当前 active pipeline 的运行顺序
+
+与其他文档的分工：
+
+- `MODEL_ZOO.md`
+  - registry、实现状态、外部锚点、调参合同
+- `CROSS_ASSET_MIXER.md`
+  - mixer 的实现边界、mask 契约、推荐扩展
+- `../PIPELINE.md`
+  - 当前 active workflow、config、runner
+
+快速判断规则：
+
+- 想知道 "这个 key 叫什么、在哪里实现" -> 先看 `MODEL_ZOO.md`
+- 想知道 "这个 key 能不能进正式 Phase 3" -> 先看本文件
+- 想知道 "当前默认到底会不会调度它" -> 再看 `../PIPELINE.md` 和 `conf/exec/rl_candidates.yaml`
+
 ## 1. 目的
 - 为 Encoder / Mixer / RL Agent 提供统一的可审计对齐标签。
 - 将“可跑”与“可进入 Phase3 排名”分离，避免低对齐实现混入正式流水线。

@@ -7,6 +7,75 @@ Read this together with:
 - `docs/CURRENT_CONTRACT.md` for the compact active workflow / control-plane summary
 - `docs/REPO_GLOSSARY.md` for similarly named directory and metadata terms
 
+Use this file when the question is:
+
+- where the current truth lives after a phase completes
+- which surfaces are canonical metadata vs heavy payload roots
+- how promoted checkpoints, reports, sidecars, and tracked pointers fit together
+- which lineage bundles are still protected even if most old runs are archived
+
+Do not use this file as the primary source for:
+
+- runner/config mapping
+- model-registry or admission semantics
+
+For those, prefer:
+
+- `PIPELINE.md`
+- `docs/MODEL_ZOO.md`
+- `docs/ALIGNMENT.md`
+- `docs/OPERATOR_RUNBOOK.md`
+
+## Quick Routes
+
+### If you want the current active lineage
+
+Start from:
+
+- `artifacts/promoted/`
+- `runtime/state/phase3/`
+- `experiments/phase2/CURRENT.json`
+- `experiments/phase3/CURRENT.json`
+- `experiments/phase4/CURRENT.json`
+
+Then use:
+
+- `baseline_models/baseline_report.json`
+- `best_models/best_models_report.json`
+
+### If you want to inspect a promoted checkpoint
+
+Treat the minimum explainable unit as:
+
+- `.pth`
+- `.spec.json`
+- promotion report
+
+Useful operational companion:
+
+- `docs/OPERATOR_RUNBOOK.md`
+
+### If you want to review what can be archived or deleted
+
+Start with:
+
+- `RUNS_RETENTION_POLICY.md`
+- `docs/OPERATOR_RUNBOOK.md`
+
+## Mental Model
+
+This repo intentionally splits artifact surfaces into three layers:
+
+1. small canonical metadata/state
+2. heavy payload roots that remain operationally important
+3. sidecars that bridge retained checkpoints back to enough structure and lineage context
+
+If you remember one rule, remember this:
+
+- read from canonical metadata/state first
+- keep heavy payload roots as evidence
+- use sidecars to avoid chasing all the way back into `runs/` for every promoted checkpoint
+
 ## Canonical Metadata And State Layers
 
 | Layer | Role | Canonical Path |
@@ -18,6 +87,12 @@ Read this together with:
 | runtime logs | canonical home for small runtime logs and maintenance logs | `runtime/logs/` |
 
 These layers are canonical for metadata and runtime state. They do not relocate large legacy payload trees.
+
+Operational reading rule:
+
+- if the task is "which phase is current", read the phase lineage indexes
+- if the task is "which winners are promoted", read `artifacts/promoted/`
+- if the task is "what Phase 2 handed into Phase 3", read `runtime/state/phase3/`
 
 Runtime log note:
 - new operator-facing pid/logpath/current-process logs should go under `runtime/logs/active/`
@@ -48,7 +123,15 @@ Compatibility rule:
   - `baseline_models/*.spec.json`
   - `best_models/*.spec.json`
 
+Practical rule:
+
+- `baseline_models/` and `best_models/` are legacy payload roots that still matter operationally
+- they are not replaced by `artifacts/promoted/`
+- `artifacts/promoted/` tells you what is promoted; the payload roots still carry the real checkpoints and reports
+
 ## Current Active Lineage Snapshot
+
+Treat this section as the current "where does each phase land" map.
 
 ### Phase 2
 - source matrix run: `runs/matrix/20260305-084346/`
@@ -84,6 +167,11 @@ Compatibility rule:
   - `artifacts/promoted/phase4_production/current/pointer_manifest.json`
   - `artifacts/promoted/phase4_paper/current/pointer_manifest.json`
 
+Operational note:
+
+- if Phase 4 promotion-chain integrity is in question, use `scripts/maintenance/audit_phase4_promotion_chain.py`
+- if the task is broader daily inspection, see `docs/OPERATOR_RUNBOOK.md`
+
 ## Current Phase Index Files
 
 These files now auto-update for new runs in the active pipeline:
@@ -102,6 +190,12 @@ Per-run lightweight lineage metadata now lands under:
 
 These files are intentionally small and only store enough information to recover lineage and locate the real payloads.
 
+Interpretation rule:
+
+- these are tracked live-state pointers
+- they are not replacement report bundles
+- they can move during controlled metadata refresh without implying a fresh rerun
+
 ## Important Analysis Artifacts Still Worth Knowing
 
 Historical analysis remains under legacy roots. The most important current ones are:
@@ -116,6 +210,8 @@ Historical analysis remains under legacy roots. The most important current ones 
 Future small analysis outputs should prefer `analysis/`, but historical sensitivity and analysis payloads remain under `runs/`.
 
 For current Phase 4 experiments, prefer `analysis/phase4/...`; treat `runs/analysis/` and `runs/sensitivity/` as historical payload roots.
+
+If a task is purely operational and does not require analysis archaeology, you usually do not need to start here.
 
 ## Compatibility Summary
 
@@ -135,3 +231,4 @@ Current lineage evidence that should still be preserved even if archived:
 - `archive/legacy_runs/runs/auto_iteration/20260308-120421/`
 
 If a cleanup task needs stronger guardrails, see `docs/internal/REFACTOR_GUARDRAILS.md`.
+If a cleanup task is operational rather than architectural, also pair this with `docs/OPERATOR_RUNBOOK.md`.

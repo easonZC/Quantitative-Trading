@@ -9,6 +9,40 @@
 如果问题是“现在 repo 里真正落地了什么”，优先看本文件开头的“当前主线实现快照”；
 如果问题是“未来可往哪种 Mixer / late-fusion 方向扩展”，再看后续参考方案。
 
+## 如何使用这份文档
+
+这份文档负责回答：
+
+- 当前 mixer 家族到底实现了哪些
+- `mask` 在 mixer 层的契约是什么
+- 当前主线 feature flow 到底有没有把 `macro` 放进 mixer
+- 后续如果扩展 mixer / late-fusion，推荐往哪些方向做
+
+这份文档不负责：
+
+- 完整模型 registry
+- formal Phase 3 admission rule
+- 当前 active pipeline 顺序
+
+与其他文档的分工：
+
+- `MODEL_ZOO.md`
+  - registry、实现状态、调参靶点
+- `ALIGNMENT.md`
+  - mixer key 的 formal admission boundary
+- `../PIPELINE.md`
+  - active phase 和运行顺序
+- `OPERATOR_RUNBOOK.md`
+  - 日常 inspection / promoted model / audit 工作流
+
+如果任务只是：
+
+- 看当前 best model 是什么
+- 看某个 promoted checkpoint 的结构 sidecar
+- 跑 preflight / retention audit
+
+通常不需要先从本文件开始。
+
 ## 0. 当前主线实现快照（2026-03-15）
 
 当前 repo 中维护中的 mixer 实现只有：

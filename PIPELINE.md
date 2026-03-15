@@ -8,6 +8,58 @@ with:
 - `docs/CURRENT_CONTRACT.md`
 - `docs/REPO_GLOSSARY.md`
 
+Use this file when the question is:
+
+- what is the active phase order
+- which config / runner pair is the official entry for a stage
+- which config family is current vs release-only vs recovery-only
+- what the current Phase 2 / 3 / 4 stage rules are
+
+Do not use this file as the primary source for:
+
+- artifact lineage and payload roots
+- model-registry semantics
+- alignment-tier admission rules
+
+For those, prefer:
+
+- `ARTIFACTS.md`
+- `docs/MODEL_ZOO.md`
+- `docs/ALIGNMENT.md`
+- `docs/OPERATOR_RUNBOOK.md`
+
+## Quick Routes
+
+### If you want to run the active stack
+
+Read in this order:
+
+1. `README.md`
+2. `PIPELINE.md`
+3. `ARTIFACTS.md`
+
+Then go straight to:
+
+- `## Active Phase Order`
+- `## Active Config Families`
+- `## Current Stage Rules`
+
+### If you want to inspect the current live chain without rerunning anything
+
+This file alone is not enough. Pair it with:
+
+- `ARTIFACTS.md`
+- `docs/CURRENT_CONTRACT.md`
+- `docs/OPERATOR_RUNBOOK.md`
+
+### If you want model or admission semantics
+
+Start from:
+
+- `docs/MODEL_ZOO.md`
+- `docs/ALIGNMENT.md`
+- `docs/CROSS_ASSET_MIXER.md` when the task is specifically about mixer semantics
+
 ## Official Entrypoint
 
 Run the pipeline through `src/train.py`:
@@ -31,6 +83,12 @@ Public runner names remain stable and are resolved by `src/train.py` via `src/ru
 | Phase 4 locked final | `phase4_four_track_lean_final_real` / `conf/train/phase4_four_track_lean_final_real.yaml` | run the locked blind-window final and write `FINAL_LOCK.json` | `runs/reports/<run_id>/track_report.json` |
 | Phase 4 paper | `phase_b_paper_trading` / `conf/train/phase_b_paper_trading.yaml` | continue the locked winner into paper-style replay | `runs/paper_trading/<run_id>/phase_b_paper_trading_report.json` |
 | Phase 4 production report | `phase4_production_report_real` / `conf/train/phase4_production_report_real.yaml` | generate the final production-facing report bundle | `runs/reports/<run_id>/production_report.json` |
+
+Operational reading rule:
+
+- this table answers "what do we run now"
+- `ARTIFACTS.md` answers "where does the truth land after it runs"
+- `docs/CURRENT_CONTRACT.md` answers "which of those surfaces are active control-plane truth"
 
 ## Active Config Families
 
@@ -64,7 +122,15 @@ Compatibility note:
 - prefer `conf/release/` for current release-only configs
 - prefer `archive/conf/recovery/` for historical recovery / repair entrypoints
 
+Quick interpretation:
+
+- `conf/train/` is the default active workflow surface
+- `conf/release/phase3/` is for narrow operator-facing release flows
+- `archive/conf/recovery/phase3/` is for historical repair / resume tasks, not for normal daily execution
+
 ## Current Stage Rules
+
+Use this section to answer "what is currently enabled or disabled by contract", not "what is theoretically implemented somewhere in code".
 
 ### Phase 2
 
@@ -107,6 +173,18 @@ Compatibility note:
 - The explicit Phase 3-2 deploy window is tracked in:
   - `best_models/phase3_2_deploy_window.json`
 
+### Phase 4
+
+- Phase 4 is not another model-search stage; it is the execution / validation / reporting surface for promoted winners.
+- The usual operational sequence is:
+  - LEAN sanity
+  - friction calibration
+  - locked final
+  - paper continuation
+  - production report
+- Current Phase 4 promoted metadata and report pointers are tracked under `artifacts/promoted/`.
+- For Phase 4 artifact lineage and protected outputs, pair this section with `ARTIFACTS.md`.
+
 ## Script Surface
 
 Maintained script implementations now live under grouped paths:
@@ -123,6 +201,13 @@ Top-level `scripts/*.py` and `scripts/*.sh` compatibility wrappers have been
 retired. New automation and docs should reference the grouped paths directly.
 
 For the current canonical mapping, see `scripts/README.md`.
+
+Practical rule:
+
+- use `scripts/pipeline/` for maintained smoke and narrow run wrappers
+- use `scripts/maintenance/` for audits, repair, refresh, and retention review
+- use `scripts/experiments/` for focused experiment-driving utilities
+- use `scripts/legacy/` only when a task is explicitly historical or manual
 
 ## Surface Boundaries
 
@@ -151,6 +236,8 @@ The pipeline now writes lightweight semantic metadata alongside legacy payloads:
 
 These canonical metadata layers do not replace legacy payload roots yet; they make lineage and promotion state explicit.
 
+If the task is "which promoted model is active" or "where is the current Phase 3 handoff", switch to `ARTIFACTS.md` or `docs/OPERATOR_RUNBOOK.md` after this section.
+
 ## CURRENT.json Semantics
 
 - `experiments/phase2/CURRENT.json`, `experiments/phase3/CURRENT.json`, and `experiments/phase4/CURRENT.json` are tracked pointer files.
@@ -168,6 +255,8 @@ For a new engineer, read in this order:
 4. `docs/CURRENT_CONTRACT.md`
 5. `docs/REPO_GLOSSARY.md`
 6. `ARCHITECTURE.md`
-7. `docs/LEAN_GUIDE.md` if the task involves LEAN integration
+7. `docs/OPERATOR_RUNBOOK.md` if the task is day-to-day inspection, audit, or promoted-model review
+8. `docs/LEAN_GUIDE.md` if the task involves LEAN integration
+9. `docs/MODEL_ZOO.md` and `docs/ALIGNMENT.md` if the task involves model keys, registry semantics, or formal admission rules
 
 Point-in-time audits and migration/status snapshots are archived under `docs/archive/status/`.

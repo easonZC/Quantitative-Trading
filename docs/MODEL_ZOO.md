@@ -10,6 +10,40 @@
 > 重要：本项目主线采用 **SchemeA（Logits Action）**：Policy 输出连续动作 `a_t∈[-1,1]^(N+1)`（logits/偏好分），环境/执行层将 logits 映射为可执行权重（entmax/sparsemax + hard TopK + band/min_notional 等执行约束）。  
 > 这保证了与 SB3/Tianshou 等标准 RL 工具链兼容，同时把“可执行约束”统一放在执行端，避免口径漂移。
 
+## How To Use This Doc
+
+优先把这份文档理解为：
+
+- 模型 registry
+- 实现状态登记簿
+- 外部锚点和本地实现路径对照表
+- 结构级调参合同
+
+不是：
+
+- 当前 active phase 的运行手册
+- artifact lineage 手册
+- mixer 实现细节全文档
+
+与其他文档的分工：
+
+- `README.md` / `PIPELINE.md`
+  - 讲当前 active workflow 和入口
+- `docs/ALIGNMENT.md`
+  - 讲哪些 key 允许进入正式 Phase 3 比较
+- `docs/CROSS_ASSET_MIXER.md`
+  - 讲 mixer 的真实实现边界、mask 契约和扩展方向
+- `docs/OPERATOR_RUNBOOK.md`
+  - 讲日常 inspection / promoted model / audit / retention review
+
+如果任务只是：
+
+- 看当前晋级了哪几个 best models
+- 看某个 `.pth` 的 sidecar
+- 跑 preflight 或 retention audit
+
+那么不应该先从这份文档开始，应优先看 `docs/OPERATOR_RUNBOOK.md`。
+
 ## 🚨 Agent Global Rules (MUST FOLLOW)
 
 1) **MODEL_ZOO is the single source of truth.** Any new `encoder/mixer/mapping/rl_agent` key must be registered here (with external anchor + project path + status) **before** it is used in code.  
@@ -110,6 +144,12 @@ Operational rule:
 - `mid` entries are allowed only with explicit semantics/version metadata in reports.
 - Any change that affects comparability must bump `impl_mode_version`.
 
+Interpretation rule:
+
+- `MODEL_ZOO.md` tells you the registry and implementation surface
+- `docs/ALIGNMENT.md` tells you the admission boundary for formal comparison
+- the two documents are complementary, not interchangeable
+
 ## Phase 3 RL Roster (Do not improvise)
 
 **Official roster (single source of truth):** `conf/exec/rl_candidates.yaml`
@@ -137,6 +177,9 @@ Roster note:
   `conf/exec/rl_candidates.yaml`.
 
 **Hard rule:** Phase 3 “Plug-and-play RL” may only use keys in this official roster. Do not improvise algorithm names in code/config/report.
+
+If the question is "what is active now", pair this section with `PIPELINE.md`.
+If the question is "what is allowed in principle", pair it with `docs/ALIGNMENT.md`.
 
 ## Reference Links (paper + repo + pip)
 
