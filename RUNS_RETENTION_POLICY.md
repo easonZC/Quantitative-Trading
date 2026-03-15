@@ -3,6 +3,14 @@
 This document defines how to retain, archive, and dispose of run artifacts
 without deleting current evidence needed for the active Phase 2/3/4 chain.
 
+Boundary note:
+
+- `ARTIFACTS.md` explains artifact topology, canonical metadata surfaces, and
+  the current lineage map.
+- This file is the operational policy for retain/archive/delete decisions.
+- If the two documents both mention a path, treat `ARTIFACTS.md` as "what it is"
+  and this file as "what you may do with it".
+
 ## 1. Retained In `runs/`
 
 These runs stay in the live `runs/` tree.

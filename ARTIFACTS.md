@@ -14,6 +14,14 @@ Use this file when the question is:
 - how promoted checkpoints, reports, sidecars, and tracked pointers fit together
 - which lineage bundles are still protected even if most old runs are archived
 
+Boundary note:
+
+- this file describes artifact topology and the current lineage map
+- `RUNS_RETENTION_POLICY.md` is the operational authority for archive/delete
+  decisions
+- if both documents mention the same path, read this file as structure/context
+  and the retention policy as the action rule
+
 Do not use this file as the primary source for:
 
 - runner/config mapping
@@ -132,6 +140,11 @@ Practical rule:
 ## Current Active Lineage Snapshot
 
 Treat this section as the current "where does each phase land" map.
+
+Interpretation rule:
+
+- paths listed here are lineage anchors and navigation shortcuts
+- retention or disposal decisions still belong to `RUNS_RETENTION_POLICY.md`
 
 ### Phase 2
 - source matrix run: `runs/matrix/20260305-084346/`
