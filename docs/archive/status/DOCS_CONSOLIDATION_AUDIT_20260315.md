@@ -2,6 +2,12 @@
 
 Date: `2026-03-15`
 
+> Historical-only note:
+> - this file records a dated docs-cleanup audit
+> - do not treat it as the current docs surface contract or current todo list
+> - for active guidance, start from `README.md`, `docs/README.md`,
+>   `docs/CURRENT_CONTRACT.md`, and `docs/archive/status/README.md`
+
 ## Scope
 
 This pass reviews documentation structure only.

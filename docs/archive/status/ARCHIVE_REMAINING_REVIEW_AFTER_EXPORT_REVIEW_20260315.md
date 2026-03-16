@@ -2,6 +2,13 @@
 
 Date: `2026-03-15`
 
+> Historical-only note:
+> - this file records a dated retention-review snapshot
+> - do not treat it as the only current authority for archive cleanup decisions
+> - for active guidance, start from `RUNS_RETENTION_POLICY.md`,
+>   `docs/OPERATOR_RUNBOOK.md`, `runtime/logs/maintenance/`, and
+>   `docs/archive/status/README.md`
+
 ## Scope
 
 This note reviews the last three archived paths still classified as

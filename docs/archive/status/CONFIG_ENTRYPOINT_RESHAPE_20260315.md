@@ -2,6 +2,12 @@
 
 Date: `2026-03-15`
 
+> Historical-only note:
+> - this file records a dated config-surface cleanup pass
+> - do not treat it as the current config contract or current migration checklist
+> - for active guidance, start from `PIPELINE.md`, `docs/CURRENT_CONTRACT.md`,
+>   `docs/REPO_GLOSSARY.md`, and `docs/archive/status/README.md`
+
 ## Scope
 
 This pass reshapes config entrypoints without touching training logic, GPU

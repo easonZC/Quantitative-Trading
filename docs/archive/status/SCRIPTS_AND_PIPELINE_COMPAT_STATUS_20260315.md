@@ -2,6 +2,12 @@
 
 Date: `2026-03-15`
 
+> Historical-only note:
+> - this file records a dated cleanup snapshot for script surfaces and import compatibility
+> - do not treat it as the current operational contract by itself
+> - for active guidance, start from `PIPELINE.md`, `docs/CURRENT_CONTRACT.md`,
+>   `tools/README.md`, and `docs/archive/status/README.md`
+
 ## Scope
 
 This snapshot closes the `scripts/` entrypoint cleanup and the `src/pipeline`

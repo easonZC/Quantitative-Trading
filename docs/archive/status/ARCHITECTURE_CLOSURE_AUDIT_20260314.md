@@ -2,6 +2,12 @@
 
 Date: `2026-03-14`
 
+> Historical-only note:
+> - this file is a dated architecture-audit snapshot from the cleanup window
+> - do not treat it as the current architecture contract or current validation checklist
+> - for active guidance, start from `ARCHITECTURE.md`, `PIPELINE.md`,
+>   `docs/CURRENT_CONTRACT.md`, and `docs/archive/status/README.md`
+
 Scope:
 
 - Phase2 / Phase3 architecture closure only
