@@ -2,6 +2,24 @@
 
 This file defines the current documentation surface and the fastest routes into it.
 
+## Single Source Map
+
+Use this table when you want one primary starting point instead of opening
+several similarly named docs.
+
+| Question | Primary doc | Use this for |
+| --- | --- | --- |
+| What is the active workflow and config order right now? | `../PIPELINE.md` | phase order, runner/config mapping, active execution flow |
+| Where does current lineage live and which surfaces are canonical? | `../ARTIFACTS.md` | artifact topology, lineage anchors, metadata vs payload roots |
+| What is active right now in compact form? | `CURRENT_CONTRACT.md` | active control plane, active stage snapshot, current live surfaces |
+| What do similarly named terms and directories mean? | `REPO_GLOSSARY.md` | vocabulary, path semantics, legacy-vs-current naming |
+| How do I inspect, audit, repair, or review promoted assets day to day? | `OPERATOR_RUNBOOK.md` | command flow, audit flow, metadata repair, promoted-model inspection |
+| What may be retained, archived, or deleted? | `../RUNS_RETENTION_POLICY.md` | retain/archive/delete decisions and safety checks |
+| What is the long-lived architectural rationale? | `../ARCHITECTURE.md` | stable principles, design boundaries, research rationale |
+| What are the active model registry and admission rules? | `MODEL_ZOO.md` and `ALIGNMENT.md` | registry status, alignment tiers, Phase 3 admission semantics |
+| What are the LEAN / Phase 4 semantics? | `LEAN_GUIDE.md` and `PHASE4_CALIBRATION_PLAYBOOK.md` | LEAN runtime behavior, calibration, Phase 4 procedure |
+| Why was something changed in a cleanup wave? | `archive/status/README.md` or `archive/repo_cleanup/README.md` | historical rationale, migration evidence, dated notes |
+
 ## Current Operational Docs
 
 Read these first for active work:
@@ -108,6 +126,7 @@ Use this map before assuming similarly named directories mean the same thing:
 | `../runs/` | large historical run payload roots |
 | `../artifacts/promoted/` | canonical promoted metadata |
 | `../runtime/state/phase3/` | canonical active Phase 3 state |
+| `../runtime/logs/` | canonical small runtime-log and maintenance-log root |
 | `../Lean/` | canonical LEAN vendor / engine tree used by integration code |
 | `internal/` | small internal guardrail docs for cleanup/refactor work |
 

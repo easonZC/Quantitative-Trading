@@ -255,6 +255,42 @@ Operational rule:
 - if any manual deletion is still under discussion, follow the safety checks in
   `../RUNS_RETENTION_POLICY.md` before touching paths
 
+## Maintenance Log Families
+
+Treat `../runtime/logs/maintenance/` as a generated review-artifact area, not as
+the primary policy surface.
+
+Use the current docs for rules:
+
+- `../RUNS_RETENTION_POLICY.md`
+- `../ARTIFACTS.md`
+- this runbook
+
+Use the maintenance-log directory for evidence snapshots:
+
+- `archive_runs_retention_audit*.json`
+  - raw archive-retention audit snapshots
+- `archive_runs_review_first_candidates*.md`
+  - human-readable review-first candidate lists
+- `archive_runs_quick_delete_draft*.md`
+  - exact-path draft deletion proposals before approval
+- `archive_runs_quick_delete_batches*.md`
+  - batch slicing for safer staged review/execution
+- `*_execution*.md`
+  - execution drafts or applied execution notes
+- `*_final_review*.md`
+  - final human review summaries for specific candidates
+- `runs_retention_cleanup_checklist.md`
+  - stable checklist-style review aid when present
+
+Practical rule:
+
+- read the latest file in the family that matches your current cleanup pass
+- treat these files as evidence and review notes, not as the place where policy
+  is defined
+- do not edit old snapshots just to make them look cleaner; generate a fresh
+  snapshot for a new cleanup pass instead
+
 ## Minimal Safe Command Set
 
 If you only need the most common operational commands, keep this list:
