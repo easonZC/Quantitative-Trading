@@ -8,6 +8,13 @@ This file is the compact answer to:
 
 It is intentionally shorter than `ARCHITECTURE.md`.
 
+Boundary note:
+
+- `docs/REPO_GLOSSARY.md` owns the shared vocabulary and directory semantics
+- `ARTIFACTS.md` owns artifact topology and lineage structure
+- `RUNS_RETENTION_POLICY.md` owns retain/archive/delete decisions
+- this file is the compact "what is active now" snapshot
+
 ## Official Runtime Entry
 
 - Public Python entrypoint: `src/train.py`
@@ -105,52 +112,13 @@ for promoted checkpoints. They reduce dependence on chasing lineage back into
 - `archive/legacy_runs/runs/auto_iteration/20260308-120421/`
 - promoted winner checkpoints under `best_models/`
 
-## Config Surface Meaning
+## Surface Notes
 
-- `conf/train/`
-  - default active workflow configs
-- `conf/release/`
-  - current special-purpose operational configs
-- `archive/conf/recovery/`
-  - historical recovery/resume configs
-- `conf/experimental/`
-  - special-purpose experimental variants that are not the default path
-
-Current `conf/release/` usage is intentionally narrow:
-
-- `conf/release/phase3/final_optuna_deploy_only_real.yaml`
-- `conf/release/phase3/final_optuna_deploy_only_window_real.yaml`
-
-That means `conf/release/` is currently an operator/release namespace, not a general
-runtime-code directory.
-
-## Script Surface Meaning
-
-- `scripts/pipeline/`
-  - maintained smoke or narrow pipeline wrappers
-- `scripts/maintenance/`
-  - maintained maintenance/audit utilities
-- `scripts/experiments/`
-  - maintained focused experiment/analysis drivers
-- `scripts/legacy/`
-  - historical/manual wrappers
-
-Top-level `scripts/*.py` and `scripts/*.sh` compatibility wrappers have been
-retired.
-
-Log-surface audit:
-
-- `scripts/maintenance/audit_log_surface.py`
-  - enforces that maintained code uses `runtime/logs/active/` and
-    `runtime/logs/maintenance/`
-  - treats `logs/`, `runs/logs/`, and `runs/launcher_logs/` as legacy
-    compatibility roots only
-
-## Naming Rules
-
-- `phase2`, `phase3`, `phase4` are current stage names
+- `conf/release/phase3/` is the current narrow release-config surface
+- grouped script roots under `scripts/pipeline/`, `scripts/maintenance/`,
+  `scripts/experiments/`, and `scripts/legacy/` are the maintained script
+  surface
+- top-level `scripts/*.py` and `scripts/*.sh` compatibility wrappers are retired
 - `phase23` is legacy compatibility only
-- `promoted` means canonical pointer metadata, not the heavy payload tree
-- `runtime state` means small mutable handoff state, not report bundles
 
-See `docs/REPO_GLOSSARY.md` for the shared vocabulary.
+For exact term and path definitions, see `docs/REPO_GLOSSARY.md`.

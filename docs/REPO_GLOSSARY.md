@@ -5,6 +5,13 @@ This file defines the small shared vocabulary for the current repo.
 Use it when similarly named files or directories look close but mean different
 things.
 
+Boundary note:
+
+- this file defines terms and directory semantics
+- `docs/CURRENT_CONTRACT.md` answers what is active right now
+- `ARTIFACTS.md` answers artifact topology and lineage structure
+- `RUNS_RETENTION_POLICY.md` answers retain/archive/delete decisions
+
 ## Phase Terms
 
 - `phase2`
@@ -100,9 +107,8 @@ things.
   - `PIPELINE.md`
   - `ARTIFACTS.md`
   - `docs/CURRENT_CONTRACT.md`
+- If a question is about retain/archive/delete actions, switch to:
+  - `RUNS_RETENTION_POLICY.md`
+  - `docs/OPERATOR_RUNBOOK.md`
 - If a question is about “why was this changed”, then dated notes and archive
   status docs become relevant.
-- If a question is about “where is the real heavy output”, prefer
-  `baseline_models/`, `best_models/`, and `runs/...`.
-- If a question is about “where is the canonical small metadata/pointer state”,
-  prefer `artifacts/promoted/`, `runtime/state/phase3/`, and `experiments/`.

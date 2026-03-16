@@ -225,9 +225,11 @@ Operational rule:
 
 ### Route F: review run retention and archive candidates
 
-Policy first:
+Decision authority first:
 
 - `../RUNS_RETENTION_POLICY.md`
+
+This route is the operator command flow, not the retention rulebook itself.
 
 Non-destructive review commands:
 
@@ -250,7 +252,8 @@ Operational rule:
 
 - prefer review and archive over direct deletion when provenance is unclear
 - exact-path review beats coarse assumptions
-- if you delete anything manually, verify it is not referenced by pointers, reports, sidecars, or promotion payloads first
+- if any manual deletion is still under discussion, follow the safety checks in
+  `../RUNS_RETENTION_POLICY.md` before touching paths
 
 ## Minimal Safe Command Set
 

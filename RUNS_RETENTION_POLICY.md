@@ -8,6 +8,8 @@ Boundary note:
 - `ARTIFACTS.md` explains artifact topology, canonical metadata surfaces, and
   the current lineage map.
 - This file is the operational policy for retain/archive/delete decisions.
+- `docs/OPERATOR_RUNBOOK.md` is the shorter day-to-day command flow for running
+  audits and review commands.
 - If the two documents both mention a path, treat `ARTIFACTS.md` as "what it is"
   and this file as "what you may do with it".
 
