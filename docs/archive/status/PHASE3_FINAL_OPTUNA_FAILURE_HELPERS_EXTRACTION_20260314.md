@@ -2,6 +2,13 @@
 
 Date: `2026-03-14`
 
+> Historical-only note:
+> - this file records one Phase 3 helper-extraction pass
+> - do not treat it as the current Phase 3 contract or current todo list
+> - for active behavior, start from `PIPELINE.md`, `docs/CURRENT_CONTRACT.md`,
+>   `docs/archive/status/README.md`, and the current code under
+>   `src/pipeline/phase3/`
+
 Scope:
 
 - `src/pipeline/phase3/final_optuna_failure_helpers.py`

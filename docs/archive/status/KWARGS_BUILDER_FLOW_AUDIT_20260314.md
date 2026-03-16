@@ -1,5 +1,12 @@
 # KWARGS Builder Flow Audit
 
+> Historical-only note:
+> - this file records a cleanup-time refactor audit
+> - do not treat it as the current implementation contract or current task list
+> - for active guidance, start from `PIPELINE.md`, `ARCHITECTURE.md`,
+>   `docs/CURRENT_CONTRACT.md`, `docs/archive/status/README.md`, and the
+>   current code under `src/pipeline/`
+
 ## Scope
 
 This audit only tracks configuration assembly, kwargs shaping, and pre-execution mutation.
