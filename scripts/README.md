@@ -6,6 +6,11 @@ Maintained grouped script implementations live under:
 - `scripts/maintenance/`
 - `scripts/experiments/`
 
+Directory indexes:
+
+- `scripts/maintenance/README.md`
+- `scripts/legacy/README.md`
+
 Use those grouped paths in new automation, docs, and operator runbooks.
 
 Top-level `scripts/` no longer contains executable compatibility wrappers. Invoke scripts through their grouped canonical paths.

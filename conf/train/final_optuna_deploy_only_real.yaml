@@ -1,2 +1,4 @@
+# Compatibility wrapper. Canonical file lives under `conf/release/phase3/`.
+# Prefer the canonical path in new docs and automation.
 includes:
   - conf/release/phase3/final_optuna_deploy_only_real.yaml

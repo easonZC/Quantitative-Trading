@@ -1,2 +1,4 @@
+# Compatibility wrapper. Canonical file lives under `conf/experimental/phase4/`.
+# Prefer the canonical path in new docs and automation.
 includes:
   - conf/experimental/phase4/phase4_lean_sanity_real_calib_compare.yaml

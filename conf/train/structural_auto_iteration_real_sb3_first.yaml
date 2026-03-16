@@ -1,2 +1,5 @@
+# Compatibility wrapper. Canonical file lives under
+# `archive/conf/recovery/phase3/`.
+# Prefer the canonical path in new docs and automation.
 includes:
   - archive/conf/recovery/phase3/structural_auto_iteration_real_sb3_first.yaml
