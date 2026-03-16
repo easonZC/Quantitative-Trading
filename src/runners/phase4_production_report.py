@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.train_impl import run_production_report as _run_production_report
+from src.pipeline.phase4.production_report import run_production_report as _run_production_report
 
 
 def run_production_report(config: dict[str, Any], *, dry_run: bool) -> None:

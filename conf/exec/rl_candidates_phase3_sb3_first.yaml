@@ -1,0 +1,14 @@
+diffusion_candidates:
+  - key: diffusion_q1
+    status: parked
+  - key: idql
+    status: parked
+
+non_diffusion_candidates:
+  - key: sac
+    status: implemented
+  - key: ppo
+    status: implemented
+
+enabled_statuses:
+  - implemented

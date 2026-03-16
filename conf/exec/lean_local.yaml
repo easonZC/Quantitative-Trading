@@ -1,2 +1,4 @@
 lean:
   root_dir: Lean
+  data_dir: data/lean/Data
+  python_venv: /root/autodl-tmp/Quantitative-Trading/.phase3-py311

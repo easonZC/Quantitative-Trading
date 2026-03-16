@@ -1,0 +1,252 @@
+includes:
+- conf/data/sp100_adj.yaml
+- conf/env/eod_real.yaml
+- conf/model/matrix_core.yaml
+- conf/exec/moomoo_fee.yaml
+runner: structural_auto_iteration
+seed: 20260303
+auto_iteration:
+  baseline_report_path: conf/exec/baseline_report_phase3_active.json
+  rl_candidates_path: conf/exec/rl_candidates.yaml
+  promotion_rules_path: conf/exec/promotion_rules.yaml
+  cv_folds_path: conf/exec/cv_folds.yaml
+  top_architectures: 3
+  top_k_diffusion: 2
+  top_k_non_diffusion: 2
+  scale_probe:
+    enabled: false
+    logit_scales:
+    - 0.5
+    - 1.0
+    - 2.0
+    cash_scales:
+    - 0.5
+    - 1.0
+    - 2.0
+    winner_method: median
+    std_penalty: 0.25
+    scale_probe_algos:
+    - sac
+  phase3_stage1_filters:
+    min_total_return: 0.0
+    max_drawdown: 0.45
+    max_turnover: 0.5
+env:
+  topk: 15
+  skip_data_valid_mask: true
+  min_weight: 0.01
+  band_weight: 0.01
+  band_notional: 50.0
+  min_trade_notional: 25.0
+model:
+  mamba:
+    encoder_impl: mamba_ssm
+search:
+  max_structural_trials_per_arch: 6
+  dry_run_max_structural_trials_per_arch: 1
+  logit_scales:
+  - 1.0
+  cash_scales:
+  - 1.0
+  topk:
+  - 15
+  tcn:
+    kernel_size:
+    - 2
+    - 3
+    - 5
+    num_layers:
+    - 4
+    - 6
+    - 8
+    channels:
+    - 32
+    - 64
+    - 128
+    dropout:
+    - 0.05
+    - 0.15
+    - 0.25
+  mamba:
+    d_model:
+    - 64
+    - 128
+    - 256
+    d_conv:
+    - 2
+    - 4
+    n_layers:
+    - 2
+    - 4
+    - 6
+    dropout:
+    - 0.05
+    - 0.15
+    - 0.25
+  patchtst:
+    patch_len:
+    - 8
+    - 16
+    - 32
+    stride_ratio:
+    - 0.25
+    - 0.5
+    - 1.0
+    d_model:
+    - 64
+    - 128
+    - 256
+    n_heads_by_d_model:
+      '64':
+      - 4
+      - 8
+      '128':
+      - 8
+      - 16
+      '256':
+      - 8
+      - 16
+    n_layers:
+    - 2
+    - 3
+    - 4
+    d_ff_ratio:
+    - 2.0
+    - 4.0
+    attn_dropout:
+    - 0.05
+    - 0.15
+    - 0.25
+    fc_dropout:
+    - 0.05
+    - 0.15
+    - 0.25
+    norm_type:
+    - layernorm
+    norm_first:
+    - true
+    pooling_strategy:
+    - cls
+    revin_enabled:
+    - true
+    revin_affine:
+    - true
+    revin_eps:
+    - 1.0e-05
+  mixer_attn:
+    n_heads:
+    - 4
+    - 8
+    - 16
+    num_layers:
+    - 1
+    - 2
+    - 3
+    dropout:
+    - 0.0
+    - 0.1
+    - 0.2
+  mixer_deepsets:
+    hidden_dim:
+    - 64
+    - 128
+    - 256
+    num_layers:
+    - 1
+    - 2
+    - 3
+    pool:
+    - mean
+    - sum
+    dropout:
+    - 0.0
+    - 0.1
+    - 0.2
+rl:
+  n_envs: 1
+  vec_env: dummy
+  vec_env_start_method: null
+  random_reset_start: true
+  min_episode_steps: 252
+  sac_share_features_extractor: true
+  net_arch:
+  - 128
+  - 128
+  sac:
+    dry_run_timesteps: 48
+    total_timesteps: 20000
+    learning_rate: 0.0003
+    buffer_size: 512
+    learning_starts: 4
+    batch_size: 8
+    tau: 0.005
+    gamma: 0.99
+    train_freq: 1
+    gradient_steps: 1
+    n_envs: 1
+    vec_env: dummy
+    vec_env_start_method: null
+    device: cuda
+  ppo:
+    dry_run_timesteps: 256
+    total_timesteps: 50000
+    learning_rate: 0.0003
+    n_steps: 128
+    batch_size: 64
+    n_epochs: 4
+    gamma: 0.99
+    gae_lambda: 0.95
+    ent_coef: 0.005
+    clip_range: 0.2
+  diffusion_ql:
+    dry_run_epochs: 8
+    epochs: 128
+    batch_size: 16
+    learning_rate: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 6
+    reward_weight: 1.0
+    gamma: 0.99
+    tau: 0.01
+    q_weight: 1.0
+    bc_weight: 1.0
+  dtql:
+    dry_run_epochs: 8
+    epochs: 128
+    batch_size: 16
+    learning_rate: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 4
+    reward_weight: 1.0
+    gamma: 0.99
+    tau: 0.01
+    q_weight: 1.0
+    bc_weight: 1.0
+    trust_region_weight: 0.5
+    trust_noise_std: 0.05
+  idql:
+    dry_run_epochs: 8
+    epochs: 128
+    batch_size: 16
+    learning_rate: 0.001
+    policy_lr: 0.001
+    critic_lr: 0.001
+    value_lr: 0.001
+    weight_decay: 0.0
+    hidden_dim: 128
+    diffusion_steps: 6
+    reward_weight: 1.0
+    gamma: 0.99
+    tau: 0.01
+    expectile: 0.7
+    temperature: 1.0
+    beta: 1.0
+    weight_clip_enabled: true
+    weight_clip_max: 20.0
+    utd_ratio: 1
+  device: cuda
+run:
+  run_mode: REAL
+  output_dir: runs/auto_iteration

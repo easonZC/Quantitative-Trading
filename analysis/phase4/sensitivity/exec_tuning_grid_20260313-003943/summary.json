@@ -1,0 +1,12 @@
+{
+  "output_root": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943",
+  "local_csv": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/execution_tuning_local.csv",
+  "local_json": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/execution_tuning_local.json",
+  "true_lean_csv": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/execution_tuning_true_lean.csv",
+  "true_lean_json": "/root/autodl-tmp/Quantitative-Trading/analysis/phase4/sensitivity/exec_tuning_grid_20260313-003943/execution_tuning_true_lean.json",
+  "true_lean_candidates": [
+    "baseline",
+    "g0.80_k8_bw0.0050",
+    "g0.95_k8_bw0.0025"
+  ]
+}

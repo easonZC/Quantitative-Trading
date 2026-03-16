@@ -1,0 +1,249 @@
+{
+  "schema_version": 1,
+  "sidecar_kind": "promoted_model_spec",
+  "artifact_kind": "baseline_model",
+  "spec_source_type": "reconstructed_from_matrix_defaults",
+  "generated_at_utc": "2026-03-15T19:35:08.274122+00:00",
+  "artifact_path": "baseline_models/TCN_None_EntmaxOnly_SAC_base.pth",
+  "artifact_exists": true,
+  "artifact_sha256": "5d3ff03982b1d5f3abd1b4d8521a60a9a0203b21ee732226128b0b9c0d754571",
+  "promotion_report_path": "baseline_models/baseline_report.json",
+  "promotion_manifest": {
+    "run_id": "20260305-115302",
+    "seed": 20260303,
+    "git_sha": "b0dcb7d91074e42ed7ed2972b3cbd6c49ea7fc6f",
+    "git_hash": "b0dcb7d91074e42ed7ed2972b3cbd6c49ea7fc6f",
+    "data_version": "sp100_adj_v1",
+    "config_hash": "1f5eff82044d55ba",
+    "model_signature": "phase3_extract_baseline_models",
+    "fee_schedule_id": "Moomoo_US_2025_08",
+    "run_mode": "REAL",
+    "dry_run": false,
+    "lookback": 8,
+    "trading_days_per_year": 252,
+    "start_date": null,
+    "end_date": null
+  },
+  "promotion_record": {
+    "group_key": "TCN-None-EntmaxOnly",
+    "group_rank": 1,
+    "variant": "TCN-None-EntmaxOnly",
+    "seed": 20260306,
+    "logit_scale": 1.0,
+    "cash_scale": 1.0,
+    "val_sharpe": 0.7351518596872606,
+    "total_return": 0.10051900018284929,
+    "source_checkpoint_path": "runs/matrix/20260305-084346/checkpoints/TCN-None-EntmaxOnly_seed20260306_ls1_cs1.pt",
+    "baseline_checkpoint_path": "baseline_models/TCN_None_EntmaxOnly_SAC_base.pth"
+  },
+  "source_run_manifest": {
+    "run_id": "20260305-084346",
+    "seed": 20260303,
+    "model_signature": "matrix_3x3x2_sac",
+    "run_mode": "REAL",
+    "start_date": null,
+    "end_date": null,
+    "lookback": 8,
+    "data_version": "sp100_adj_v1",
+    "config_hash": "e6245dba384d0158",
+    "fee_schedule_id": "Moomoo_US_2025_08"
+  },
+  "lineage": {
+    "source_matrix_report_path": {
+      "path": "runs/matrix/20260305-084346/matrix_report.json",
+      "exists": true
+    },
+    "source_run_manifest_path": {
+      "path": "runs/matrix/20260305-084346/run_manifest.json",
+      "exists": true
+    },
+    "source_checkpoint_path": {
+      "path": "runs/matrix/20260305-084346/checkpoints/TCN-None-EntmaxOnly_seed20260306_ls1_cs1.pt",
+      "exists": true
+    },
+    "current_matrix_train_config_path": {
+      "path": "conf/train/matrix_18_sac_real.yaml",
+      "exists": true
+    },
+    "current_matrix_model_config_path": {
+      "path": "conf/model/matrix_core.yaml",
+      "exists": true
+    }
+  },
+  "model_spec": {
+    "reconstruction_kind": "reconstructed_from_phase2_matrix_defaults",
+    "variant": "TCN-None-EntmaxOnly",
+    "encoder": {
+      "family": "TCN",
+      "config": {
+        "channels": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "kernel_size": 2,
+        "dropout": 0.2
+      }
+    },
+    "mixer": {
+      "family": "None",
+      "config": null
+    },
+    "mapping": {
+      "family": "EntmaxOnly",
+      "logit_scale": 1.0,
+      "cash_scale": 1.0,
+      "topk": 15,
+      "simplex_mode": "sparsemax"
+    },
+    "env": {
+      "use_tiny_data": false,
+      "constituents_path": "data/base/sp100_constituents_history.parquet",
+      "universe_path": "data/base/sp100_superset_cleaned.csv",
+      "ohlcv_dir": "data/base/ohlcv/adj",
+      "macro_path": "data/features/macro/merged_macro_features.parquet",
+      "intraday_snapshot_path": "data/intraday/adj/snapshot_1545_adj.parquet",
+      "intraday_exec_path": "data/intraday/adj/exec_sequence_adj_v2.parquet",
+      "universe_col": "symbol",
+      "execution_mode": "EOD",
+      "lookback": 8,
+      "enable_disk_cache": true,
+      "initial_cash": 4000.0,
+      "min_weight": 0.0,
+      "band_weight": 0.0,
+      "band_notional": 0.0,
+      "min_trade_notional": 0.0,
+      "commission_bps": 0.0,
+      "slippage_bps": 5.0,
+      "sec_fee_rate": 0.0,
+      "sec_fee_min": 0.0,
+      "taf_per_share": 0.0,
+      "taf_min": 0.0,
+      "taf_max": 0.0,
+      "topk": 15,
+      "skip_data_valid_mask": true,
+      "simplex_mode": "sparsemax",
+      "disk_cache_dir": "runs/cache/phase2_env_prepared",
+      "disk_cache_lock_timeout_sec": 240
+    },
+    "rl": {
+      "algorithm": "sac",
+      "shared": {
+        "n_envs": 1,
+        "vec_env": "dummy",
+        "vec_env_start_method": null,
+        "rich_info": false,
+        "train_emit_step_info": false,
+        "phase2_deploy_train_enabled": false,
+        "random_reset_start": true,
+        "min_episode_steps": 252,
+        "sac_share_features_extractor": true,
+        "dry_run_timesteps": 48,
+        "total_timesteps": 4000,
+        "learning_rate": 0.0003,
+        "buffer_size": 8192,
+        "learning_starts": 1024,
+        "batch_size": 16,
+        "tau": 0.005,
+        "gamma": 0.99,
+        "train_freq": 128,
+        "gradient_steps": 1,
+        "net_arch": [
+          64,
+          64
+        ],
+        "sac_n_critics": 1
+      },
+      "algorithm_config": {}
+    }
+  },
+  "normalized_model_spec": {
+    "reconstruction_kind": "reconstructed_from_phase2_matrix_defaults",
+    "variant": "TCN-None-EntmaxOnly",
+    "encoder": {
+      "family": "TCN",
+      "config": {
+        "channels": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "kernel_size": 2,
+        "dropout": 0.2
+      }
+    },
+    "mixer": {
+      "family": "None",
+      "config": null
+    },
+    "mapping": {
+      "family": "EntmaxOnly",
+      "logit_scale": 1.0,
+      "cash_scale": 1.0,
+      "topk": 15,
+      "simplex_mode": "sparsemax"
+    },
+    "env": {
+      "use_tiny_data": false,
+      "constituents_path": "data/base/sp100_constituents_history.parquet",
+      "universe_path": "data/base/sp100_superset_cleaned.csv",
+      "ohlcv_dir": "data/base/ohlcv/adj",
+      "macro_path": "data/features/macro/merged_macro_features.parquet",
+      "intraday_snapshot_path": "data/intraday/adj/snapshot_1545_adj.parquet",
+      "intraday_exec_path": "data/intraday/adj/exec_sequence_adj_v2.parquet",
+      "universe_col": "symbol",
+      "execution_mode": "EOD",
+      "lookback": 8,
+      "enable_disk_cache": true,
+      "initial_cash": 4000.0,
+      "min_weight": 0.0,
+      "band_weight": 0.0,
+      "band_notional": 0.0,
+      "min_trade_notional": 0.0,
+      "commission_bps": 0.0,
+      "slippage_bps": 5.0,
+      "sec_fee_rate": 0.0,
+      "sec_fee_min": 0.0,
+      "taf_per_share": 0.0,
+      "taf_min": 0.0,
+      "taf_max": 0.0,
+      "topk": 15,
+      "skip_data_valid_mask": true,
+      "simplex_mode": "sparsemax",
+      "disk_cache_dir": "runs/cache/phase2_env_prepared",
+      "disk_cache_lock_timeout_sec": 240
+    },
+    "rl": {
+      "algorithm": "sac",
+      "shared": {
+        "n_envs": 1,
+        "vec_env": "dummy",
+        "vec_env_start_method": null,
+        "rich_info": false,
+        "train_emit_step_info": false,
+        "phase2_deploy_train_enabled": false,
+        "random_reset_start": true,
+        "min_episode_steps": 252,
+        "sac_share_features_extractor": true,
+        "dry_run_timesteps": 48,
+        "total_timesteps": 4000,
+        "learning_rate": 0.0003,
+        "buffer_size": 8192,
+        "learning_starts": 1024,
+        "batch_size": 16,
+        "tau": 0.005,
+        "gamma": 0.99,
+        "train_freq": 128,
+        "gradient_steps": 1,
+        "net_arch": [
+          64,
+          64
+        ],
+        "sac_n_critics": 1
+      },
+      "algorithm_config": {}
+    }
+  }
+}

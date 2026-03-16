@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "phase": "phase2",
+  "updated_at_utc": "2026-03-15T19:35:12.261370+00:00",
+  "current_stage": "baseline_promotion",
+  "source_run_dir": "runs/matrix/20260305-084346",
+  "promoted_report_path": "baseline_models/baseline_report.json",
+  "active_runtime_state_path": "runtime/state/phase3/baseline_report_active.json"
+}

@@ -8,33 +8,47 @@ runner: structural_auto_iteration
 seed: 20260303
 
 auto_iteration:
-  # Active manual baseline pool for current Phase3/4 cycle (2026-03-05 selection).
-  baseline_report_path: conf/exec/baseline_report_phase3_active.json
+  # Canonical live baseline-selection pointer for the current Phase3/4 cycle.
+  baseline_report_path: runtime/state/phase3/baseline_report_active.pointer.json
   rl_candidates_path: conf/exec/rl_candidates.yaml
   promotion_rules_path: conf/exec/promotion_rules.yaml
   cv_folds_path: conf/exec/cv_folds.yaml
   top_architectures: 3
   top_k_diffusion: 2
   top_k_non_diffusion: 2
-  scale_probe:
+  use_pinned_default_scale: true
+  default_scale_logit: 2.0
+  default_scale_cash: 1.0
+  disable_phase31_scale_probe: true
+  trial_parallel:
+    sb3: 2
+    diffusion: 1
+  diffusion_progressive_spec_schedule:
     enabled: true
-    logit_scales: [0.5, 1.0, 2.0]
-    cash_scales: [0.5, 1.0, 2.0]
-    winner_method: median
-    std_penalty: 0.25
-    scale_probe_algos: [sac]
+    max_structural_specs: 3
+    stage2_top_fraction: 0.5
+    stage3_top_k: 4
+  diffusion_gpu_dispatch:
+    enabled: false
+    gpu_ids: []
+    isolate_process_per_trial: true
+  scale_probe:
+    enabled: false
   phase3_stage1_filters:
     min_total_return: 0.0
     max_drawdown: 0.45
     max_turnover: 0.50
   phase3_stage1_diffusion_guard:
     enabled: true
-    max_batch_size: 4
+    max_batch_size: 128
     max_hidden_dim: 64
     max_diffusion_steps: 4
     max_epochs: 32
     max_dry_run_epochs: 4
     max_utd_ratio: 1
+  trial_artifacts:
+    screening_only: true
+    deploy_after_trial: false
 
 env:
   topk: 15
@@ -98,9 +112,9 @@ search:
     dropout: [0.0, 0.1, 0.2]
 
 rl:
-  n_envs: 16
-  vec_env: subproc
-  vec_env_start_method: fork
+  n_envs: 24
+  vec_env: dummy
+  vec_env_start_method: null
   random_reset_start: true
   min_episode_steps: 252
   sac_share_features_extractor: true
@@ -132,12 +146,12 @@ rl:
 
   diffusion_ql:
     dry_run_epochs: 8
-    epochs: 128
-    batch_size: 16
+    epochs: 32
+    batch_size: 128
     learning_rate: 0.001
     weight_decay: 0.0
-    hidden_dim: 128
-    diffusion_steps: 6
+    hidden_dim: 64
+    diffusion_steps: 4
     reward_weight: 1.0
     gamma: 0.99
     tau: 0.01
@@ -146,11 +160,11 @@ rl:
 
   dtql:
     dry_run_epochs: 8
-    epochs: 128
-    batch_size: 16
+    epochs: 32
+    batch_size: 128
     learning_rate: 0.001
     weight_decay: 0.0
-    hidden_dim: 128
+    hidden_dim: 64
     diffusion_steps: 4
     reward_weight: 1.0
     gamma: 0.99
@@ -162,15 +176,15 @@ rl:
 
   idql:
     dry_run_epochs: 8
-    epochs: 128
-    batch_size: 16
+    epochs: 32
+    batch_size: 128
     learning_rate: 0.001
     policy_lr: 0.001
     critic_lr: 0.001
     value_lr: 0.001
     weight_decay: 0.0
-    hidden_dim: 128
-    diffusion_steps: 6
+    hidden_dim: 64
+    diffusion_steps: 4
     reward_weight: 1.0
     gamma: 0.99
     tau: 0.01

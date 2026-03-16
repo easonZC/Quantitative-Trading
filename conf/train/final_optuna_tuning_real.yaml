@@ -8,12 +8,22 @@ runner: final_optuna_tuning
 seed: 20260303
 
 final_optuna:
-  auto_iteration_root: runs/auto_iteration
+  # Verification path only. Replace with the next clean fixed Phase 3-1 report
+  # before launching the real pinned-scale Phase 3-2 run.
+  auto_iteration_report_path: runs/auto_iteration/20260308-120421/auto_iteration_report.json
   promotion_rules_path: conf/exec/promotion_rules.yaml
   cv_folds_path: conf/exec/cv_folds.yaml
   top_k_diffusion: 2
   top_k_non_diffusion: 2
+  use_pinned_default_scale: true
+  default_scale_logit: 2.0
+  default_scale_cash: 1.0
+  disable_phase31_scale_probe: true
+  phase32_log_local_tuning: true
   best_models_dir: best_models
+  trial_parallel:
+    sb3: 2
+    diffusion: 1
 
 env:
   topk: 15
@@ -28,11 +38,11 @@ model:
     encoder_impl: mamba_ssm
 
 search:
-  max_trials_per_model: 20
+  max_trials_per_model: 15
   dry_run_max_trials_per_model: 1
 
-  logit_scales: [0.5, 1.0, 2.0]
-  cash_scales: [0.5, 1.0, 2.0]
+  logit_scales: [2.0]
+  cash_scales: [1.0]
   topk: [15]
   optuna:
     enabled: true
@@ -52,19 +62,18 @@ search:
     dropout: [0.05, 0.15, 0.25]
 
   mamba:
-    d_model: [64, 128, 256]
+    d_model: [64, 128]
     d_conv: [2, 4]
-    n_layers: [2, 4, 6, 8]
-    dropout: [0.05, 0.15, 0.25]
+    n_layers: [2, 4, 6]
+    dropout: [0.05, 0.10, 0.15]
 
   patchtst:
-    patch_len: [8, 16, 32]
-    stride_ratio: [0.25, 0.5, 1.0]
-    d_model: [64, 128, 256]
+    patch_len: [4, 8, 12, 16, 24]
+    stride_ratio: [0.25, 0.5]
+    d_model: [64, 128]
     n_heads_by_d_model:
       "64": [4, 8]
-      "128": [8, 16]
-      "256": [8, 16]
+      "128": [8]
     n_layers: [2, 3, 4]
     d_ff_ratio: [2.0, 4.0]
     attn_dropout: [0.05, 0.15, 0.25]
@@ -82,13 +91,13 @@ search:
     dropout: [0.0, 0.1, 0.2]
 
   mixer_deepsets:
-    hidden_dim: [64, 128, 256]
+    hidden_dim: [64, 128]
     num_layers: [1, 2, 3]
     pool: [mean, sum]
     dropout: [0.0, 0.1, 0.2]
 
   env:
-    lookback: [8, 12, 16]
+    lookback: [12, 16, 24, 32, 64]
 
   rl:
     sac:
@@ -106,36 +115,23 @@ search:
       clip_range: [0.1, 0.2, 0.3]
     diffusion_ql:
       learning_rate: [0.0005, 0.001]
-      batch_size: [8, 16]
-      hidden_dim: [64, 128, 256]
-      diffusion_steps: [4, 6, 8]
-      reward_weight: [0.5, 1.0, 1.5]
+      batch_size: [128]
+      hidden_dim: [64]
+      diffusion_steps: [4]
+      reward_weight: [1.0, 1.5]
       weight_decay: [0.0, 0.0001]
       gamma: [0.97, 0.99]
       tau: [0.005, 0.01]
       q_weight: [0.5, 1.0, 1.5]
       bc_weight: [0.5, 1.0, 1.5]
-    dtql:
-      learning_rate: [0.0005, 0.001]
-      batch_size: [8, 16]
-      hidden_dim: [64, 128, 256]
-      diffusion_steps: [2, 4, 6]
-      reward_weight: [0.5, 1.0, 1.5]
-      weight_decay: [0.0, 0.0001]
-      gamma: [0.97, 0.99]
-      tau: [0.005, 0.01]
-      q_weight: [0.5, 1.0, 1.5]
-      bc_weight: [0.5, 1.0, 1.5]
-      trust_region_weight: [0.25, 0.5, 0.75]
-      trust_noise_std: [0.01, 0.05]
     idql:
       learning_rate: [0.0005, 0.001]
       policy_lr: [0.0005, 0.001]
       critic_lr: [0.0005, 0.001]
       value_lr: [0.0005, 0.001]
-      batch_size: [8, 16]
-      hidden_dim: [64, 128, 256]
-      diffusion_steps: [4, 6, 8]
+      batch_size: [128]
+      hidden_dim: [64]
+      diffusion_steps: [4]
       reward_weight: [0.5, 1.0, 1.5]
       weight_decay: [0.0, 0.0001]
       gamma: [0.97, 0.99]
@@ -148,9 +144,9 @@ search:
       utd_ratio: [1, 2]
 
 rl:
-  n_envs: 16
-  vec_env: subproc
-  vec_env_start_method: fork
+  n_envs: 24
+  vec_env: dummy
+  vec_env_start_method: null
   random_reset_start: true
   min_episode_steps: 252
   sac_share_features_extractor: true
@@ -158,7 +154,7 @@ rl:
 
   sac:
     dry_run_timesteps: 48
-    total_timesteps: 30000
+    total_timesteps: 40000
     learning_rate: 0.0003
     buffer_size: 512
     learning_starts: 4
@@ -182,45 +178,29 @@ rl:
 
   diffusion_ql:
     dry_run_epochs: 8
-    epochs: 160
-    batch_size: 16
+    epochs: 32
+    batch_size: 128
     learning_rate: 0.001
     weight_decay: 0.0
-    hidden_dim: 128
-    diffusion_steps: 6
-    reward_weight: 1.0
-    gamma: 0.99
-    tau: 0.01
-    q_weight: 1.0
-    bc_weight: 1.0
-
-  dtql:
-    dry_run_epochs: 8
-    epochs: 160
-    batch_size: 16
-    learning_rate: 0.001
-    weight_decay: 0.0
-    hidden_dim: 128
+    hidden_dim: 64
     diffusion_steps: 4
     reward_weight: 1.0
     gamma: 0.99
     tau: 0.01
     q_weight: 1.0
     bc_weight: 1.0
-    trust_region_weight: 0.5
-    trust_noise_std: 0.05
 
   idql:
     dry_run_epochs: 8
-    epochs: 160
-    batch_size: 16
+    epochs: 32
+    batch_size: 128
     learning_rate: 0.001
     policy_lr: 0.001
     critic_lr: 0.001
     value_lr: 0.001
     weight_decay: 0.0
-    hidden_dim: 128
-    diffusion_steps: 6
+    hidden_dim: 64
+    diffusion_steps: 4
     reward_weight: 1.0
     gamma: 0.99
     tau: 0.01

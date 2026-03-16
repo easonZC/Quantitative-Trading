@@ -14,6 +14,8 @@ from src.data import read_offline_dataset
 
 from .base import OfflineRLAgent, OfflineRLDataset, Observation, ObservationBatch
 
+_OBS_FEATURE_CLIP_VALUE = 20.0
+
 
 def _resolve_runtime_device(device: str | torch.device | None) -> torch.device:
     if isinstance(device, torch.device):
@@ -45,11 +47,22 @@ class _MaskedObsEncoder(nn.Module):
         self.temporal = temporal
         self.mixer = mixer
         self.output_dim = int((2 * d_model) + macro_dim + w_prev_dim + w_prev_dim)
+        self.output_norm = nn.LayerNorm(self.output_dim)
 
     def forward(self, observations: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        x_adj = observations["x_adj"]
+        x_adj = torch.nan_to_num(
+            observations["x_adj"],
+            nan=0.0,
+            posinf=_OBS_FEATURE_CLIP_VALUE,
+            neginf=-_OBS_FEATURE_CLIP_VALUE,
+        ).clamp(-_OBS_FEATURE_CLIP_VALUE, _OBS_FEATURE_CLIP_VALUE)
         tradeable_mask = observations["tradeable_mask"] > 0.5
-        macro = observations["macro"]
+        macro = torch.nan_to_num(
+            observations["macro"],
+            nan=0.0,
+            posinf=_OBS_FEATURE_CLIP_VALUE,
+            neginf=-_OBS_FEATURE_CLIP_VALUE,
+        ).clamp(-_OBS_FEATURE_CLIP_VALUE, _OBS_FEATURE_CLIP_VALUE)
         w_prev = observations["w_prev"]
         delta_exec = observations["delta_exec"]
 
@@ -58,7 +71,7 @@ class _MaskedObsEncoder(nn.Module):
         h_final = torch.cat([h_stock, h_mixed], dim=-1)
         mask_expanded = tradeable_mask.unsqueeze(-1).to(dtype=h_final.dtype)
         pooled = (h_final * mask_expanded).sum(dim=1) / mask_expanded.sum(dim=1).clamp(min=1.0)
-        return torch.cat([pooled, macro, w_prev, delta_exec], dim=-1)
+        return self.output_norm(torch.cat([pooled, macro, w_prev, delta_exec], dim=-1))
 
 
 class _DiffusionPolicyNetwork(nn.Module):

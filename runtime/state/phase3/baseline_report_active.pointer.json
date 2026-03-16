@@ -1,0 +1,30 @@
+{
+  "schema_version": 2,
+  "pointer_kind": "runtime_state",
+  "canonical_role": "phase3_active_baseline_state",
+  "canonical_layer": "runtime/state/phase3",
+  "canonical_layer_status": "live_runtime_state_with_legacy_compatibility",
+  "updated_at_utc": "2026-03-15T19:35:12.257477+00:00",
+  "canonical_pointer_path": "runtime/state/phase3/baseline_report_active.pointer.json",
+  "canonical_state_path": "runtime/state/phase3/baseline_report_active.json",
+  "future_canonical_state_path": "runtime/state/phase3/baseline_report_active.json",
+  "legacy_compatibility_path": "conf/exec/baseline_report_phase3_active.json",
+  "canonical_state_sha256": "4251200c2bc01713b590ba1fb9dde7357463c1c0d3ffb751132e0e976d28c825",
+  "legacy_compatibility_sha256": "4251200c2bc01713b590ba1fb9dde7357463c1c0d3ffb751132e0e976d28c825",
+  "canonical_state_authoritative": true,
+  "legacy_payload_authoritative": false,
+  "payload_summary": {
+    "generated_at_utc": "2026-03-15T19:35:12.255004+00:00",
+    "manifest_run_id": "20260305-115302",
+    "manifest_model_signature": "phase3_extract_baseline_models",
+    "manifest_run_mode": "REAL",
+    "selected_models_count": 3
+  },
+  "source_lineage": {
+    "source_baseline_report": "baseline_models/baseline_report.json"
+  },
+  "transition_notes": [
+    "runtime/state/phase3/baseline_report_active.json is now the canonical live state file.",
+    "conf/exec/baseline_report_phase3_active.json remains a legacy compatibility copy."
+  ]
+}

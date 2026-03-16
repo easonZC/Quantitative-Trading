@@ -1,8 +1,6 @@
 diffusion_candidates:
   - key: diffusion_q1
     status: implemented
-  - key: dtql
-    status: implemented
   - key: idql
     status: implemented
 

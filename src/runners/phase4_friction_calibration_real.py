@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.train_impl import (
+from src.pipeline.phase4.friction_calibration_real import (
     run_phase4_friction_calibration_real as _run_phase4_friction_calibration_real,
 )
 

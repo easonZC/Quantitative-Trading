@@ -1,0 +1,30 @@
+{
+  "schema_version": 2,
+  "pointer_kind": "promoted_artifact",
+  "canonical_role": "phase4_paper_current",
+  "canonical_layer": "artifacts/promoted",
+  "canonical_layer_status": "canonical_metadata_live_legacy_payloads_retained",
+  "updated_at_utc": "2026-03-15T19:35:12.359246+00:00",
+  "canonical_pointer_path": "artifacts/promoted/phase4_paper/current/pointer_manifest.json",
+  "canonical_report_path": "runs/paper_trading/20260312-182330/phase_b_paper_trading_report.json",
+  "canonical_report_sha256": "24a830ba82a3a79d7ff49c7cdcd50213626181c7d7521fe3af3b45f4994becc9",
+  "canonical_metadata_path": "artifacts/promoted/phase4_paper/current/metadata.json",
+  "legacy_payload_root": "runs/paper_trading/20260312-182330",
+  "legacy_payload_authoritative": true,
+  "payload_summary": {
+    "manifest_run_id": "20260312-182330",
+    "manifest_model_signature": "phase4_phase_b_paper_trading",
+    "manifest_run_mode": "REAL",
+    "selected_track_id": "track_01",
+    "selected_model_id": "diffusion_r1_PatchTST-Attn-EntmaxHard_diffusion_ql"
+  },
+  "source_lineage": {
+    "source_four_track_report": "runs/reports/20260312-025222/track_report.json",
+    "source_friction_report": "runs/friction_calibration/20260312-021636/friction_report.json",
+    "paper_track_report": "runs/paper_trading/20260312-182330/paper_track/track_report.json"
+  },
+  "notes": [
+    "Canonical metadata now lives under artifacts/promoted/phase4_paper/current/.",
+    "The paper bundle remains under runs/paper_trading/ for compatibility."
+  ]
+}

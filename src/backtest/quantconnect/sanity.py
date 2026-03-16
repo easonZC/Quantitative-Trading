@@ -135,7 +135,10 @@ def replay_lean_ledger(
 
         nav_before_trade = float(cash + np.dot(shares, safe_prices))
         current_values = shares * safe_prices
-        target_values = np.asarray(record.w_target[:-1], dtype=np.float64) * nav_before_trade
+        # Replay against the locally executed post-trade weights rather than
+        # the pre-execution target weights so reconciliation follows the
+        # realized local ledger path.
+        target_values = np.asarray(record.w_hard[:-1], dtype=np.float64) * float(record.nav_after_trade)
         delta_values = target_values - current_values
 
         sell_values = np.clip(-delta_values, 0.0, None)
@@ -207,7 +210,7 @@ def replay_lean_ledger(
                 fee_schedule=fee_schedule,
             )
             total_cost = notional + fee
-            if total_cost > cash:
+            if total_cost > cash + 1e-9:
                 continue
 
             shares[idx] += quantity

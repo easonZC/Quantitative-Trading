@@ -88,3 +88,19 @@ def test_macro_normalizer_has_no_future_leakage() -> None:
         normalized.loc[: dates[2]],
         normalized_mutated.loc[: dates[2]],
     )
+
+
+def test_normalizer_clips_extreme_zscores_to_bound() -> None:
+    features = pd.DataFrame(
+        {
+            "adjClose": [1.0, 1.0, 1.0, 100.0],
+            "adjVolume": [100.0, 100.0, 100.0, 1_000_000.0],
+        },
+        index=pd.date_range("2024-01-01", periods=4, freq="D"),
+    )
+
+    normalizer = RollingTSNormalizer(window=3, min_periods=3, eps=1e-12, clip_value=3.0)
+    normalized = normalizer.normalize_ohlcv(features)
+
+    assert float(normalized.iloc[-1]["adjClose"]) == pytest.approx(3.0)
+    assert float(normalized.iloc[-1]["adjVolume"]) == pytest.approx(3.0)

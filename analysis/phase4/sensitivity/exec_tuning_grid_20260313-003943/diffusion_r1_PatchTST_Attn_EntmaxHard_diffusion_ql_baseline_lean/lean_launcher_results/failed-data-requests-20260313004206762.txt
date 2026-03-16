@@ -1,0 +1,9 @@
+/equity/usa/daily/celg.zip
+/equity/usa/daily/utx.zip
+/equity/usa/daily/rtn.zip
+/equity/usa/daily/mon.zip
+/equity/usa/daily/agn.zip
+/equity/usa/daily/hnz.zip
+/equity/usa/daily/bhi.zip
+/equity/usa/daily/avp.zip
+/equity/usa/hour/spy.zip

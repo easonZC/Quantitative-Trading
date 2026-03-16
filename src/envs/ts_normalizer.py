@@ -12,6 +12,7 @@ class RollingTSNormalizer:
     window: int = 60
     min_periods: int | None = None
     eps: float = 1e-8
+    clip_value: float | None = 20.0
 
     def __post_init__(self) -> None:
         if self.window < 1:
@@ -20,6 +21,8 @@ class RollingTSNormalizer:
             raise ValueError("min_periods must be within [1, window]")
         if self.eps <= 0:
             raise ValueError("eps must be > 0")
+        if self.clip_value is not None and self.clip_value <= 0:
+            raise ValueError("clip_value must be > 0 when provided")
 
     def normalize_ohlcv(
         self,
@@ -107,6 +110,9 @@ class RollingTSNormalizer:
 
         normalized = (numeric - rolling_mean) / (rolling_std + self.eps)
         normalized = normalized.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        if self.clip_value is not None:
+            clip_bound = float(self.clip_value)
+            normalized = normalized.clip(lower=-clip_bound, upper=clip_bound)
         normalized = normalized.astype(np.float32)
         return normalized.reindex(features.index)
 
@@ -116,9 +122,15 @@ def normalize_ohlcv_ts(
     window: int = 60,
     min_periods: int | None = None,
     eps: float = 1e-8,
+    clip_value: float | None = 20.0,
     asset_level: int | str | None = None,
 ) -> pd.DataFrame:
-    normalizer = RollingTSNormalizer(window=window, min_periods=min_periods, eps=eps)
+    normalizer = RollingTSNormalizer(
+        window=window,
+        min_periods=min_periods,
+        eps=eps,
+        clip_value=clip_value,
+    )
     return normalizer.normalize_ohlcv(features=features, asset_level=asset_level)
 
 
@@ -127,8 +139,14 @@ def normalize_macro_ts(
     window: int = 60,
     min_periods: int | None = None,
     eps: float = 1e-8,
+    clip_value: float | None = 20.0,
 ) -> pd.DataFrame:
-    normalizer = RollingTSNormalizer(window=window, min_periods=min_periods, eps=eps)
+    normalizer = RollingTSNormalizer(
+        window=window,
+        min_periods=min_periods,
+        eps=eps,
+        clip_value=clip_value,
+    )
     return normalizer.normalize_macro(features=features)
 
 

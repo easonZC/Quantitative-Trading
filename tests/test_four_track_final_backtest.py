@@ -22,6 +22,8 @@ def _build_result(*, model_id: str, sharpe: float, total_return: float, max_draw
         k_live=8,
         band_weight=0.005,
         band_notional=25.0,
+        min_weight=0.0,
+        min_trade_notional=0.0,
         n_days=100,
         total_return=total_return,
         cagr=0.1,

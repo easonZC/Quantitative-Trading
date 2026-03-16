@@ -8,7 +8,7 @@ runner: phase4_four_track_lean_final_real
 seed: 20260304
 
 input:
-  best_models_report: best_models/best_models_report.json
+  best_models_report: artifacts/promoted/phase3_winners/current/pointer_manifest.json
   friction_root: runs/friction_calibration
 
 four_track_final_real:

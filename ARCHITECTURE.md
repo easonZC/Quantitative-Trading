@@ -30,6 +30,18 @@
 > 在你真正开始写模型代码之前，必须检索同目录下的补充手册：`[docs/MODEL_ZOO.md](docs/MODEL_ZOO.md)`。
 > 这份外挂手册包含了本项目所有时序骨干网络 (TCN/Mamba/PatchTST等)、离线RL算法 (CQL/Diffusion-QL) 的 **官方 GitHub 锚点、论文引用、 Canonical 超参默认值以及神经网络模块拆解图**，可以极大防止你出现神经网络的结构级幻觉！
 
+> **📌 当前 companion docs（2026-03-16）**：
+> - `PIPELINE.md`：当前 Phase 2 / 3 / 4 的运行顺序、公开入口与主配置族。
+> - `ARTIFACTS.md` + `docs/CURRENT_CONTRACT.md` + `docs/REPO_GLOSSARY.md`：当前 control-plane、active state、路径语义与目录边界。
+> - `docs/MODEL_ZOO.md` + `docs/ALIGNMENT.md` + `docs/CROSS_ASSET_MIXER.md`：模型 registry、alignment、mixer boundary。
+> - `docs/OPERATOR_RUNBOOK.md` + `docs/PHASE4_CALIBRATION_PLAYBOOK.md`：当前 inspection / audit / retention review / Phase 4 calibration 手册。
+> - `docs/archive/status/README.md` + `docs/archive/repo_cleanup/README.md`：历史迁移理由、override 吸收地图与 cleanup 证据入口。
+
+> **📐 本文档当前角色（2026-03-16）**：
+> - `ARCHITECTURE.md` 优先承载长期稳定的系统原则、研究边界、模块责任与高层 design rationale。
+> - “现在该怎么跑、当前哪些 state/pointer 才是有效控制面、目录名在当前 repo 中分别表示什么”，优先看 `PIPELINE.md`、`ARTIFACTS.md`、`docs/CURRENT_CONTRACT.md`、`docs/REPO_GLOSSARY.md`。
+> - 若 dated override / audit 文档与这些当前 docs 冲突，应优先以当前 docs 为准；archive 主要保留为迁移理由与历史证据。
+
 ---
 
 # Part I: 战略蓝图与边界 (Strategy & Scope)
@@ -70,6 +82,7 @@
      3. **`T10Y2Y`**: 10年期与2年期美国国债的收益率差，是经济周期的强大领先指标。
      4. **`oex_mom_20d`**: OEX 的20日动量，捕捉市场的短期情绪（月度趋势）。
      5. **`oex_mom_60d`**: OEX 的60日动量，捕捉市场的中期情绪（季度趋势）。
+- **【当前代码实现说明，避免误读】**：截至当前主线实现（含 Phase 4 winner 的 diffusion baseline），`macro` 的落地方式是：先在 Env 侧和 OHLCV 一样做 **Rolling TS 标准化**，再以 `obs["macro"]` 的全局向量形式输入网络。`macro` **当前没有** 单独经过 `MLP(x_macro)` 编码，也**没有**在 `Temporal Encoder` / `Cross-Asset Mixer` 内参与联合建模；实际实现是 `x_adj -> Temporal Encoder -> Mixer -> pooled` 之后，再与 `macro, w_prev, delta_exec` 直接拼接做 late concat。本文后续若出现 `MLP(x_macro)`、`h_macro`、`Gate(orig, macro)` 等描述，应理解为**架构设想 / 可选扩展**，不是当前已落地代码路径。
 - **微观衍生特征 (榨取日内/盘外信息)**：日内偏度 `(High-Low)/Open`、隔夜跳空收益 `Open/Close[-1]-1` (反映机构盘外抢筹意愿)、成交量冲击率 (当期Volume/20日均量)。
 - **规模与流动性表征 (OHLCV-Proxy, 强制方案)**：为了在不依赖静态市值标签的前提下感知流动性层级，只能使用利用纯净 OHLCV 序列构造的滚动指标：如 `rolling_mean(close*volume, 60d)` (滚动 60 日美元成交额)、收盘价绝对分位数等。
 
@@ -443,6 +456,7 @@
   - 形式：`h = Enc(concat_inputs)` 或 `h = Enc([x_price || x_volume || x_context])`
   - 解释：先“把数据拼起来”再统一编码，融合发生在特征抽取之前。*不推荐，时序特征容易被宏观标量冲刷。*
 - **Context-Aware Gated Residual Late-Fusion (宏观感知门控残差晚期融合，★★★★★ 极度推荐，主线标准)**
+  - **实现状态注记**：本小节描述的是目标态 / 推荐态拓扑。**当前代码尚未落地 `h_macro = MLP(x_macro)` 与 `MLPGate` 这一路径**。当前实现的 `macro` 是经 Env 侧 Rolling TS 标准化后的全局向量，在 `Temporal Encoder + Mixer + pooling` 之后，与 `macro, w_prev, delta_exec` 直接拼接；因此它属于**简化版 late concat**，不是本文这里描述的 gated late-fusion。
   - **痛点**：若把 Macro 等全局因子在最初拼入（Early-Fusion），或是进入 Mixer 前拼入（Mid-Fusion），宏观张量在截面 (N) 维度上的极度同质性会彻底摧毁并污染所有试图寻找“个股微差”的注意力/Mixer层。图神经网络容易被相同因子直接 Over-smoothing 卷死。
   - **前向传播 (The Holy Trinity Tensor Flow)**：
     1. **主路 (OHLCV 时序本体特征抽取)**：`a = h_stock_orig = TemporalEncoder(x_price_vol)` 
@@ -782,58 +796,74 @@
 
 ```text
 project_root/
-  ARCHITECTURE.md        # [推荐] 战略宪法、数学模型与架构总纲
-  TODO.md                # [推荐] 核心开发任务路线图与 Agent 阶段性 Checklist
-  AGENT_STATE.md         # [推荐] Agent 的进度断点、短期任务栈与状态日志
-  docs/                  # 文档与研究笔记（各模块开发指南/口径宪法）
-    LEAN_GUIDE.md        # LEAN 执行/仿真/实盘口径（Phase 4 必读）
-    MODEL_ZOO.md         # 模型清单与 Optuna 调参靶点（Phase 3 必读）
-    CROSS_ASSET_MIXER.md # 截面 Mixer 与 mask 契约（必读）
-    CODEX_AUTOPILOT_RUNBOOK.md # Codex 无人值守：Context Pack + Loop + Stop/Kill switch
-  conf/                  # Hydra/OmegaConf 配置簇
-    data/                # 数据集路径、标准化窗口、价格提取口径
-    env/                 # 交易成本、滑点模型、环境交互
-    model/               # Backbone (TCN/Mamba) 与 Head 配置
-    train/               # 训练策略、RL 算法超参、Checkpoint 判定规则
-    bt/                  # 本地回放引擎与输出报告
-    exec/                # QuantConnect/Live 部署参数
-  data/                  # [已就绪] 离线预处理完毕的所有底层资产数据
-    base/                # S&P 100 基础成分股与 OHLCV (adj/raw)
-    features/            # 宏观特征与衍生特征 (macro)
-    benchmark/           # ^OEX 与 OEF 交易可达基准
-    lean/Data/equity/usa/factor_files/ # LEAN 专用的拆股/分红因子
-    backups/             # 归档数据
-  best_models/           # [手动落库] 全周期表现最优的模型权重 (.pth)，供 LEAN 实盘直接挂载调用
-  baseline_models/       # [阶段归档] 18组初筛架构基座存放处 (未经过终极超参微调的原始最强兵器库)
+  ARCHITECTURE.md        # 战略宪法、数学口径、工程架构约束
+  README.md              # 新工程师入口
+  PIPELINE.md            # 当前 Phase 2/3/4 运行手册
+  ARTIFACTS.md           # 当前 canonical metadata / legacy payload 说明
+  docs/                  # 设计文档、运行手册、审计归档
+    LEAN_GUIDE.md
+    LIVE_STATE_GIT_POLICY.md
+    archive/status/
+  conf/                  # 当前主配置入口仍集中在 conf/train/
+    data/                # 活跃：数据路径 / 价格口径 / 数据版本配置
+    env/                 # 活跃：环境与执行时序配置
+    model/               # 活跃：模型族与对齐注册配置
+    train/               # 真实运行使用的 phase2 / phase3 / phase4 config
+    exec/                # 兼容层与执行桥接配置
+  data/                  # 已预处理的 S&P 100 / benchmark / LEAN 数据资产
+  baseline_models/       # Phase 2 promoted baselines 的兼容 payload 根
+  best_models/           # Phase 3 promoted winners 的兼容 payload 根
+  artifacts/
+    promoted/            # 当前 canonical promoted metadata / pointer 层
+      CURRENT_PROMOTED.json
+      CURRENT_POINTERS.json
+      phase2_baselines/current/
+      phase3_winners/current/
+      phase4_locked/current/
+      phase4_paper/current/
+      phase4_production/current/
+  runtime/
+    state/phase3/        # 当前 canonical Phase 3 live state
+    logs/active/         # 当前小型运行日志、pid、logpath 等活动日志根
+    logs/maintenance/    # 小型维护日志与清理审计输出
+  experiments/
+    phase2/              # Phase-level current index + lightweight lineage
+    phase3/
+    phase4/
+  runs/                  # 大型 legacy payload / 报告 bundle / 历史运行结果
+    matrix/
+    auto_iteration/
+    final_optuna/
+    friction_calibration/
+    reports/
+    paper_trading/
+    sensitivity/
+    analysis/
   src/
-    envs/                # S&P 100 核心强化学习环境 (EOD/INTRADAY)
-    models/              # 神经网络架构基类与组件
-      encoders/          # Temporal Encoders (TCN/Mamba/PatchTST)
-      mixers/            # Cross-Asset Mixers (DeepSets/Attention)
-      heads/             # Policy/Value Heads (Gated-Residual/Late-Fusion)
-      fusion/            # 门控残差与晚期融合中间逻辑层
-    rl_agents/           # SAC, PPO, Diffusion-QL 等优化器与经验池
-    backtest/            # 本地向量化回测与 QuantConnect 桥接
-    utils/               # 日志、多线程、监控工具
-  tools/                 # 自动化工具（Context Pack / Agent Loop）
-    make_context_pack.sh # 生成最小上下文包（避免上下文爆炸）
-    run_agent_loop.sh    # 无人值守迭代循环（含 STOP kill switch）
-  scripts/               # 入口节点 (run_train.py, run_bt.py)
-    codex_autopush.sh    # Codex 改代码→pytest→commit→push
-  tests/                 # [推荐] 单元测试 (TDD 基座)
-  runs/                  # 运行时日志输出与自动化实验工作区
-    history/             # [分类存放] 存放所有过往运行的历史
-      <run_id>/          # [核心] 单次实验/迭代的独立快照目录 (如 20260228-213044/)
-        manifest.json    # 环境指纹与超参配置清单
-        codex.log        # Agent 执行轨迹与推理日志
-        checkpoints/     # 属于本次 run 的模型权重存储器 (Best & Periodic)
-    loop_sessions/       # 外层守护进程 (run_agent_loop) 多次运行按 Session 分组存放的追踪日志
-    _last_*.log          # 最新系统级快照 (如 _last_pytest.log)
+    train.py             # 当前唯一公开 Python 入口
+    train_impl.py        # 仍在役的历史兼容层 / 大型实现面
+    runners/             # 稳定 runner 名称到具体 pipeline 的适配层
+    pipeline/
+      common/            # 跨阶段共享流程与协议
+      phase2/            # matrix / baseline promotion
+      phase3/            # auto_iteration / final_optuna + canonical helpers
+      phase4/            # LEAN sanity / friction / locked final / paper / production
+    envs/
+    models/
+    rl_agents/
+  scripts/
+    pipeline/            # 当前推荐的 pipeline 类脚本落点
+    maintenance/         # 审计、状态刷新、监控类脚本
+    experiments/         # 一次性分析 / 对照实验脚本
+    legacy/              # 兼容性恢复脚本
+  tools/
+    run_agent_loop.sh
+  tests/
 ```
 
 ### 10.1 Config 设置规范（必须）
 - 配置系统：统一使用 `Hydra/OmegaConf`（或等价分层配置系统）。
-- 配置分层：`base -> data/env/model/train/bt/exec -> experiment override`。
+- 配置分层：`base -> data/env/model/train/exec -> experiment override`。
 - 配置拆分原则：
   - `conf/data/`：数据集路径、交易日历、Universe 映射、标准化属性、价格口径。
     - 价格口径必选：`price_mode_train`（阶段 A/B 均 `adjusted`）。
@@ -858,7 +888,36 @@ project_root/
   - 阶段B 参考配置：`price_mode_train=adjusted` 且 `price_mode_bt=raw` 且 `price_mode_exec=raw`
   - 关键字段缺失（如 `transaction_cost_bps`）推荐终止启动
 
-### 10.2 OOP 模块化与代码规范
+### 10.2 当前代码架构与职责边界（2026-03-14）
+- **公开入口已收敛**：`src/train.py` 只负责解析配置、解析 `runner` 名称、调度到 `src/runners/*.py`；外部调用不应再绕过它去直接拼接旧入口。
+- **`src/runners/` 是稳定适配层**：这里保持 `runner` 名称稳定，避免 `conf/train/*.yaml` 直接依赖深层实现路径；当前 Phase 2/3/4 真正运行的入口均已挂到该层。
+- **`src/train_impl.py` 仍是兼容层，不再是唯一主干**：历史单体实现仍保留大量 helper、旧 runner 和兼容导出；新逻辑优先落到 `src/pipeline/phase*/`，只在需要兼容旧调用面时回流到 `train_impl`。
+- **Phase 3 已经进入“编排器 + helper/payload/types”结构**：
+  - `src/pipeline/phase3/auto_iteration.py` 与 `src/pipeline/phase3/final_optuna.py` 负责主流程编排。
+  - `src/pipeline/phase3/types.py`、`trial_state_helpers.py`、`final_optuna_state_helpers.py`、`final_optuna_payload_helpers.py`、`final_optuna_failure_helpers.py` 承担稳定协议与重复逻辑。
+  - `promotion_helpers.py`、`runtime_payloads.py`、`report_payloads.py` 等模块负责 promotion / runtime / report 侧边界。
+- **Phase 4 已经进入“多 runner + 多 payload/helper 模块”结构**：
+  - 真实运行主线是 `lean_sanity_real.py`、`friction_calibration_real.py`、`four_track_final_real.py`、`paper_trading.py`、`production_report_real.py`。
+  - `paper_trading.py` 现在同时承接 paper-specific 的 profile 解析、price/execution 校验与 report payload 组装，避免把同一条 paper 流程再拆成多份碎文件。
+  - `facade.py` 保留共享桥接逻辑，但不应继续无限膨胀成新的单体。
+  - `paths.py`、`reporting.py`、`tracking_payloads.py`、`production_payloads.py`、`four_track_payloads.py` 等模块承担路径解析、图表/报表、tracking 和产物封装。
+- **控制面与 payload 面必须分层理解**：
+  - canonical 控制面是 `artifacts/promoted/`、`runtime/state/phase3/`、`experiments/phase*/CURRENT.json`
+  - legacy 但仍权威的大 payload 根是 `baseline_models/`、`best_models/`、`runs/...`
+- **兼容层要集中，而不是散落**：历史 `src.pipeline.phase23_*` / `src.pipeline.phase4_*` 平铺导入面应由 `src/pipeline/__init__.py` 统一承接；不要继续新增一堆单文件 wrapper 去制造目录噪音。
+- **顶层 `scripts/` 已按用途分组**：`scripts/pipeline/`、`scripts/maintenance/`、`scripts/experiments/` 是当前维护中的实现落点；`scripts/legacy/` 保留历史/manual wrapper。旧的顶层同名兼容脚本已基本退休，新调用不应再依赖它们。
+- **同名目录必须按“职责”而不是按字面理解**：
+  - `experiments/` 是 repo-tracked 的 phase index / run metadata 根，不是实验脚本目录。
+  - `scripts/experiments/` 才是一性一议的实验与分析驱动脚本。
+  - `src/pipeline/` 是可复用的 Python pipeline 库代码；`scripts/pipeline/` 是操作入口与调度壳。
+  - `runs/` 是大型结果 payload 根，不是源代码也不是当前 canonical metadata 根。
+- **不要把 `src/runtime/...` 或 `src/analysis/...` 当成当前真实输出根**：当前活跃的 runtime / analysis 语义目录在仓库顶层，而不是 `src/` 下的镜像空目录。
+- **目录活性要区分“活跃 / 历史兼容 / 半迁移”**：
+  - `analysis/phase4/` 是新分析输出的目标根，但历史分析仍保留在 `runs/analysis/` 与 `runs/sensitivity/`。
+  - `runtime/logs/active/` 与 `runtime/logs/maintenance/` 是当前推荐的小型日志根。
+  - `runs/logs/`、`runs/launcher_logs/` 与根目录 `logs/` 仍然存在，但它们属于历史/兼容日志区，不是当前 canonical runtime log 根。
+
+### 10.3 OOP 模块化与代码规范
 - 目标：**保障组件稳定性与维度对齐，模型可插拔、融合可组合、训练/回测可复用**
 - 核心接口要求（遵循三位一体 Gated Residual Late-Fusion 架构）：
   - `BaseTemporalEncoder(nn.Module)`：`def forward(self, x: Tensor[B, N_max, L, F]) -> Tensor[B, N_max, D_stock]`
@@ -866,7 +925,8 @@ project_root/
   - `BaseCrossAssetMixer(nn.Module)`：`def forward(self, h_in: Tensor[B, N_max, D_stock], mask: Tensor[B, N_max]) -> Tensor[B, N_max, D_mixed]`
     - **职能**：截面横向比较（Relation）。需严格对有效 token 执行 `mask_fill`。
   - `BasePolicyHead(nn.Module)`：`def forward(self, h_final: Tensor[B, N_max, D_all], w_prev: Tensor[B, N_max+1]) -> Tensor[B, N_max+1]`
-    - **维度说明**：`h_final` 是 `[LN(h_stock_orig), LN(b_prime), LN(h_macro_exp)]` 的拼接，总特征维度 $D_{all} = D_{stock} + D_{stock\_projected} + D_{macro}$。
+    - **维度说明（架构设想）**：`h_final` 是 `[LN(h_stock_orig), LN(b_prime), LN(h_macro_exp)]` 的拼接，总特征维度 $D_{all} = D_{stock} + D_{stock\_projected} + D_{macro}$。
+    - **当前实现补充**：现代码中的主线 diffusion / SAC 特征提取器并未显式构造 `h_macro = MLP(x_macro)` 或 `h_macro_exp`。当前做法是先得到股票侧 `pooled` 表示，再直接 `concat([pooled, macro, w_prev, delta_exec])` 作为下游策略 / critic 输入。
     - **物理状态挂接**：`w_prev` **必须强制来自于 `w_hard`**（由 Ledger 组件在前一期 `env.step` 时生成的真实账本权重）。
   - **【维度处理：Cash Logit】**：Backbone 输出通常覆盖股票通道（N_max 维）。PolicyHead 需额外输出充当 cash logit 的维度，并与股票 logits 拼接成最终张量 `logits ∈ R^{B×(N_max+1)}`：
     - **状态依赖考虑**：现金分配权重建议通过输入特征（如 Macro Context）动态计算。尽量避免使用纯静态参数。
@@ -890,6 +950,21 @@ project_root/
   - 明确类型标注（`typing`），公开方法写 docstring
   - 命名遵循统一风格（模块名短、类名语义明确、避免缩写滥用）
   - 建议关键路径保持可追踪日志（数据版本、模型签名、训练状态、回测配置）
+
+### 10.4 当前活跃产物链与状态层（2026-03-14）
+- **Phase 2 当前链路**：`runs/matrix/20260305-084346/` -> `baseline_models/baseline_report.json` -> `artifacts/promoted/phase2_baselines/current/pointer_manifest.json` -> `runtime/state/phase3/baseline_report_active.pointer.json`。
+- **Phase 3 当前链路**：`runs/auto_iteration/20260308-120421/` -> `runs/final_optuna/20260311-040209/` -> `best_models/best_models_report.json` -> `artifacts/promoted/phase3_winners/current/pointer_manifest.json`。
+- **Phase 4 当前链路**：
+  - friction calibration：`runs/friction_calibration/20260312-021636/friction_report.json`
+  - locked blind-window final：`runs/reports/20260312-025222/track_report.json` + `FINAL_LOCK.json`
+  - paper continuation：`runs/paper_trading/20260312-182330/phase_b_paper_trading_report.json`
+  - production bundle：`runs/reports/20260312-033116/production_report.json`
+  - canonical promoted metadata：`artifacts/promoted/phase4_locked/current/pointer_manifest.json`、`artifacts/promoted/phase4_paper/current/pointer_manifest.json`、`artifacts/promoted/phase4_production/current/pointer_manifest.json`
+- **当前 contract 约束**：
+  - promoted metadata / pointer 应优先使用 repo-relative 路径与 SHA 校验。
+  - `artifacts/promoted/CURRENT_POINTERS.json` 与 `runtime/state/phase3/CURRENT_POINTERS.json` 是 pointer 汇总索引层，不是大型 payload 根。
+  - 报告 bundle 仍允许保留绝对路径来源字段以兼容历史流程，但这不是长期理想状态。
+  - Phase 4 的高优先级工作是保证 `best_models` -> `phase4_locked` -> `phase4_paper` -> `phase4_production` 这条链能被稳定审计，而不是继续做广泛的 Phase 3 结构洁癖式拆分。
 
 ---
 
@@ -965,56 +1040,50 @@ project_root/
 > **Agent 构建指南**：每次开启新会话，请去读取 `TODO.md` 获取当前进度，按顺位执行下一个状态为 `[ ]` 的任务。完成后将其改为 `[x]`。写完一个核心文件建议配套跑通即可，切忌发散写过度边缘用例。
 
 ### Phase 0: 基础设施搭建 (Scaffolding & Init)
-- [ ] **0.1 目录结构与 Git**：根据第 10 节在 `project_root` 一次性建立所有的 `src/`, `conf/`, `tests/`, `runs/` 目录树。立即执行 `git init` 并做 Initial Commit。**【Git 纪律】**：服务器已配好免密环境，Agent 若需提交代码，直接执行最极简的 `git add .`, `git commit -m "..."`，然后 `git push`（或 `git push -u origin branch`）即可，**绝对不要**试图去配置仓库地址、密码或 token。
-- [ ] **0.2 依赖与环境梳理**：建立 `requirements.txt` (包含 `gymnasium`, `stable-baselines3` 或 `tianshou`, `torch`, `hydra-core`, `pandas`, `entmax` 等)，并安装验证环境。
-- [ ] **0.3 状态注册**：在根目录创建第一份 `AGENT_STATE.md`，写明“当前进入 Phase 1”。
+- **已完成且不再是当前主战场**：仓库、依赖环境、数据资产与基础文档体系均已存在；后续工作不应再把重心放在“从零搭脚手架”。
 
 ### Phase 1: 环境底座搭建 (Env & Normalization)
-> **阶段纪律**：建议先基于现有数据搭建环境并进行校验。
-- [ ] **1.1 PIT 成分解析与掩码生成**：直接读取已有的 `data/base/sp100_constituents_history.parquet` 等表，构建 `availability_mask`，并配合历史行情生成实时的 `data_valid_mask` 与 `min_history_mask`。
-- [ ] **1.2 特征转换器 (TS Normalizer)**：在 `src/envs/` 下实现 rolling TS-only 标准化算子。不仅要对长窗口的 OHLCV 序列特征进行时序 z-score 标准化，**对 `merged_macro_features.parquet` 里的宏观等低秩特征也必须一并执行 Rolling TS 标准化**，以保持特征动量标度统一。建议配套测试确保时序数据无泄漏。
-- [ ] **1.3 核心 Gymnasium Env 组装**：继承 `gymnasium.Env`。读取本地 `data/` 目录；根据传入的 `execution_mode` (EOD / INTRADAY / PSEUDO_MOC_FRACTIONAL) 组织 `obs` 数据；实现账本逻辑 `NAV_t` (考虑碎股摩擦与实盘手续费)；输出标准的交互元组。
+- **已完成基础闭环**：PIT universe、标准化、Env、账本法与 reward 主口径都已经进入在役代码，不再需要把本阶段描述成待开始任务。
 
 ### Phase 2: 模型库与首轮贯通 (MVP & Baseline 3x3x2)
-> **阶段纪律**：本期侧重前向和反向计算的对齐。
-- [ ] **2.1 基础模型类编写**：根据维度协议，在 `src/models/` 写出 `BaseTemporalEncoder`, `BaseCrossAssetMixer`, `BasePolicyHead`。记得 `N+1` Cash token 的拼接。
-- [ ] **2.2 环境与大模型打通 Sanity Check (C1)**：跑一个随机体征的 Dummy Agent 或者 `TCN + SAC`，从头到尾完成一次 `env.step` 更新循环，确认无 `Shape mismatch` 并能打印 loss。
-- [ ] **2.3 BC 预训练 (行为克隆)**：切入 MSE loss，用 `1/N` 等权基准拟合网络输出，让模型预热。
-- [ ] **2.4 执行 18 组矩阵对比实验 (Matrix Run)**：循环执行定义好的 18 组骨干变体（3x3x2），将 checkpoint 规则设为验证集 `val_sharpe`。**【参数筛查建议】**：针对直接影响资源分配基调的 `logit_scale` 和 `cash_scale`，建议开放极简的离散粗筛（如 `[1.0, 5.0, 15.0]`），以获取各基线的可用性评估。
+- **当前轮次已完成**：
+  - matrix screening 已完成，当前源 run 为 `runs/matrix/20260305-084346/`
+  - baseline promotion 已完成，当前 payload 为 `baseline_models/baseline_report.json`
+  - canonical metadata 已写入 `artifacts/promoted/phase2_baselines/current/pointer_manifest.json`
+  - Phase 3 active bridge 已写入 `runtime/state/phase3/baseline_report_active.pointer.json`
+- **当前有效规则**：
+  - REAL 模式的 Phase 2 不再按旧版全笛卡尔积执行，当前 contract 是 two-stage reduction（默认 `9 + 18 = 27` trials）。
+  - Phase 2 / Phase 3 的 `K_train` 当前锁定为 `15`；历史更大 `topk` 只保留给 smoke / 对照。
 
 ### Phase 3: 优胜劣汰与大超参时代 (Top-N & Optuna)
-- [ ] **3.1 提取冠军大基座**：结合 Val 表现筛掉严重回撤与换手异常项，从 Phase 2 跑完的 18 组大矩阵（**请牢记：这18组在前向阶段本就是统一挂载了 SAC 等基础 RL 算出收益的完整端到端管线**）中，提取各架构分类下的 Top 权重（例如最好的一组 TCN-SAC，最好的一组 Mamba-SAC 等）。
-- [ ] **3.2 自驱型循环迭代 (Structural Auto-Iteration) 【重要】**：
-  - Agent 绝不能认为“把前端 Backbone 连上基础 SAC 跑出了正收益”任务就结束了！针对提取出的 Top 架构，必须建立一轮**榨干模型上限的自驱迭代循环**：
-    1. **前端表征与截面交互 超参进化**：主动开启 Optuna (或网格) 扫视该拔尖架构特有的拓扑参数（如 PatchTST 的 patch_size 及 DeepSets 的层数等）。**【必读】**：Agent 在设置 Optuna 此处边界时，必须强行参照 `[docs/MODEL_ZOO.md](docs/MODEL_ZOO.md)` 中 `🔥 自动迭代指南` 的 **第1部分(Backbones)** 与 **第2部分(Mixers)**，切忌按默认经验瞎搜导致 OOM。
-    2. **RL 决策端高级融合试验 (Plug-and-play RL)**：将上一步“结构调配到最强”的前端骨干固定住，**尝试卸下基础的 SAC**。所有的 RL 算法在系统中必须被设计为标准的统一接口，从而允许前端无缝对接更强、更稳的高阶 RL 算法（如 PPO，或者引入 Diffusion-QL 等离线强化混合架构）。**【偏好警示】**：用户对 Diffusion 这类高阶生成式 RL 有强烈的好奇与偏好，必须重点尝试。观察能否在同样的前端下取得代差级的回撤幅度缩减。
-  - **停止条件**：此自驱循环执行直至在验证集**跑出候选的最强 Top-2 扩散类基座与 Top-2 其他类基座，合共 4 个终极架构兵器**，用于向下一步的全面联调输送名额。
-  - **【第一阶段脱水 (Baseline Archiving)】**：在挑出 18 组基础模型的第一轮对决后，Agent **必须首先将这 18 个不同组合在其 `runs/history/` 沙盒中的 `Best_Model.pth`，分别重命名并集中归档到项目根目录的 `baseline_models/` 目录下**（例如 `baseline_models/TCN_DeepSets_SAC_base.pth`）。这保证了所有的核心架构即使落选四强，也依然保存在了随时可复用调用库里，供人类未来做残差化集成 (Ensemble) 或消融对比实验。
-- [ ] **3.3 终极炼丹：执行映射与双轨超参微调 (Final Optuna Tuning)**：
-  - **【多轨测试纪律 (Top-2 vs Top-2)】**：为了在实盘回测中提供最硬核和充分的对比，Agent **必须**执行以下提取逻辑，组成最终的 4 强阵容：
-    - 从历史池中提取 **Top 2** 的 `Encoder + Cross Asset Mixer + Diffusion-based RL` 架构模型。
-    - 从历史池中提取 **Top 2** 的其他非 Diffusion 架构模型（例如综合表现最好的 `TCN+PPO` 或 `Mamba+SAC` 等）。
-    - **这 4 个模型将同时进入最终的 Optuna 炼丹炉**。
-  - 在 `conf/train/` 打开细粒度搜索空间。**【必读】**：这最后一次炼丹是真正的**全栈联合微调**，既不能漏掉前端结构，也不能漏掉后端执行。Agent 必须参照 `[docs/MODEL_ZOO.md](docs/MODEL_ZOO.md)` 中 `🔥 自动迭代指南` 的**全部 4 个维度 (1.Backbone, 2.Mixer, 3.Mapping, 4.RL Agent)**。对入围的 4 个模型进行包括但不限于 `patch_len`, `mixer_layers`, `logit_scale`, `entmax_alpha`, `learning_rate` 的致命微调，占用大算力跑全窗口交叉验证 (Expanding Window Validation)，产出各自终审的实盘参数。
-  - **【权重固化与归档 (Model Promotion)】**：经过全栈联合微调得出最优状态后，Agent **必须负责**将这 4 个最终优胜模型在 `runs/history/<run_id>/checkpoints/best/` 下生成的终极 `Best_Model.pth` 文件，提取并**带描述性重命名后复制**到项目根目录的 `best_models/` 文件夹下（例如命名为 `best_models/TCN_Mixer_PPO_final.pth`），作为后续 Phase 4 实盘与回测的唯一官方物理调用库。
+- **当前轮次已完成**：
+  - structural auto-iteration 已完成，当前源 run 为 `runs/auto_iteration/20260308-120421/`
+  - final Optuna tuning 已完成，当前源 run 为 `runs/final_optuna/20260311-040209/`
+  - promoted winners 当前 payload 为 `best_models/best_models_report.json`
+  - canonical metadata 已写入 `artifacts/promoted/phase3_winners/current/pointer_manifest.json`
+- **当前策略调整**：
+  - 当前候选算法 roster 以 `conf/exec/rl_candidates.yaml` 为单一来源；当前 Phase 3 准入规则以 `conf/model_alignment.yaml` 与 `docs/ALIGNMENT.md` 为准。
+  - `scale_probe` / pinned-scale / final Optuna 的高层 contract 已收敛，不再建议回到 dated override 文档里继续追加新运行规则。
+  - 继续做 Phase 3 helper / alias 清理的收益已经明显下降。
+  - 后续只接受两类 Phase 3 改动：直接降低真实行为风险的 bug fix，或者直接支撑 Phase 4 验证/审计的 contract 收敛。
 
 ### Phase 4: LEAN 部署与实盘对账 (Deployment & Live Prep)
 > **执行指南**：在启动本阶段代码编写前，请参考补充文档（如 `docs/LEAN_GUIDE.md`），理解 MOC 和 PSEUDO_MOC_FRACTIONAL 双轨制的 API 落盘细则后方可动工。
-- [ ] **4.1 本地与 LEAN 深度对账 (Sanity Check)**：
-  - 将上一步定稿的部分推演结果灌入 `QuantConnect LEAN`，验证纯本地环境与 LEAN 官方账本的跟踪误差（目标 < 10%）。
-- [ ] **4.2 物理摩擦参数标定 (`K_live` 与 `rebalance_band`)**：
-  - **警告：必须在 2024 年之前的 Val 验证集上切出一段区间进行标定，严禁在 2024-2026 Test 期间做物理系数预先拟合！**
-  - Agent 必须编写或配置 LEAN 算法逻辑，去显式加载存放于 `best_models/` 目录下的这些终极权重文件，挂载最优架构模型进入 LEAN 进行这段特定 Val 验证集区间的回放。
-  - 通过测试不同的截断水平（如 `K ∈ {8, 10, 12, 15, 18}`）与不同面值挡位，权衡日均订单数、换手率与执行失败率。在总收益符合预期的前提下，确定能带来合理订单并发及摩擦损耗的物理参数组合。
-- [ ] **4.3 四轨矩阵 LEAN 终极回测**：
-  - 取出那 4 个最强的架构模型（含已锁定的模型超参和 4.2 中确定的全局物理摩擦参数 `K_live` 等），**第一次也是唯一一次跑完 2024-01-01 到 2026-02-20 的大后期盲区**。
-  - 出具四份完整的 LEAN 回测战报并存入 `runs/reports/`，进行最终验收对比评价。各凭本事，死后算账，严禁看到结果后再折返修改参数重新测本区间。
-- [ ] **4.4 切入实盘模拟模式 (Phase B)**：
-  - 修改配置表 `price_mode_bt = raw`，引入真实 Corporate Actions（分红、Split）。
-  - 执行模式切为 `INTRADAY / PSEUDO_MOC_FRACTIONAL` 碎股指令，在模拟盘开启挂机测试。
-- [ ] **4.5 投产报告提取 (Production Report Extraction)**：
-  - 解析 LEAN 引擎输出的 JSON 结果。
-  - 将核心收益率曲线（Equity Curve）、各时期基准对比走势图、以及包含换手摩擦损失的完整 Metric 报表打印并保存至 `runs/reports/` 目录下交付审阅。
+- **当前轮次已完成**：
+  - LEAN sanity：历史 real report 已落在 `runs/reports/*/lean_sanity_real_report.json`
+  - friction calibration：`runs/friction_calibration/20260312-021636/friction_report.json`
+  - locked blind-window final：`runs/reports/20260312-025222/track_report.json`
+  - paper continuation：`runs/paper_trading/20260312-182330/phase_b_paper_trading_report.json`
+  - production bundle：`runs/reports/20260312-033116/production_report.json`
+  - promoted metadata：`artifacts/promoted/phase4_locked/current/pointer_manifest.json`、`artifacts/promoted/phase4_paper/current/pointer_manifest.json`、`artifacts/promoted/phase4_production/current/pointer_manifest.json`
+- **当前有效规则**：
+  - Phase 4 不训练 policy；当前真实工作是 LEAN sanity、friction calibration、locked final、paper、production 这条验证链。
+  - friction calibration 当前实现选择的是全局 `best_candidate`，不是每模型一套参数；若要改成 per-model best，应作为明确 contract 变更处理。
+- **当前最重要的下一步，不是再拆代码，而是做 contract verification**：
+  1. 审计 `best_models` -> `phase4_locked` -> `phase4_paper` -> `phase4_production` 的 promoted 链是否持续一致、文件存在、SHA 对齐、来源链不断。
+  2. 校验 production report 的 benchmark 口径。当前实物产物里 `benchmark_source = "lean_ledger_strategy"`，且 `benchmark_total_return == total_return`，需要确认这是占位逻辑还是真实设计。
+  3. 校验并收敛 LEAN tracking error。当前 locked winner 的 `tracking_error_pct = 11.749389%`，已高于 10% warning 阈值，应当优先查清来源。
+  4. 在完成上述 contract 化之前，停止大范围 Phase 3 结构清洁式重构。
 
 ---
 
@@ -1031,9 +1100,9 @@ project_root/
 - 回测采用本地+LEAN 双轨，Test 阶段以 LEAN 为主；阶段B 的 LEAN/paper 结果作为实盘前主验收口径。
 - 交易成本采用 moomoo 美股费率口径（含监管费时点规则）并保留滑点/费率情景压力测试。
 - 回测期改为占位符，方便按后续计划灵活填写。
-- 工程目录与命名已与顶级 Python 工程对齐，强制接入 `tests/` 与 `AGENT_STATE.md`。
-- 新增配置分层机制，已将硬核定榜法则（`checkpoint_metric = val_sharpe`）注入验证层，降低由 RL Loss 早停带来的不稳定性。
-- 确立自动化纪律：要求 Agent 执行时配合 Git 自动提交版本胶囊（Commit Capsule），提升自动化迭代程度。
+- 当前公共入口已经收敛为 `src/train.py` -> `src/runners/*` -> `src/pipeline/phase{2,3,4}/*`，`src/train_impl.py` 继续保留兼容层职责。
+- 当前 canonical 控制面已经收敛为 `artifacts/promoted/`、`runtime/state/phase3/`、`experiments/phase*/CURRENT.json`；`baseline_models/`、`best_models/`、`runs/...` 仍是大 payload 的在役载体。
+- 当前工程收益最高的方向已经从“继续拆 Phase 3 helper”转向“Phase 4 真实链路验真、基准口径校准、LEAN tracking error 收敛”。
 
 ### 15.1 架构系统级验收清单 (Architecture Acceptance Checklist)
 - [ ] `execution_mode` (EOD vs 15:45) 可无缝切换且 **Env 接口/账本状态变量定义高度不变**（即 `obs / context / w_prev / reward / ledger API` 一致化）；EOD 与 INTRADAY 允许各自使用截然不同的交易时间轴与价格源（如 15:55-15:59 execution sequence），但代码架构必须提供严密单测以证明绝不泄漏 `16:00` 收盘价未来信息。
