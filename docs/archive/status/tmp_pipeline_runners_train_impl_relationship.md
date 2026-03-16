@@ -1,3 +1,13 @@
+# Pipeline / Runners / train_impl Relationship Note
+
+Date: `undated cleanup note`
+
+> Historical-only note:
+> - this file is an informal cleanup-time reasoning note
+> - it is preserved for rationale, not as the current architectural contract
+> - for the active interpretation, start from `ARCHITECTURE.md`, `PIPELINE.md`,
+>   `docs/CURRENT_CONTRACT.md`, and `docs/archive/status/README.md`
+
 现在这三层的关系，直说就是：
 
 **1. `src/runners/` 是薄入口层**

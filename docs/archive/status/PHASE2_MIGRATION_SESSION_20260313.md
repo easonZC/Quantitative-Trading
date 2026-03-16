@@ -1,3 +1,13 @@
+# Phase 2 Migration Session
+
+Date: `2026-03-13`
+
+> Historical-only note:
+> - 这是清理窗口中的一次会话记录
+> - 不应把这份文件当成当前 repo contract、当前待办或当前入口说明
+> - 如需看当前有效规则，优先读 `README.md`、`PIPELINE.md`、`ARTIFACTS.md`、
+>   `docs/CURRENT_CONTRACT.md` 和 `docs/archive/status/README.md`
+
 先做了 push。
 
 - 新分支：`migration/phase2-orchestration-20260313`

@@ -2,6 +2,12 @@
 
 Date: `2026-03-14`
 
+> Historical-only note:
+> - this file is a point-in-time cleanup snapshot
+> - do not treat it as the current repo contract or current task list
+> - for active guidance, start from `README.md`, `PIPELINE.md`, `ARTIFACTS.md`,
+>   `docs/CURRENT_CONTRACT.md`, and `docs/archive/status/README.md`
+
 This file is the current high-level status snapshot for the repository.
 
 It is intended to answer two questions:
