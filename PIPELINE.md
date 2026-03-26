@@ -83,6 +83,7 @@ Public runner names remain stable and are resolved by `src/train.py` via `src/ru
 | Phase 4 locked final | `phase4_four_track_lean_final_real` / `conf/train/phase4_four_track_lean_final_real.yaml` | run the locked blind-window final and write `FINAL_LOCK.json` | `runs/reports/<run_id>/track_report.json` |
 | Phase 4 paper | `phase_b_paper_trading` / `conf/train/phase_b_paper_trading.yaml` | continue the locked winner into paper-style replay | `runs/paper_trading/<run_id>/phase_b_paper_trading_report.json` |
 | Phase 4 production report | `phase4_production_report_real` / `conf/train/phase4_production_report_real.yaml` | generate the final production-facing report bundle | `runs/reports/<run_id>/production_report.json` |
+| Phase 4 external benchmark report | `phase4_external_benchmark_report_real` / `conf/train/phase4_external_benchmark_report_real.yaml` | generate the formal external `^OEX` / `OEF` comparison bundle | `runs/reports/<run_id>/external_benchmark_report.json` |
 
 Operational reading rule:
 
@@ -106,6 +107,7 @@ Prefer these configs unless the task is explicitly about recovery or historical 
   - `conf/train/phase4_four_track_lean_final_real.yaml`
   - `conf/train/phase_b_paper_trading.yaml`
   - `conf/train/phase4_production_report_real.yaml`
+  - `conf/train/phase4_external_benchmark_report_real.yaml`
 
 Special-purpose operational release variants live under:
 

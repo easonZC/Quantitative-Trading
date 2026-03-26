@@ -1,0 +1,28 @@
+includes:
+  - conf/data/sp100_adj.yaml
+  - conf/exec/moomoo_fee.yaml
+
+runner: phase4_external_benchmark_report_real
+seed: 20260304
+
+input:
+  four_track_root: runs/reports
+
+report:
+  periods: [5, 20, 60, YTD, ALL]
+  primary_benchmark_id: oex
+  benchmarks:
+    - id: oex
+      label: ^OEX
+      path: data/benchmark/benchmark_oex.parquet
+      date_column: date
+      cumulative_return_column: cumulative_return
+    - id: oef
+      label: OEF
+      path: data/benchmark/OEF.csv
+      date_column: date
+      price_column: adjClose
+
+run:
+  run_mode: REAL
+  output_dir: runs/reports
